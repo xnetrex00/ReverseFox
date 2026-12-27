@@ -82,6 +82,7 @@ jobs:
           gh api "repos/$GH_REPO/releases?per_page=100" \
             --jq ".[] | select(.draft and .name == \"$TITLE\") | .id" |
             while read -r id; do gh api -X DELETE "repos/$GH_REPO/releases/$id"; done
-          find files -type f -print0 | xargs -0 gh release create "build-$GITHUB_RUN_NUMBER" \
+          # GitHub refuses empty files, such as a log without entries.
+          find files -type f -size +0 -print0 | xargs -0 gh release create "build-$GITHUB_RUN_NUMBER" \
             --draft --title "$TITLE" --target "$GITHUB_SHA" \
             --notes "Built from $GITHUB_SHA in run $GITHUB_RUN_ID."
