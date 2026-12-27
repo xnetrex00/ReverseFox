@@ -171,6 +171,7 @@ def test_settle_all_reviews_and_undo(store: Store) -> None:
     exact, unsure = match(1, C), [match(2, A, MatchStatus.REVIEW), match(3, B, MatchStatus.REVIEW)]
     finish(store, scan_id, exact, *unsure)
     before = time.time()
+    time.sleep(0.03)  # the clock of Windows moves in steps of up to 16 ms
     finish(store, scan_id, match(4, D, MatchStatus.REVIEW))  # came in while the user was asked
     review = ResultQuery(view=ResultView.REVIEW)
 

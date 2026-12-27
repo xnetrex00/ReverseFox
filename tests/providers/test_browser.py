@@ -401,11 +401,12 @@ async def test_pace_and_failures(tmp_path):
     browser = Browser({"eBay": 0.6}, profile=tmp_path, executable=_executable(), headless=True)
     try:
         async with Site(lambda path, _: "<h1>x</h1>") as site:
+            await browser.load("eBay", f"{site.base}/first", "h1")
             await asyncio.gather(
                 *(browser.load("eBay", f"{site.base}/{n}", "h1") for n in range(3))
             )
             times = [t for _, _, t in site.requests]
-            assert all(b - a >= 0.5 for a, b in itertools.pairwise(times))
+            assert all(b - a >= 0.5 for a, b in itertools.pairwise(times)), site.requests
         with pytest.raises(ProviderUnavailable):
             await browser.load("eBay", "http://127.0.0.1:9/", "h1")
     finally:
@@ -415,13 +416,18 @@ async def test_pace_and_failures(tmp_path):
 async def test_opening_a_tab_is_not_part_of_the_pause(tmp_path, monkeypatch):
     """A slow tab delays its own page only. The next one still comes a full pause later."""
     browser = Browser({"eBay": 0.6}, profile=tmp_path, executable=_executable(), headless=True)
-    open_tab, slow = browser._tab, [0.4]
+    open_tab, load, slow, starts = browser._tab, browser._load, [0.4], []
 
     async def tab(site):
         await asyncio.sleep(slow.pop() if slow else 0)
         return await open_tab(site)
 
+    async def note_start(*args):
+        starts.append(time.monotonic())
+        return await load(*args)
+
     monkeypatch.setattr(browser, "_tab", tab)
+    monkeypatch.setattr(browser, "_load", note_start)
     try:
         async with Site(lambda path, _: "<h1>x</h1>") as site:
             await asyncio.gather(
@@ -430,7 +436,7 @@ async def test_opening_a_tab_is_not_part_of_the_pause(tmp_path, monkeypatch):
             first, second = (t for _, _, t in site.requests)
     finally:
         await browser.close()
-    assert second - first >= 0.5
+    assert second - first >= 0.5, (starts, site.requests)
 
 
 async def test_pages_of_one_site_load_side_by_side(pages):
@@ -548,7 +554,9 @@ def test_the_chosen_browser_is_used(tmp_path, monkeypatch):
 
 async def test_every_browser_has_a_profile_of_its_own(tmp_path, monkeypatch):
     monkeypatch.setenv("SOURCEFINDER_DATA_DIR", str(tmp_path))
-    browser = Browser({}, executable=_executable(), headless=True, program="brave")
+    # Brave is on no test computer. Which program it is does not matter for the folders.
+    program = _executable() or str(browser_module.installed()["edge"])
+    browser = Browser({}, executable=program, headless=True, program="brave")
     try:
         assert await browser.version()
         assert (tmp_path / "browser-brave" / "Default").exists()
