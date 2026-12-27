@@ -81,8 +81,8 @@ class Browser:
         self._tabs: dict[str, Page] = {}
         self._turns: dict[str, asyncio.Lock] = {}
         self._next: dict[str, float] = {}
-        #: When each site last showed a block page, and what the user was told.
-        self._blocks: dict[str, tuple[float, str]] = {}
+        #: What the user was told at each block page of a site.
+        self._blocks: dict[str, list[str]] = {}
         self._starting = asyncio.Lock()
         self.loads: dict[str, int] = {}
         #: Told about every page: the site, the page, whether it is a block page. For the self-test.
@@ -93,12 +93,13 @@ class Browser:
 
         A page without that element is returned as well: the caller knows what it means.
         """
-        queued = time.monotonic()
+        blocks = self._blocks.setdefault(site, [])
+        before = len(blocks)
         async with self._turns.setdefault(site, asyncio.Lock()):
-            blocked_at, message = self._blocks.get(site, (-1.0, ""))
-            if blocked_at >= queued:
-                # Loading now would replace the question that the user should answer.
-                raise Blocked(site, message)
+            if len(blocks) > before:
+                # Blocked while this call was waiting. Loading now would replace the question
+                # that the user should answer.
+                raise Blocked(site, blocks[-1])
             pause = self._next.get(site, 0.0) - time.monotonic()
             if pause > 0:
                 await asyncio.sleep(pause)
@@ -145,7 +146,7 @@ class Browser:
             f"{site} is asking for a check or has paused access. Answer it in the browser "
             "window if there is a question, then press Resume. The app also tries again later."
         )
-        self._blocks[site] = time.monotonic(), message
+        self._blocks.setdefault(site, []).append(message)
         raise Blocked(site, message)
 
     def _tell(self, site: str, page: LoadedPage, blocked: bool) -> None:

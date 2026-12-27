@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QDialog, QGridLayout, QHBoxLayout, QScrollArea, QV
 
 from sourcefinder.models import Partition, PartitionStatus
 from sourcefinder.ui.text import number, plural
-from sourcefinder.ui.widgets import button, label
+from sourcefinder.ui.widgets import button, label, resize_on_screen
 
 STATUS_TEXT = {
     PartitionStatus.PENDING: ("Not read yet", "muted"),
@@ -25,7 +25,7 @@ class CoverageDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Incomplete Store Scan")
-        self.resize(660, 440)
+        resize_on_screen(self, 660, 440)
         relevant = [(store, p) for store, p in parts if p.status is not PartitionStatus.SPLIT]
         open_parts = [(store, p) for store, p in relevant if p.status in STATUS_TEXT]
         missing = sum(max((p.expected or 0) - p.retrieved, 0) for _, p in open_parts)

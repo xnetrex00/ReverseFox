@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QSettings, Qt, QTimer, QUrl
+from PySide6.QtCore import QRect, QSettings, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
@@ -78,6 +78,7 @@ from sourcefinder.ui.widgets import (
     OutcomeBar,
     StoreInput,
     button,
+    fitted,
     icon_button,
     label,
 )
@@ -129,6 +130,8 @@ class Snapshot:
 
 
 class MainWindow(QMainWindow):
+    MINIMUM = QSize(900, 540)
+
     def __init__(
         self,
         controller: ScanController,
@@ -160,8 +163,11 @@ class MainWindow(QMainWindow):
         self._closing = False
 
         self.setWindowTitle("SourceFinder")
-        self.setMinimumSize(980, 640)
-        self.resize(1280, 820)
+        self.setMinimumSize(self.MINIMUM)
+        free = self.screen().availableGeometry()
+        start = QRect(0, 0, 1280, 820)
+        start.moveCenter(free.center())
+        self.setGeometry(fitted(start, free))
         self._build()
         self._restore_window()
         self.bridge.changed.connect(self._on_engine_event)
@@ -915,6 +921,10 @@ class MainWindow(QMainWindow):
         self._batch = tuple(int(part) for part in saved.split(",") if part.isdigit())
         if self._settings and (geometry := self._settings.value("geometry")):
             self.restoreGeometry(geometry)
+            if not self.isMaximized() and not self.isFullScreen():
+                # the window may have been larger, or on a screen that is gone
+                at = QGuiApplication.screenAt(self.geometry().center()) or self.screen()
+                self.setGeometry(fitted(self.geometry(), at.availableGeometry()))
 
     # window
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeyEvent, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -68,6 +68,28 @@ def set_tone(widget: QWidget, tone: str) -> None:
     if widget.property("tone") != tone:
         widget.setProperty("tone", tone)
         theme.refresh_style(widget)
+
+
+#: Room for the title bar, whose real height is unknown before the window is shown.
+TITLE_BAR = 34
+
+
+def fitted(wanted: QRect, free: QRect) -> QRect:
+    """Shrink and move the inside of a window so that all of it fits on the free screen area."""
+    area = free.adjusted(0, TITLE_BAR, 0, 0)
+    size = wanted.size().boundedTo(area.size())
+    left = max(area.left(), min(wanted.left(), area.left() + area.width() - size.width()))
+    top = max(area.top(), min(wanted.top(), area.top() + area.height() - size.height()))
+    return QRect(left, top, size.width(), size.height())
+
+
+def resize_on_screen(window: QWidget, width: int, height: int) -> None:
+    """Like ``resize``, but no larger than the screen without its taskbar."""
+    free = window.screen().availableGeometry()
+    if window.isVisible():
+        window.setGeometry(fitted(QRect(window.geometry().topLeft(), QSize(width, height)), free))
+    else:  # Qt centers a new dialog on its parent
+        window.resize(fitted(QRect(0, 0, width, height), free).size())
 
 
 def hairline() -> QFrame:

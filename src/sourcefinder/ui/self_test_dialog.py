@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 from sourcefinder.ui.bridge import Bridge
 from sourcefinder.ui.services import SelfTestReport
 from sourcefinder.ui.text import parse_inputs
-from sourcefinder.ui.widgets import button, label, set_tone
+from sourcefinder.ui.widgets import button, label, resize_on_screen, set_tone
 
 RunTest = Callable[[str, Callable[[str, float], None], threading.Event], SelfTestReport]
 
@@ -38,7 +38,7 @@ class SelfTestDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Self-Test")
         self.setModal(True)
-        self.resize(760, 300)
+        resize_on_screen(self, 760, 300)
         self._bridge, self._run = bridge, run
         self._cancel: threading.Event | None = None  # set while a test runs
         self._close_after = False
@@ -185,7 +185,7 @@ class SelfTestDialog(QDialog):
         self.close_button.setEnabled(True)
         self.close_button.setText("Cancel Test" if self.running else "Close")
         if finished:
-            self.resize(max(self.width(), 760), max(self.height(), 680))
+            resize_on_screen(self, max(self.width(), 760), max(self.height(), 680))
 
     def _copy(self) -> None:
         QGuiApplication.clipboard().setText(self.report.toPlainText())

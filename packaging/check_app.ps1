@@ -1,9 +1,9 @@
 <#
-Checks a built installer the way a user meets it: install, start, close, uninstall.
+Checks a built installer the way a user meets it: install, start, scan, close, uninstall.
 
     powershell -ExecutionPolicy Bypass -File packaging\check_app.ps1
 
-Uses its own folders for the app and its data. Writes a report and a screenshot to -Output.
+Uses its own folders for the app and its data. Writes a report and screenshots to -Output.
 Do not run it on a computer where SourceFinder is installed: the uninstaller entry is shared.
 #>
 param([string]$Output = 'dist\check')
@@ -27,6 +27,19 @@ function Save-Screenshot([string]$Path) {
     $bitmap.Save($Path)
 }
 
+# Finds a control of the window by its visible name, as a screen reader does.
+function Wait-Control($Window, [string]$Pattern, [int]$Seconds) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $all = [System.Windows.Automation.Condition]::TrueCondition
+    while ($clock.Elapsed.TotalSeconds -lt $Seconds) {
+        foreach ($item in $Window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $all)) {
+            if ($item.Current.Name -like $Pattern) { return $item }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    throw "'$Pattern' did not appear in the window within $Seconds s"
+}
+
 $setup = Get-Item dist\SourceFinder-Setup-*.exe | Sort-Object LastWriteTime | Select-Object -Last 1
 $Output = (New-Item -ItemType Directory -Force $Output).FullName
 # Spaces and umlauts occur in Windows user names, and with them in every path of the app.
@@ -35,6 +48,9 @@ Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
 $app = Join-Path $root 'App'
 $exe = Join-Path $app 'SourceFinder.exe'
 $env:SOURCEFINDER_DATA_DIR = (New-Item -ItemType Directory -Force (Join-Path $root 'Data')).FullName
+
+# Show what was on the screen when a check failed.
+trap { Save-Screenshot (Join-Path $Output 'failure.png'); break }
 
 Write-Host "== Install $($setup.Name)"
 $installer = Start-Process $setup.FullName -PassThru -ArgumentList `
@@ -49,35 +65,40 @@ $code = Wait-Exit $check 180 'Package check'
 Get-Content $report -Raw -Encoding UTF8 | Write-Host
 if ($code -ne 0) { throw 'The package is incomplete, see the report above' }
 
-if (Test-Path src\sourcefinder\ui\main_window.py) {
-    Write-Host '== Start the app'
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    $window = Start-Process $exe -PassThru
-    while ($window.MainWindowHandle -eq 0) {
-        if ($window.HasExited) { throw "The app ended at once with exit code $($window.ExitCode)" }
-        if ($clock.Elapsed.TotalSeconds -gt 60) { $window.Kill(); throw 'No window after 60 s' }
-        Start-Sleep -Milliseconds 100
-        $window.Refresh()
-    }
-    Write-Host ('Window "{0}" after {1:N1} s' -f $window.MainWindowTitle, $clock.Elapsed.TotalSeconds)
-    Start-Sleep -Seconds 5
+Write-Host '== Start the app'
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$window = Start-Process $exe -PassThru
+while ($window.MainWindowHandle -eq 0) {
+    if ($window.HasExited) { throw "The app ended at once with exit code $($window.ExitCode)" }
+    if ($clock.Elapsed.TotalSeconds -gt 60) { $window.Kill(); throw 'No window after 60 s' }
+    Start-Sleep -Milliseconds 100
     $window.Refresh()
-    Save-Screenshot (Join-Path $Output 'window.png')
-    # A crash at startup shows a window too, titled "Unhandled exception in script".
-    if ($window.MainWindowTitle -notlike 'SourceFinder*') {
-        $window.Kill()
-        throw "Unexpected window: $($window.MainWindowTitle)"
-    }
-    [void]$window.CloseMainWindow()
-    $code = Wait-Exit $window 20 'Closing the app'
-    if ($code -ne 0) { throw "The app ended with exit code $code" }
-    $log = Join-Path $env:SOURCEFINDER_DATA_DIR 'logs\sourcefinder.log'
-    Copy-Item $log $Output
-    if ($errors = Select-String $log -Pattern ' (ERROR|CRITICAL) ') { throw "The app logged errors:`n$($errors -join "`n")" }
 }
-else {
-    Write-Host '== The app itself is not part of the source yet, so no window is checked'
+Write-Host ('Window "{0}" after {1:N1} s' -f $window.MainWindowTitle, $clock.Elapsed.TotalSeconds)
+Start-Sleep -Seconds 5
+$window.Refresh()
+Save-Screenshot (Join-Path $Output 'window.png')
+# A crash at startup shows a window too, titled "Unhandled exception in script".
+if ($window.MainWindowTitle -notlike 'SourceFinder*') {
+    $window.Kill()
+    throw "Unexpected window: $($window.MainWindowTitle)"
 }
+
+Write-Host '== Run a demo scan in the window'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$view = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
+$button = Wait-Control $view 'Run Demo Scan' 10
+$button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+Write-Host (Wait-Control $view 'Scan complete*' 90).Current.Name
+Start-Sleep -Seconds 1
+Save-Screenshot (Join-Path $Output 'demo-scan.png')
+
+[void]$window.CloseMainWindow()
+$code = Wait-Exit $window 20 'Closing the app'
+if ($code -ne 0) { throw "The app ended with exit code $code" }
+$log = Join-Path $env:SOURCEFINDER_DATA_DIR 'logs\sourcefinder.log'
+Copy-Item $log $Output
+if ($errors = Select-String $log -Pattern ' (ERROR|CRITICAL) ') { throw "The app logged errors:`n$($errors -join "`n")" }
 
 Write-Host '== Uninstall'
 $uninstaller = Start-Process (Join-Path $app 'unins000.exe') -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'

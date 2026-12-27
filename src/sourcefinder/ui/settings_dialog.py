@@ -18,7 +18,14 @@ from PySide6.QtWidgets import (
 )
 
 from sourcefinder.config import AppConfig
-from sourcefinder.ui.widgets import CheckBox, ComboBox, button, hairline, label
+from sourcefinder.ui.widgets import (
+    CheckBox,
+    ComboBox,
+    button,
+    hairline,
+    label,
+    resize_on_screen,
+)
 
 
 class NumberField(QSpinBox):
@@ -89,7 +96,7 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.setModal(True)
-        self.resize(600, 640)
+        resize_on_screen(self, 600, 640)
         self._config = config
         page = _page(*self._sections())
 
