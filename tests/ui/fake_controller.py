@@ -77,6 +77,10 @@ class FakeScan:
     mode: SearchMode = SearchMode.CASCADE
     issue: Issue | None = None
     unsearched: int = 0
+    reused: int = 0
+    #: How many of the links an earlier scan's export contained.
+    exported: int = 0
+    outdated: bool = False
     resumes_at: datetime | None = None
     truncated: bool = False
     created: datetime = field(default_factory=lambda: datetime.now().astimezone())
@@ -160,8 +164,9 @@ class FakeController:
         *,
         demo: bool = False,
         mode: SearchMode = SearchMode.CASCADE,
+        full: bool = False,
     ) -> list[int]:
-        self.calls.append(("start", tuple(inputs), demo, mode))
+        self.calls.append(("start", tuple(inputs), demo, mode, *(["full"] if full else [])))
         ids = []
         for value in inputs:
             label = value.rstrip("/").split("/")[-1]
@@ -286,6 +291,7 @@ class FakeController:
                     created_at=s.created,
                     updated_at=s.created,
                     progress=self._progress([s]),
+                    outdated=s.outdated,
                 )
                 for s in sorted(self._scans.values(), key=lambda s: -s.scan_id)
             ]
@@ -313,6 +319,8 @@ class FakeController:
             issue=lead.issue,
             resumes_at=lead.resumes_at,
             unsearched=sum(s.unsearched for s in scans),
+            reused=sum(s.reused for s in scans),
+            new_links=max(len(links) - sum(s.exported for s in scans), 0),
         )
 
     def progress(self, scan_ids: Sequence[int] | None = None) -> ScanProgress | None:
@@ -524,18 +532,22 @@ class FakeController:
         fmt: ExportFormat = ExportFormat.CSV,
         header: bool = False,
         scan_ids: Sequence[int] | None = None,
+        only_new: bool = False,
     ) -> ExportReport:
         self.calls.append(
             ("export", str(path), fmt, header, tuple(scan_ids) if scan_ids is not None else None)
         )
         links = self.links(scan_ids)
+        with self._lock:
+            before = sum(s.exported for s in self._selected(scan_ids)) if only_new else 0
+        links = links[before:]
         lines = [link.rsplit("/", 1)[1] for link in links] if fmt is ExportFormat.ASIN else links
         if header and fmt is ExportFormat.CSV:
             lines = ["amazon_url", *lines]
         Path(path).write_text("".join(f"{line}\n" for line in lines), "utf-8")
         with self._lock:
             pending = sum(self._count(s, ResultView.REVIEW) for s in self._selected(scan_ids))
-        return ExportReport(str(path), len(links), pending_review=pending)
+        return ExportReport(str(path), len(links), pending_review=pending, exported_before=before)
 
     def usage(self) -> list[Usage]:
         reset = datetime.now().astimezone() + timedelta(hours=9)

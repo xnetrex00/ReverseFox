@@ -47,11 +47,30 @@ can be added while it runs. **Queue** shows how each store is doing and takes ou
 After a restart of the computer, *Resume Scan* continues the queue and its file. Folder, saving and staying awake are in
 Settings under *Unattended scans*.
 
+### Scanning a store again
+
+Enter the store again, or choose *Check This Store for New Products* in the menu at the top right. The app reads the
+store's product list again, but searches only what is new or has changed.
+
+- **Changed** means that the title, the picture, the variation or another detail of the product is different. The price
+  does not count. eBay's product list does not show the EAN, so a product where only the EAN changed is not noticed.
+- **Not Found** is searched again after 30 days (Settings). *Error* and *Not Searched* are searched again every time.
+- **Your decisions stay.** An approval is kept until the product changes, a rejection always.
+- **Other settings.** With stricter or looser matching settings the products are judged again, mostly without opening
+  pages. After a change of the search mode, only products without an exact match are searched again.
+- **Everything from the start.** *Search All Products of This Store Again* in the same menu ignores earlier results.
+
+If several products or stores need the same search, for example for the same EAN, it runs once and its answer is used for
+30 days.
+
 ### Export
 
-CSV has one column and no header; the header `amazon_url` can be turned on in Settings. TXT (one link per line) and a
-plain ASIN list are in the menu next to the button. Files are UTF-8. Each product appears once, even if several
-listings or stores lead to it. Export one store or all of them.
+**Export CSV** saves only links that were not exported before. *Export All Links as CSV* in the menu next to the button
+saves all of them, and Settings can make that the default. TXT (one link per line) and a plain ASIN list are in the
+same menu.
+
+CSV has one column and no header; the header `amazon_url` can be turned on in Settings. Files are UTF-8. Each product
+appears once, even if several listings or stores lead to it. Export one store or all of them.
 
 Whether another tool accepts the CSV file directly depends on that tool. The import of EZFOX has not been checked. The
 copied list has one link per line and can be pasted by hand.
@@ -62,7 +81,7 @@ copied list has one link per line and can be pasted by hand.
   That sets the pace, not the computer: at best about 600 products per hour with Text First and 240 with Image Search.
   These are calculated limits. The speed of a real scan has not been measured yet and will be lower.
 - **Interruptions are fine.** Every finished product is saved at once. Pause, stop, close the app or lose power, and
-  continue later with *Resume Scan*. A repeated scan of a store searches only what is new or has changed.
+  continue later with *Resume Scan*.
 - **Blocks.** eBay, Google and Amazon may answer automated visits with a CAPTCHA or refuse access for a while.
   SourceFinder never tries to get around that. It leaves the site alone for 30 minutes, then longer each time, goes on
   with everything that does not need the site, and searches the rest later. You can answer the question in the browser

@@ -185,6 +185,15 @@ class SettingsDialog(QDialog):
                 ("Google", config.browser.google_delay, 15),
             )
         }
+        self.retry_days = NumberField(
+            config.engine.reuse_no_match_days,
+            1,
+            365,
+            "Search again for products without a match after",
+            suffix=" days",
+        )
+        self.new_only = CheckBox("Export only links that were not exported before")
+        self.new_only.setChecked(config.export_new_only)
         self.save_csv = CheckBox("Save the links as a CSV file")
         self.save_csv.setChecked(config.queue.save_csv)
         self.csv_folder = FolderField(
@@ -227,6 +236,13 @@ class SettingsDialog(QDialog):
                 *((site, field) for site, field in self.pauses.items()),
             ),
             _section(
+                "Scanning a store again",
+                "Only new and changed products are searched. The results of the others are taken"
+                " over from the last scan.",
+                ("Retry not found after", self.retry_days),
+                self.new_only,
+            ),
+            _section(
                 "Unattended scans",
                 "All stores of a queue go into one file, which is kept up to date while they run."
                 " A laptop has to be plugged in with its lid open to stay awake.",
@@ -260,6 +276,8 @@ class SettingsDialog(QDialog):
                 amazon_delay=float(self.pauses["Amazon"].value()),
                 google_delay=float(self.pauses["Google"].value()),
             ),
+            engine=replace(config.engine, reuse_no_match_days=self.retry_days.value()),
+            export_new_only=self.new_only.isChecked(),
             queue=replace(
                 config.queue,
                 save_csv=self.save_csv.isChecked(),

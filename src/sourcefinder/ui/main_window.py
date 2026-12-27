@@ -373,6 +373,10 @@ class MainWindow(QMainWindow):
 
     def _more_menu(self) -> QMenu:
         menu = QMenu(self)
+        self.rescan_action = QAction("Check This Store for New Products", menu)
+        self.rescan_action.triggered.connect(self.rescan)
+        self.full_action = QAction("Search All Products of This Store Again…", menu)
+        self.full_action.triggered.connect(self.search_all_again)
         csv = QAction("Scan Products from a CSV File…", menu)
         csv.triggered.connect(self.open_csv)
         demo = QAction("Run Demo Scan", menu)
@@ -381,6 +385,8 @@ class MainWindow(QMainWindow):
         self.delete_action.triggered.connect(self.delete_scope)
         self.self_test_action = QAction("Self-Test…", menu)
         self.self_test_action.triggered.connect(self.open_self_test)
+        menu.addActions([self.rescan_action, self.full_action])
+        menu.addSeparator()
         menu.addActions([csv, demo, self.self_test_action])
         menu.addSeparator()
         menu.addAction(self.delete_action)
@@ -510,7 +516,7 @@ class MainWindow(QMainWindow):
         self.state_label.setText(self._state_text(progress, queued))
         self._show_controls()
         self._show_queue_state(snapshot.queue)
-        done = queue_notice(self._queue, self._scans)
+        done = queue_notice(self._queue, self._scans, self._config)
         self.notices.show_notices(
             [*([done] if done else []), *scan_notices(self._scans, scope_ids, progress)]
         )
@@ -518,7 +524,8 @@ class MainWindow(QMainWindow):
         self._show_empty_state()
         self._sync_inspector()
         links = progress.unique_links if progress else 0
-        self.export_bar.set_amounts(links, counts[ResultView.REVIEW])
+        new = progress.new_links if progress and self._config.export_new_only else links
+        self.export_bar.set_amounts(links, new, counts[ResultView.REVIEW])
         self.retry_button.setVisible(
             self._view is ResultView.ERROR and counts[ResultView.ERROR] > 0
         )
@@ -530,7 +537,7 @@ class MainWindow(QMainWindow):
             return
         if self._queue_dialog is not None:
             self._queue_dialog.show_queue(report, self._scans)
-        if (done := queue_notice(report, self._scans)) is not None:
+        if (done := queue_notice(report, self._scans, self._config)) is not None:
             self._tell(("done", report.finished_at), "SourceFinder is done", done.text)
         for scan in self._scans:
             p = scan.progress
@@ -575,6 +582,8 @@ class MainWindow(QMainWindow):
             parts[0] = "Continues later"
         elif progress.message and progress.issue is None:
             parts.append(progress.message)
+        if progress.reused:
+            parts.append(f"{number(progress.reused)} unchanged")
         if progress.unsearched and progress.state.is_active:
             parts.append(f"{plural(progress.unsearched, 'product')} to search again")
         if not progress.state.is_active:
@@ -618,9 +627,16 @@ class MainWindow(QMainWindow):
         self.pause_button.setEnabled(active or resume)
         self.stop_button.setEnabled(active)
         self.self_test_action.setEnabled(not active)  # both need the one browser window
+        idle = self._idle_scan() is not None
+        for action in (self.rescan_action, self.full_action, self.delete_action):
+            action.setEnabled(idle)
+
+    def _idle_scan(self) -> ScanSummary | None:
+        """The scan that is shown, if it is a single one and at rest."""
         only = self._scope.scan_ids if self._scope and self._scope.kind == "scan" else ()
-        idle = [s for s in self._scans if s.scan_id in only and not s.progress.state.is_active]
-        self.delete_action.setEnabled(bool(idle))
+        return next(
+            (s for s in self._scans if s.scan_id in only and not s.progress.state.is_active), None
+        )
 
     def _pause_or_resume(self) -> None:
         if ScanState.PAUSED in self._states():
@@ -664,7 +680,35 @@ class MainWindow(QMainWindow):
         if path:
             self._start([path], demo=False)
 
-    def _start(self, inputs: list[str], *, demo: bool) -> None:
+    def rescan(self) -> None:
+        if (scan := self._idle_scan()) is not None:
+            self._start([scan.input_text], demo=scan.demo, mode=scan.mode)
+
+    def search_all_again(self) -> None:
+        if (scan := self._idle_scan()) is None:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Search All Products Again")
+        box.setText(f"Search all products of {scan_name(scan)} again?")
+        box.setInformativeText(
+            "Normally only new and changed products are searched. This takes as long as the first"
+            " scan of the store. Your approvals and rejections are kept."
+        )
+        again = box.addButton("Search All Again", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole))
+        box.exec()
+        if box.clickedButton() is again:
+            self._start([scan.input_text], demo=scan.demo, mode=scan.mode, full=True)
+
+    def _start(
+        self,
+        inputs: list[str],
+        *,
+        demo: bool,
+        mode: SearchMode | None = None,
+        full: bool = False,
+    ) -> None:
+        """``mode`` is given for a store from the list. Otherwise the user has just entered it."""
         running = tuple(i for i in self._batch if self._is_active(i))
 
         def started(scan_ids: list[int]) -> None:
@@ -672,12 +716,14 @@ class MainWindow(QMainWindow):
             kind = "batch" if len(self._batch) > 1 else "scan"
             self._wanted = (kind, self._batch)
             self._save_batch()
-            if not demo:
+            if not demo and mode is None:
                 self.input.clear()
             self.show_view(ResultView.ALL)
 
-        mode = self.mode.value()
-        self._command(lambda: self._controller.start(inputs, demo=demo, mode=mode), started)
+        how = self.mode.value() if mode is None else mode
+        self._command(
+            lambda: self._controller.start(inputs, demo=demo, mode=how, full=full), started
+        )
 
     def open_self_test(self) -> None:
         shop = next((scan.input_text for scan in self._scans if scan.source is Source.EBAY), "")
@@ -707,14 +753,18 @@ class MainWindow(QMainWindow):
         )
 
     def delete_scope(self) -> None:
-        if self._scope is None or self._scope.kind != "scan":
+        if self._scope is None or (scan := self._idle_scan()) is None:
             return
-        scan_id, title = self._scope.scan_ids[0], self._scope.title
+        scan_id, title = scan.scan_id, self._scope.title
         box = QMessageBox(self)
         box.setWindowTitle("Delete Results")
         box.setText(f"Delete all results of {title}?")
         box.setInformativeText(
-            "This also removes your approvals and rejections for this store. It cannot be undone."
+            "The next scan of this store has to search its products again. Your approvals and"
+            " rejections are kept. It cannot be undone."
+            if not scan.outdated
+            else "The newer scan of this store stays, with your approvals and rejections. It cannot"
+            " be undone."
         )
         delete = box.addButton("Delete Results", QMessageBox.ButtonRole.DestructiveRole)
         keep = box.addButton("Keep", QMessageBox.ButtonRole.RejectRole)
@@ -915,12 +965,19 @@ class MainWindow(QMainWindow):
 
         self.bridge.slow(lambda: self._controller.links(ids), copied)
 
-    def export(self, fmt: ExportFormat) -> None:
-        if self._scope is None or not self.export_bar.has_links:
+    def export(self, fmt: ExportFormat, everything: bool = False) -> None:
+        bar = self.export_bar
+        if self._scope is None or not (bar.links if everything else bar.new_links):
             return
+        only_new = self._config.export_new_only and not everything
         ids = self._scope.scan_ids
         scans = [scan for scan in self._scans if scan.scan_id in ids]
-        name = export_name([scan_name(s) for s in scans], fmt, demo=any(s.demo for s in scans))
+        name = export_name(
+            [scan_name(s) for s in scans],
+            fmt,
+            demo=any(s.demo for s in scans),
+            new=only_new and bar.new_links < bar.links,
+        )
         kind = "CSV files (*.csv)" if fmt is ExportFormat.CSV else "Text files (*.txt)"
         folder = self._setting("export_folder", str(Path.home()))
         path, _ = QFileDialog.getSaveFileName(self, "Export", str(Path(folder) / name), kind)
@@ -931,6 +988,8 @@ class MainWindow(QMainWindow):
 
         def exported(report: ExportReport) -> None:
             what = "ASIN" if fmt is ExportFormat.ASIN else "link"
+            if report.exported_before:
+                what = f"new {what}"
             folder = QUrl.fromLocalFile(str(Path(report.path).parent))
 
             def show_folder() -> None:
@@ -949,7 +1008,11 @@ class MainWindow(QMainWindow):
             )
             self.export_bar.say(f"Export not saved. {reason}", tone="bad")
 
-        self.bridge.slow(lambda: self._controller.export(path, fmt, header, ids), exported, failed)
+        self.bridge.slow(
+            lambda: self._controller.export(path, fmt, header, ids, only_new=only_new),
+            exported,
+            failed,
+        )
 
     def _toggle_header(self, on: bool) -> None:
         self._apply_config(replace(self._config, export_header=on))

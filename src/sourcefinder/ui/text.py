@@ -121,11 +121,17 @@ def parse_inputs(raw: str) -> tuple[list[str], str | None]:
 
 
 def export_name(
-    labels: list[str], fmt: ExportFormat, *, demo: bool, today: datetime | None = None
+    labels: list[str],
+    fmt: ExportFormat,
+    *,
+    demo: bool,
+    new: bool = False,
+    today: datetime | None = None,
 ) -> str:
+    """``new`` marks a file that leaves out links from earlier exports."""
     scope = labels[0] if len(labels) == 1 else f"{len(labels)}-stores"
     scope = re.sub(r"[^A-Za-z0-9._-]+", "-", PurePath(scope).stem).strip("-.") or "store"
     kind = "asins" if fmt is ExportFormat.ASIN else "amazon-links"
     suffix = "csv" if fmt is ExportFormat.CSV else "txt"
     day = (today or datetime.now()).strftime("%Y-%m-%d")
-    return f"{'DEMO-' if demo else ''}{kind}-{scope}-{day}.{suffix}"
+    return f"{'DEMO-' if demo else ''}{'new-' if new else ''}{kind}-{scope}-{day}.{suffix}"

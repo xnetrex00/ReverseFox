@@ -137,7 +137,7 @@ def test_the_morning_after(harness: Harness, monkeypatch: pytest.MonkeyPatch) ->
     window = harness.open(controller)
     (notice,) = queue_notices(window)
     assert notice.text == (
-        "All 2 stores are done. 1,070 links saved in amazon-links-2026-12-27_23-05-00.csv."
+        "All 2 stores are done. 1,070 new links saved in amazon-links-2026-12-27_23-05-00.csv."
     )
     assert notice.actions == (Action.FOLDER, Action.QUEUE)
     window._act_on_notice(Action.FOLDER, notice.scan_ids)
@@ -156,7 +156,10 @@ def test_failed_stores_are_named(harness: Harness) -> None:
     controller = morning(path=None, links=0)
     controller.set(2, state=ScanState.FAILED, message="Garbage", issue=Issue.UNKNOWN)
     (notice,) = queue_notices(harness.open(controller))
-    assert notice.text == "1 of 2 stores is done. shop-b could not be scanned."
+    assert notice.text == (
+        "1 of 2 stores is done. shop-b could not be scanned."
+        " There were no new links, so no file was saved."
+    )
     assert notice.tone == "warn"
 
 
@@ -188,7 +191,7 @@ def test_the_end_is_announced_once(harness: Harness) -> None:
     harness.settle(window)
     harness.settle(window)
     ((title, text),) = recorder.told
-    assert title == "SourceFinder is done" and "1,070 links" in text
+    assert title == "SourceFinder is done" and "1,070 new links" in text
 
 
 def test_trouble_is_announced_once_per_queue(harness: Harness) -> None:

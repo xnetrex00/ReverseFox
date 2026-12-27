@@ -30,7 +30,8 @@ def available_scopes(scans: Sequence[ScanSummary], batch: Sequence[int]) -> list
         if names.count((title, scan.demo)) > 1:
             title += f", {scan.created_at.astimezone():%d %b %H:%M}"
         result.append(Scope("scan", (scan.scan_id,), title))
-    real = tuple(scan.scan_id for scan in scans if not scan.demo)
+    # A store that was scanned again counts once, with its latest scan.
+    real = tuple(scan.scan_id for scan in scans if not scan.demo and not scan.outdated)
     if len(real) > 1:
         result.append(Scope("all", real, f"All stores, {len(real)}"))
     return result

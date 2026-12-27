@@ -9,6 +9,7 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
+from sourcefinder.config import AppConfig
 from sourcefinder.models import Issue, QueueReport, ScanProgress, ScanState, ScanSummary
 from sourcefinder.ui import theme
 from sourcefinder.ui.text import moment, number, plural, scan_name
@@ -71,7 +72,9 @@ def scan_notices(
                 dismissable=False,
             )
         )
-    lost = [scan for scan in scans if scan.progress.state is ScanState.INTERRUPTED]
+    lost = [
+        scan for scan in scans if scan.progress.state is ScanState.INTERRUPTED and not scan.outdated
+    ]
     if lost:
         text = f"The scans of {plural(len(lost), 'store')} were interrupted."
         if len(lost) == 1:
@@ -128,7 +131,9 @@ def scan_notices(
     return result
 
 
-def queue_notice(report: QueueReport | None, scans: Sequence[ScanSummary]) -> Notice | None:
+def queue_notice(
+    report: QueueReport | None, scans: Sequence[ScanSummary], config: AppConfig
+) -> Notice | None:
     """How the queue ended, for someone who comes back in the morning. None while it runs."""
     if report is None or report.finished_at is None:
         return None
@@ -149,11 +154,14 @@ def queue_notice(report: QueueReport | None, scans: Sequence[ScanSummary]) -> No
     else:
         text = f"All {len(stores)} stores are done."
     actions = []
+    link = "new link" if config.export_new_only else "link"
     if report.error:
         text += f" The CSV could not be saved, so please export it. {report.error}"
     elif report.path is not None:
-        text += f" {plural(report.links, 'link')} saved in {Path(report.path).name}."
+        text += f" {plural(report.links, link)} saved in {Path(report.path).name}."
         actions.append(Action.FOLDER)
+    elif config.queue.save_csv and len(failed) < len(stores):
+        text += f" There were no {link}s, so no file was saved."
     if len(stores) > 1:
         actions.append(Action.QUEUE)
     return Notice(
