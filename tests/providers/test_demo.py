@@ -64,25 +64,25 @@ async def test_large_store_is_partitioned_and_resumes_where_it_stopped():
     assert seen | rest == everything
 
 
-async def test_default_data_looks_like_a_free_scan():
+async def test_search_results_have_the_gaps_of_real_ones():
     provider, amazon = DemoListingProvider(), DemoCandidateProvider()
     listings, _ = await collect(provider, "demo:40")
-    items = list(listings.values())
-    assert await provider.enrich(items) == items
-    assert amazon.capabilities == {"keyword"}
-    for item in items:
-        assert not item.gtins and not item.attributes
-        for c in await amazon.by_keywords(item.title):
-            assert c.title and c.attributes["content"]
-            assert not (c.gtins or c.image_urls or c.brand or c.quantity)
+    for item in listings.values():
+        assert not item.gtins and not item.attributes and not item.enriched
+        found = await amazon.by_keywords(item.title)
+        assert found and all(c.title and c.image_urls and not c.gtins for c in found)
+        seen = await amazon.by_image(item.image_urls[0])
+        assert not any(c.image_urls for c in seen)
+        truth = demo_truth(item.listing_id)
+        assert truth is None or truth in [c.asin for c in seen]
 
 
 async def test_demo_data_is_valid_and_deterministic():
     listings, _ = await collect(DemoListingProvider(), "demo:400")
     again, _ = await collect(DemoListingProvider(), "demo:400")
     assert listings == again
-    amazon = DemoCandidateProvider(rich=True)
-    enriched = await DemoListingProvider(rich=True).enrich(list(listings.values()))
+    amazon = DemoCandidateProvider()
+    enriched = await DemoListingProvider().enrich(list(listings.values()))
     for item in enriched:
         assert item.enriched and item.quantity != 0 and len(item.title) <= 80
         truth = demo_truth(item.listing_id)
@@ -101,7 +101,7 @@ async def test_demo_data_is_valid_and_deterministic():
 
 async def test_keyword_search_finds_the_product_but_never_a_wrong_variant_only_product():
     listings, _ = await collect(DemoListingProvider(), "demo:400")
-    amazon = DemoCandidateProvider(rich=True)
+    amazon = DemoCandidateProvider()
     for item in listings.values():
         found = {c.asin: c for c in await amazon.by_keywords(item.title)}
         truth = demo_truth(item.listing_id)
@@ -109,9 +109,9 @@ async def test_keyword_search_finds_the_product_but_never_a_wrong_variant_only_p
         if truth:
             assert truth in found
         if demo_case(item.listing_id).name == "pack_conflict":
-            (own,) = await DemoListingProvider(rich=True).enrich([item])
-            same = [c for c in found.values() if c.mpn == own.mpn]
-            assert same and all(c.quantity != own.quantity for c in same)
+            (own,) = await DemoListingProvider().enrich([item])
+            same = [c.title for c in found.values() if own.model in c.title]
+            assert same and not any(f", {own.quantity} Stück" in title for title in same)
 
 
 async def test_stores_share_products():

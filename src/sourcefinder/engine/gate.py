@@ -176,8 +176,7 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
             await self._running.wait()
             if (suspended := self.suspended) is not None:
                 raise suspended.copy()
-            left = self._requests_left
-            if left is not None and self.provider.usage().requests >= left:
+            if self._limit_reached():
                 self._suspend(Issue.QUOTA, "Your own search limit for this scan is reached.")
             wait = self._hold.until - time.monotonic()
             if wait <= 0:
@@ -202,7 +201,12 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
             not self._running.is_set()
             or self.suspended is not None
             or self._hold.until > time.monotonic()
+            or self._limit_reached()
         )
+
+    def _limit_reached(self) -> bool:
+        left = self._requests_left
+        return left is not None and self.provider.usage().requests >= left
 
     def _suspend(self, issue: Issue, message: str, seconds: float | None = None) -> NoReturn:
         until = None if seconds is None else time.monotonic() + seconds

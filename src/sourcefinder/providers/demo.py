@@ -11,9 +11,9 @@ Each block of 20 listings contains the same cases (see ``CASES``): 15 have a cou
 demo Amazon and 5 do not. Two listings per block belong to one variation listing, and one is a
 second offer for a product already in the block.
 
-By default the data looks like that of a real scan: listings as on a saved shop page (title,
-price, picture) and search results with a title and a text snippet. ``rich=True`` adds what CSV
-files and other sources can deliver: EANs, attributes and pictures of the Amazon products.
+The data has the same gaps as that of a real scan. Listings start with title, price and one
+picture, and ``enrich`` adds what a product page says. Search results have a title and a picture
+but no attributes, and the picture search returns shortened titles without pictures.
 """
 
 from __future__ import annotations
@@ -446,47 +446,31 @@ def _with_details(listing: Listing) -> Listing:
     )
 
 
-def _candidate(product: int, variant: int, source: str) -> Candidate:
+def _candidate(
+    product: int, variant: int, source: str, *, code: str = "", by_picture: bool = False
+) -> Candidate:
+    """A search result. ``code`` is the EAN it was found by, if any."""
     p = _product(product)
     v = _variant_fields(p, variant)
     successor = variant == _SUCCESSOR
     model = f"{p.series} {p.generation + 1}" if successor else p.model
     mpn = f"{p.template.code}9{p.number:06d}" if successor else p.mpn
-    pack = v["pack"] if isinstance(v["pack"], int) else 1
     details = [p.spec, *(str(x) for x in (v["size"], v["capacity"], v["color"]) if x)]
-    if pack > 1:
-        details.append(f"{pack} Stück")
-    attributes = {"Produktart": p.template.noun_de, p.template.spec_name: p.spec}
-    if v["capacity"]:
-        attributes["Kapazität"] = str(v["capacity"])
+    if v["pack"] != 1:
+        details.append(f"{v['pack']} Stück")
+    if product % 2:
+        details.append(mpn)
+    title = f"{p.brand} {model} {p.template.noun_de}, {', '.join(details)}"
+    if by_picture and len(title) > 55 and product % 3 == 0:
+        title = title[:52].rsplit(" ", 1)[0] + " ..."
+    picture = f"demo://amazon/{product}/{variant}/0.jpg"
     return Candidate(
         asin=_asin(product, variant),
-        title=f"{p.brand} {model} {p.template.noun_de}, {', '.join(details)}",
-        image_urls=tuple(f"demo://amazon/{product}/{variant}/{view}.jpg" for view in (0, 1)),
-        gtins=(_gtin13(product, variant),),
-        brand=p.brand,
-        mpn=mpn,
-        model=model,
-        attributes=attributes,
-        color=str(v["color"]),
-        size=str(v["size"]) if v["size"] else None,
-        quantity=pack if p.template.axis == "pack" else None,
-        category=p.template.category,
-        parent_asin=None if successor else _asin(product, 6),
+        title=title,
+        image_urls=() if by_picture else (picture,),
+        gtins=(code,) if code else (),
         source=source,
     )
-
-
-def _as_search_result(c: Candidate) -> Candidate:
-    """What a web search shows of a product: its page title and some text of the page."""
-    title = c.title
-    if len(title) > 60 and int(c.asin[-4:], 36) % 5 == 0:
-        title = title[:57].rsplit(" ", 1)[0] + " ..."
-    facts = {"Marke": c.brand, "Modellnummer": c.mpn, "Farbe": c.color, "Größe": c.size}
-    if c.quantity:
-        facts["Anzahl der Artikel"] = str(c.quantity)
-    content = ". ".join(f"{name}: {value}" for name, value in facts.items() if value)
-    return Candidate(asin=c.asin, title=title, attributes={"content": content}, source=c.source)
 
 
 def _lookalikes(template: _Template, near: int, count: int) -> list[tuple[int, int]]:
@@ -525,9 +509,8 @@ class DemoListingProvider:
     enrich_batch_size = 20
     concurrency = 4
 
-    def __init__(self, delay: float | None = None, *, rich: bool = False) -> None:
+    def __init__(self, delay: float | None = None) -> None:
         self._delay = _delay() if delay is None else delay
-        self._rich = rich
         self._requests = 0
 
     async def _request(self) -> None:
@@ -580,8 +563,6 @@ class DemoListingProvider:
                 yield [_listing(store, n, details=False) for n in numbers], part
 
     async def enrich(self, listings: Sequence[Listing]) -> list[Listing]:
-        if not self._rich:
-            return list(listings)
         await self._request()
         try:
             return [_with_details(item) for item in listings]
@@ -606,34 +587,29 @@ class DemoCandidateProvider:
     """Synthetic Amazon catalogue that answers codes, keywords and demo pictures."""
 
     name = "demo_amazon"
+    capabilities = frozenset({CAP_IDENTIFIER, CAP_KEYWORD, CAP_IMAGE})
     identifier_batch_size = 100
     concurrency = 4
 
-    def __init__(self, delay: float | None = None, *, rich: bool = False) -> None:
-        self.capabilities = frozenset(
-            {CAP_IDENTIFIER, CAP_KEYWORD, CAP_IMAGE} if rich else {CAP_KEYWORD}
-        )
+    def __init__(self, delay: float | None = None) -> None:
         self._delay = _delay() if delay is None else delay
-        self._rich = rich
         self._requests = 0
-        self._tokens = 0
 
-    async def _request(self, tokens: int) -> None:
+    async def _request(self) -> None:
         self._requests += 1
-        self._tokens += tokens
         await asyncio.sleep(self._delay)
 
     async def by_identifiers(self, codes: Sequence[str]) -> list[Candidate]:
-        await self._request(len(codes))
+        await self._request()
         found = []
         for code in dict.fromkeys(codes):
             key = _key_from_gtin(code)
             if key and key[1] in _variants_on_amazon(key[0]):
-                found.append(_candidate(*key, self.name))
+                found.append(_candidate(*key, self.name, code=code))
         return found
 
     async def by_keywords(self, query: str, limit: int = 10) -> list[Candidate]:
-        await self._request(1)
+        await self._request()
         tokens = _TOKEN.findall(query)
         near = next((n for t in tokens if (n := self._product_named(t)) is not None), None)
         if near is None:
@@ -651,8 +627,7 @@ class DemoCandidateProvider:
         others = _lookalikes(template, near, 4)
         # The right product is usually, but not always, the first result.
         ranked = others[:1] + own + others[1:] if near % 4 == 0 else own + others
-        found = [_candidate(*key, self.name) for key in ranked[: max(0, limit)]]
-        return found if self._rich else [_as_search_result(c) for c in found]
+        return [_candidate(*key, self.name) for key in ranked[: max(0, limit)]]
 
     @staticmethod
     def _product_named(token: str) -> int | None:
@@ -664,17 +639,17 @@ class DemoCandidateProvider:
         return _product_from_series(token)
 
     async def by_image(self, image_url: str) -> list[Candidate]:
-        await self._request(1)
+        await self._request()
         picture = _parse_picture(image_url)
         if picture is None:
             return []
         product = picture.product
         keys = [(product, v) for v in _variants_on_amazon(product)]
         keys += _lookalikes(_product(product).template, product, 3)
-        return [_candidate(*key, self.name) for key in keys]
+        return [_candidate(*key, self.name, by_picture=True) for key in keys]
 
     def usage(self) -> Usage:
-        return Usage(self.name, requests=self._requests, tokens=self._tokens)
+        return Usage(self.name, requests=self._requests)
 
     def policy(self) -> DataPolicy:
         return DataPolicy()

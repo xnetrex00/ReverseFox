@@ -185,6 +185,12 @@ def test_ean_search_never_overrules_a_conflict(ebay, amazon):
     assert decide(ebay, amazon, {"gtins": (EAN,)}, SEARCHED).status is MatchStatus.NOT_FOUND
 
 
+def test_cut_title_from_google_lens_goes_to_review():
+    ebay = "Tefal Jamie Oliver Bratpfanne 28 cm Edelstahl Induktion"
+    result = decide(ebay, "Tefal Jamie Oliver Cook's Classics Bratpfanne 28 cm ...", None, {"source": "google_lens"})
+    assert result.status is MatchStatus.REVIEW
+
+
 def test_every_reason_is_readable():
     for reason in decide(*SAME[0]).evidence:
         assert reason.name and reason.detail

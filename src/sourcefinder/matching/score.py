@@ -129,6 +129,9 @@ def assess(
         note = "The EAN in the eBay listing belongs to a different product"
         checks.append(Check("wrong_gtin", "GTIN", note, level=Level.BLOCK, weight=-0.5))
     score, coverage, reverse = title_similarity(listing, product)
+    if candidate.source == "google_lens":
+        note = "Google Lens found it by the picture"
+        checks.append(Check("lens", "Google Lens", note, Verdict.SUPPORT, weight=0.7))
     if not product.words:
         checks.append(
             Check(

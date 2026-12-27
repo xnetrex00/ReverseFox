@@ -313,10 +313,11 @@ def _rival(best: Assessment, others: Sequence[Assessment], threshold: float) -> 
 
 def _closest(a: Assessment) -> Evidence:
     conflict = next((c for c in a.checks if c.level is Level.HARD), None)
-    reason = f"{conflict.name}: {conflict.detail}" if conflict else "too little in common"
-    return Evidence(
-        "Closest candidate", None, Verdict.NEUTRAL, f"{a.candidate.asin} was rejected. {reason}"
-    )
+    if conflict:
+        detail = f"{a.candidate.asin} was rejected. {conflict.name}: {conflict.detail}"
+    else:
+        detail = f"{a.candidate.asin} has too little in common with the listing"
+    return Evidence("Closest candidate", None, Verdict.NEUTRAL, detail)
 
 
 def _error(job: MatchJob, error: Exception) -> MatchResult:

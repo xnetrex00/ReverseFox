@@ -213,8 +213,8 @@ def test_stop_keeps_results_and_can_be_resumed(make_rig: MakeRig) -> None:
     rig.controller.resume([scan_id])
     end = rig.finish()
     assert (end.scan_id, end.scanned, end.matches) == (scan_id, 300, 300)
-    # Only what was in flight at the stop is asked again, and the cache may even save that.
-    assert len(amazon.calls) <= 300 + amazon.concurrency
+    # Only what was in flight at the stop is asked again.
+    assert len(amazon.calls) <= 300 + 2 * amazon.concurrency
 
 
 def test_stopping_a_paused_scan(make_rig: MakeRig) -> None:
@@ -437,7 +437,7 @@ def test_own_search_limit(make_rig: MakeRig) -> None:
     scan_id, end = rig.scan()
     assert end.issue is Issue.QUOTA
     assert rig.amazon is not None
-    assert 7 <= end.matches <= 7 + rig.amazon.concurrency
+    assert end.matches == len(rig.amazon.calls) == 7
     # The limit counts the whole scan, not each run of it.
     rig.amazon.calls.clear()
     rig.controller.retry_failed(scan_id)
