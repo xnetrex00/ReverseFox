@@ -1,0 +1,95 @@
+# Test report
+
+State: 27 December 2026. Everything below was run on this code. Where a figure is missing, it was not measured.
+
+**All tests use invented products and invented pages. They show that the app works as designed. They say nothing about
+how many products of a real store it finds, how many of its links are right, or how fast a real scan is.**
+
+## Automated tests
+
+Linux, Python 3.12.13, 4 CPU cores (Xeon, 2.1 GHz), no graphics card.
+
+| Suite | Covers | Result |
+|---|---|---|
+| `tests/core` | ASIN, address and EAN rules, settings, export files, database, scan engine, start of the app | 125 passed |
+| `tests/integration` | Whole scans: demo store to CSV, and a real Chromium on local pages imitating eBay, Google Lens and Amazon | 7 passed |
+| `tests/providers` | Page readers, browser control, CSV import, demo store, self-test | 66 passed |
+| `tests/matching` | Text, attributes, codes, pictures, decision rules | 272 passed, 1 skipped (needs the picture model file) |
+| `tests/ui` | Window, results table, review, settings, notices | 63 passed |
+
+`ruff check` reports nothing. `mypy --strict` reports nothing for the database, engine and export, and 13 messages in the
+picture, text recognition and window code, mostly about missing or changed type stubs of libraries.
+
+`tests/providers` leaves one warning from Playwright on Linux ("Event loop is closed") after the browser has been
+closed. It has no effect on the results and its cause was not investigated.
+
+### Failure cases that are covered
+
+- Lost connection, rate limits, requests that hang, answers that cannot be read, a crashing matcher.
+- A CAPTCHA or block: no further page of that site is loaded, products that need another site go on, the skipped ones are
+  searched later in the same scan.
+- Pause, resume and stop at any point, closing the app during a scan, a user limit on searches.
+- A damaged database, one from a newer version, a second instance of the app, a full disk during export.
+
+## Demo store: does a wrong link get out?
+
+The invented store contains traps: other colors, sizes, capacities, pack counts, successors and accessories.
+
+| Scan | Exact | Review | Wrong links exported | Time |
+|---|---|---|---|---|
+| Text First, 1,000 products | 694 | 56 | 0 | 15.1 s |
+| Image Search, 200 products | 146 | 4 | 0 | not recorded |
+
+The rules were written with cases like these in mind, so this is a check against mistakes in the code. **It is not a
+measurement of precision.** The target of more than 98 % precision is neither confirmed nor refuted.
+
+## Load
+
+`pytest -m load -s tests/load`: invented listings, no web pages, and a matcher that knows the answers. This measures
+the queue, the database and the result queries.
+
+| | 1,000 products | 10,000 products | 100,000 products |
+|---|---|---|---|
+| Time | 3.0 s | 22.6 s | 220.0 s |
+| Products per second | 330 | 442 | 454 |
+| Unique links | 700 | 7,000 | 70,000 |
+| Database | 3 MB | 25 MB | 251 MB |
+| Peak memory | 49 MB | 82 MB | 131 MB |
+| Longest gap between two progress updates | 0.26 s | 0.27 s | 1.66 s |
+
+Queries with 100,000 products in the database:
+
+| Query | Time |
+|---|---|
+| One page of results while the scan runs, slowest | 302 ms |
+| Page from the middle of the table | 27 ms |
+| Last page of the links | 38 ms |
+| Text search | 68 ms |
+| Sorting by confidence | 46 ms |
+| Counters | 23 ms |
+| CSV export of 70,000 links | 218 ms |
+
+**A real scan is far slower**, because the app waits between two pages on purpose. The pauses alone allow at most about
+600 products an hour with Text First and 240 with Image Search. These two figures are calculated from the default
+settings, not measured.
+
+## Whole app
+
+- Window with the real engine, drawn off screen on Linux: a demo scan of 600 products ran to the end with 387 links, the
+  window was blocked for at most 147 ms at a time, and the app closed with exit code 0.
+- Killed in the middle of a scan (SIGKILL at 370 of 600 products): the next start showed the scan as interrupted. After
+  resuming, all 600 products were there, each once, with no wrong link.
+- Windows (GitHub runner, no graphics card): the build workflow runs the tests, builds the app and the installer,
+  installs it without administrator rights, starts it, opens the window and runs a demo scan. The window opened after
+  3.4 s and the demo scan had no wrong link.
+
+## Not tested
+
+1. **Real pages of eBay, Google and Amazon.** The page readers were written without access to them and may need
+   corrections. The self-test in the app checks this on a normal PC and saves the pages it could not read.
+2. **Hit rate, precision and speed on a real store**, and which search mode is better.
+3. **How soon a site shows a CAPTCHA or blocks access** at the default pace.
+4. **Graphics cards** (CUDA, DirectML). Without one the CPU analyzes the pictures.
+5. **Import into EZFOX.** The CSV has one link per line and no header. If the import expects something else, the links
+   can be pasted.
+6. **Scans that run for days** on a real connection.

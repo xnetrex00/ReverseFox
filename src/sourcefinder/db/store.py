@@ -116,16 +116,24 @@ class Store:
         self._readers: list[sqlite3.Connection] = []
         self._closed = False
         self._db = self._connect()
-        self._db.execute("PRAGMA journal_mode = WAL")
-        self._db.execute("PRAGMA synchronous = NORMAL")
-        self._db.execute("PRAGMA foreign_keys = ON")
-        migrate(self._db)
+        try:
+            self._db.execute("PRAGMA journal_mode = WAL")
+            self._db.execute("PRAGMA synchronous = NORMAL")
+            self._db.execute("PRAGMA foreign_keys = ON")
+            migrate(self._db)
+        except BaseException:
+            self._db.close()  # Windows does not let anyone move a file that is still open
+            raise
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self.path, timeout=30, isolation_level=None, check_same_thread=False)
         db.row_factory = sqlite3.Row
-        db.execute("PRAGMA temp_store = MEMORY")
-        db.execute("PRAGMA cache_size = -16000")
+        try:
+            db.execute("PRAGMA temp_store = MEMORY")
+            db.execute("PRAGMA cache_size = -16000")
+        except BaseException:
+            db.close()
+            raise
         return db
 
     @contextmanager
@@ -627,7 +635,7 @@ class Store:
             case ResultView.OPEN:
                 where += " AND m.status IN ('review', 'not_found') AND m.decision = 'none'"
             case ResultView.NOT_FOUND:
-                where += " AND m.status = 'not_found'"
+                where += " AND m.status = 'not_found' AND m.searched"
             case ResultView.ERROR:
                 where += " AND m.status = 'error'"
         if text := query.text.strip():
@@ -676,6 +684,7 @@ class Store:
             status=MatchStatus(r["status"]),
             decision=Decision(r["decision"]),
             error=r["error"],
+            searched=bool(r["searched"]),
         )
 
     def detail(self, scan_id: int, listing_id: str) -> ReviewItem | None:

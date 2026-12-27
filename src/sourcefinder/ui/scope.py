@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from sourcefinder.models import ScanSummary
+from sourcefinder.ui.text import scan_name
 
 
 @dataclass(frozen=True)
@@ -23,10 +24,10 @@ def available_scopes(scans: Sequence[ScanSummary], batch: Sequence[int]) -> list
     result = []
     if len(current) > 1:
         result.append(Scope("batch", current, f"Current scan, {len(current)} stores"))
-    names = [(scan.label, scan.demo) for scan in scans]
+    names = [(scan_name(scan), scan.demo) for scan in scans]
     for scan in scans:
-        title = "Demo store" if scan.demo else scan.label or scan.input_text
-        if names.count((scan.label, scan.demo)) > 1:
+        title = scan_name(scan)
+        if names.count((title, scan.demo)) > 1:
             title += f", {scan.created_at.astimezone():%d %b %H:%M}"
         result.append(Scope("scan", (scan.scan_id,), title))
     real = tuple(scan.scan_id for scan in scans if not scan.demo)

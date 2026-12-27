@@ -117,6 +117,9 @@ QToolButton[split="right"] {{
     border-top-left-radius: 0; border-bottom-left-radius: 0; padding: 0; min-width: 28px; max-width: 28px;
 }}
 
+QProgressBar {{ background: {RAISED}; border: none; border-radius: 3px; }}
+QProgressBar::chunk {{ background: {MUTED}; border-radius: 3px; }}
+
 QLineEdit, QPlainTextEdit, QSpinBox {{
     background: {SURFACE}; border: 1px solid {LINE_STRONG}; border-radius: 7px; padding: 0 10px;
     selection-background-color: #3B5674;

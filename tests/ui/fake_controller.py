@@ -591,6 +591,26 @@ class FakeFetcher:
         return None
 
 
+@dataclass
+class FakeReport:
+    text: str
+    archive: Path
+
+
+def fake_self_test(
+    shop: str, config: AppConfig, progress: Callable[[str, float], None], cancel: threading.Event
+) -> FakeReport:
+    """Goes through ten invented steps. A shop named "endless" runs until it is cancelled."""
+    if shop == "busy":
+        raise ValueError("Stop the running scan first.")
+    step = 0
+    while not cancel.wait(0.01) and (step < 10 or shop == "endless"):
+        step += 1
+        progress(f"Image Search: {step} of 10 products", min(step / 10, 1.0))
+    end = "cancelled" if cancel.is_set() else "finished"
+    return FakeReport(f"Invented report for {shop}, {end}\n", Path("/tmp/self-test.zip"))
+
+
 def fake_services(**changes: object) -> Services:
     def links(listing: Listing) -> list[tuple[str, str]]:
         return [
@@ -598,12 +618,13 @@ def fake_services(**changes: object) -> Services:
                 "Google Lens",
                 "https://lens.google.com/uploadbyurl?url=" + quote(listing.image_urls[0]),
             ),
-            ("Search title on Amazon", "https://www.amazon.de/s?k=" + quote(listing.title)),
+            ("Amazon.de", "https://www.amazon.de/s?k=" + quote(listing.title)),
         ]
 
     values = {
         "fetcher": FakeFetcher(),
         "search_links": links,
         "copied_asin": asin_from_url,
+        "self_test": fake_self_test,
     }
     return Services(**{**values, **changes})  # type: ignore[arg-type]

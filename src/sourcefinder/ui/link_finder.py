@@ -86,9 +86,9 @@ class LinkFinder(QWidget):
         self._best = ""
         if links:
             name, self._best = links[0]
-            self.search.setText(f"Search with {name}")
+            self.search.setText(f"Search {name}")
         for name, url in links[1:]:
-            self._others.addWidget(button(name, self._opener(url), "link"))
+            self._others.addWidget(button(f"Search {name}", self._opener(url), "link"))
         self._others.addStretch(1)
         self.field.clear()
         self.say("")

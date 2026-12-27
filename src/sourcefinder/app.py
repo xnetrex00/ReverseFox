@@ -83,7 +83,7 @@ def _lock_instance() -> IO[str] | None:
 
     Two engines on one database would both work on the same scan.
     """
-    file = open(data_dir() / "sourcefinder.lock", "w", encoding="utf-8")
+    file = open(data_dir() / "sourcefinder.lock", "a", encoding="utf-8")
     try:
         if sys.platform == "win32":
             import msvcrt

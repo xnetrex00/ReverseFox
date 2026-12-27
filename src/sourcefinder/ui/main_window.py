@@ -46,6 +46,7 @@ from sourcefinder.models import (
     ScanState,
     ScanSummary,
     SearchMode,
+    Source,
 )
 from sourcefinder.ui import theme
 from sourcefinder.ui.bridge import Bridge
@@ -57,6 +58,7 @@ from sourcefinder.ui.notices import Action, NoticeArea, scan_notices
 from sourcefinder.ui.results_model import ResultsModel
 from sourcefinder.ui.results_view import ResultsView
 from sourcefinder.ui.scope import Scope, available_scopes, pick_scope
+from sourcefinder.ui.self_test_dialog import SelfTestDialog
 from sourcefinder.ui.services import Services
 from sourcefinder.ui.settings_dialog import SettingsDialog
 from sourcefinder.ui.text import (
@@ -66,6 +68,7 @@ from sourcefinder.ui.text import (
     number,
     parse_inputs,
     plural,
+    scan_name,
 )
 from sourcefinder.ui.widgets import (
     Choice,
@@ -150,6 +153,8 @@ class MainWindow(QMainWindow):
         self._reading = self._dirty = False
         self._decisions = 0
         self._quiet_pulses = 0
+        self._self_test: SelfTestDialog | None = None
+        self._live: ScanProgress | None = None  # last event of the engine
         self._follow_row: int | None = None
         self._undoable: str | None = None
         self._closing = False
@@ -159,7 +164,7 @@ class MainWindow(QMainWindow):
         self.resize(1280, 820)
         self._build()
         self._restore_window()
-        self.bridge.changed.connect(self._mark_dirty)
+        self.bridge.changed.connect(self._on_engine_event)
         self.bridge.failed.connect(self._show_failure)
         self._pulse = QTimer(self, interval=REFRESH_MS)
         self._pulse.timeout.connect(self._refresh_if_dirty)
@@ -304,7 +309,7 @@ class MainWindow(QMainWindow):
         upper.addWidget(self.input_hint)
         upper.addSpacing(16)
         upper.addWidget(self.notices)
-        upper.addSpacing(8)
+        upper.addSpacing(14)
         upper.addLayout(head)
         upper.addSpacing(10)
         upper.addWidget(self.bar)
@@ -355,15 +360,43 @@ class MainWindow(QMainWindow):
         demo.triggered.connect(self.start_demo)
         self.delete_action = QAction("Delete Results of This Store…", menu)
         self.delete_action.triggered.connect(self.delete_scope)
-        menu.addActions([csv, demo])
+        self.self_test_action = QAction("Self-Test…", menu)
+        self.self_test_action.triggered.connect(self.open_self_test)
+        menu.addActions([csv, demo, self.self_test_action])
         menu.addSeparator()
         menu.addAction(self.delete_action)
         return menu
 
     # reading from the controller
 
-    def _mark_dirty(self) -> None:
+    def _on_engine_event(self, progress: ScanProgress) -> None:
+        self._live = progress
         self._dirty = True
+
+    def _with_live(
+        self, progress: ScanProgress, scan_ids: tuple[int, ...], stored: ScanState
+    ) -> ScanProgress:
+        """Add what only the running engine knows: time left, and why and how long it waits.
+
+        ``stored`` is the saved state of the scan the event is about. It wins as soon as it says
+        anything else than running, because the last event can be older.
+        """
+        live, going = self._live, (ScanState.RUNNING, ScanState.WAITING)
+        if live is None or live.scan_id not in scan_ids:
+            return progress
+        if stored not in going or live.state not in going:
+            return progress
+        return replace(
+            progress,
+            scan_id=live.scan_id,
+            seller=live.seller,
+            state=live.state,
+            discovery_done=live.discovery_done,
+            eta_seconds=live.eta_seconds,
+            message=live.message,
+            issue=live.issue,
+            resumes_at=live.resumes_at,
+        )
 
     def _refresh_if_dirty(self) -> None:
         # While a scan runs, look again now and then even if no event arrives: the last one can
@@ -418,11 +451,22 @@ class MainWindow(QMainWindow):
         self.bridge.query(work, done, failed)
 
     def _show(self, snapshot: Snapshot) -> None:
-        self._scans, self._scope = snapshot.scans, snapshot.scope
-        self._progress = snapshot.progress
+        self._scope = snapshot.scope
         scope_ids = self._scope.scan_ids if self._scope else ()
+        progress, live_id = snapshot.progress, self._live.scan_id if self._live else None
+        for scan in snapshot.scans:
+            if progress is not None and scan.scan_id == live_id:
+                progress = self._with_live(progress, scope_ids, scan.progress.state)
+        self._progress = progress
+        self._scans = [
+            replace(s, progress=self._with_live(s.progress, (s.scan_id,), s.progress.state))
+            for s in snapshot.scans
+        ]
+        queued = sum(
+            s.scan_id in scope_ids and s.progress.state is ScanState.QUEUED for s in self._scans
+        )
         self._show_scopes()
-        counts, progress = snapshot.counts, snapshot.progress
+        counts = snapshot.counts
         for view, tab in self.tabs.items():
             tab.set_count(counts[view])
         rejected = counts[ResultView.ALL] - sum(
@@ -430,19 +474,20 @@ class MainWindow(QMainWindow):
             for v in (ResultView.LINKS, ResultView.REVIEW, ResultView.NOT_FOUND, ResultView.ERROR)
         )
         discovered = progress.discovered if progress else 0
+        unsearched = progress.unsearched if progress else 0
         self.bar.set_counts(
             discovered,
             counts[ResultView.LINKS],
             counts[ResultView.REVIEW],
-            counts[ResultView.NOT_FOUND] + max(rejected, 0),
+            max(counts[ResultView.NOT_FOUND] + rejected - unsearched, 0),
             counts[ResultView.ERROR],
         )
         self.figures["Products Discovered"].set(number(discovered))
         self.figures["Products Scanned"].set(number(progress.scanned if progress else 0))
         self.figures["Amazon Matches"].set(number(progress.matches if progress else 0))
         self.figures["Unique Amazon Links"].set(number(progress.unique_links if progress else 0))
-        self.figures["Estimated Time Remaining"].set(eta(progress))
-        self.state_label.setText(self._state_text(progress))
+        self.figures["Estimated Time Remaining"].set(eta(progress, more_queued=queued > 0))
+        self.state_label.setText(self._state_text(progress, queued))
         self._show_controls()
         self.notices.show_notices(scan_notices(self._scans, scope_ids, progress))
         self.model.apply(snapshot.table)
@@ -467,14 +512,16 @@ class MainWindow(QMainWindow):
         self.scope_box.setEnabled(len(scopes) > 1)
         self.scope_box.updateGeometry()
 
-    def _state_text(self, progress: ScanProgress | None) -> str:
+    def _state_text(self, progress: ScanProgress | None, queued: int) -> str:
         if progress is None or self._scope is None:
             return ""
         parts = [STATE_LABELS[progress.state]]
         if progress.state is ScanState.RUNNING:
             if len(self._scope.scan_ids) > 1:
                 parts[0] = f"Scanning {progress.seller}"
-            if progress.discovery_done and progress.discovered:
+            if queued:
+                parts.append(f"{plural(queued, 'store')} to go after this")
+            elif progress.discovery_done and progress.discovered:
                 parts.append(f"{100 * progress.scanned // progress.discovered}%")
             else:
                 parts.append("still discovering products")
@@ -490,12 +537,14 @@ class MainWindow(QMainWindow):
             (
                 s
                 for s in self._scans
-                if s.progress.state is ScanState.RUNNING and s.scan_id not in self._scope.scan_ids
+                if s.progress.state in (ScanState.RUNNING, ScanState.WAITING)
+                and s.scan_id not in self._scope.scan_ids
             ),
             None,
         )
         if elsewhere is not None:
-            parts.append(f"now scanning {elsewhere.label}")
+            waits = elsewhere.progress.state is ScanState.WAITING
+            parts.append(f"{'waiting with' if waits else 'now scanning'} {scan_name(elsewhere)}")
         return ", ".join(parts)
 
     # scan controls
@@ -516,6 +565,7 @@ class MainWindow(QMainWindow):
         self.pause_button.setText("Resume Scan" if resume else "Pause Scan")
         self.pause_button.setEnabled(active or resume)
         self.stop_button.setEnabled(active)
+        self.self_test_action.setEnabled(not active)  # both need the one browser window
         only = self._scope.scan_ids if self._scope and self._scope.kind == "scan" else ()
         idle = [s for s in self._scans if s.scan_id in only and not s.progress.state.is_active]
         self.delete_action.setEnabled(bool(idle))
@@ -577,6 +627,19 @@ class MainWindow(QMainWindow):
         mode = self.mode.value()
         self._command(lambda: self._controller.start(inputs, demo=demo, mode=mode), started)
 
+    def open_self_test(self) -> None:
+        shop = next((scan.input_text for scan in self._scans if scan.source is Source.EBAY), "")
+        config = self._config
+        self._self_test = SelfTestDialog(
+            self.bridge,
+            lambda store, progress, cancel: self._services.self_test(
+                store, config, progress, cancel
+            ),
+            self.input.toPlainText().strip() or shop,
+            self,
+        )
+        self._self_test.open()
+
     def _is_active(self, scan_id: int) -> bool:
         return any(s.scan_id == scan_id and s.progress.state.is_active for s in self._scans)
 
@@ -631,7 +694,7 @@ class MainWindow(QMainWindow):
     # notices
 
     def _act_on_notice(self, action: Action, scan_ids: tuple[int, ...]) -> None:
-        if action in (Action.RESUME, Action.TRY_NOW):
+        if action is Action.RESUME:
             self._command(lambda: self._controller.resume(scan_ids))
         elif action is Action.SEARCH_AGAIN:
             self._retry(scan_ids)
@@ -641,7 +704,7 @@ class MainWindow(QMainWindow):
     def show_coverage(self, scans: Sequence[ScanSummary]) -> None:
         def work() -> list[tuple[str, Partition]]:
             return [
-                (scan.label, part)
+                (scan_name(scan), part)
                 for scan in scans
                 for part in self._controller.partitions(scan.scan_id)
             ]
@@ -781,7 +844,7 @@ class MainWindow(QMainWindow):
             return
         ids = self._scope.scan_ids
         scans = [scan for scan in self._scans if scan.scan_id in ids]
-        name = export_name([s.label for s in scans], fmt, demo=any(s.demo for s in scans))
+        name = export_name([scan_name(s) for s in scans], fmt, demo=any(s.demo for s in scans))
         kind = "CSV files (*.csv)" if fmt is ExportFormat.CSV else "Text files (*.txt)"
         folder = self._setting("export_folder", str(Path.home()))
         path, _ = QFileDialog.getSaveFileName(self, "Export", str(Path(folder) / name), kind)
@@ -866,6 +929,8 @@ class MainWindow(QMainWindow):
         self._closing = True
         self._set_setting("geometry", self.saveGeometry())
         self._pulse.stop()
+        if self._self_test is not None:
+            self._self_test.cancel()  # the program ends only after the test has closed its browser
         self.hide()
         self.bridge.close()
         self.images.close()

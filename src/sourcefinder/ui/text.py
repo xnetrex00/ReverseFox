@@ -7,7 +7,14 @@ from datetime import datetime
 from pathlib import PurePath
 from urllib.parse import urlsplit
 
-from sourcefinder.models import Decision, ExportFormat, ResultRow, ScanProgress, ScanState
+from sourcefinder.models import (
+    Decision,
+    ExportFormat,
+    ResultRow,
+    ScanProgress,
+    ScanState,
+    ScanSummary,
+)
 
 STATE_LABELS = {
     ScanState.QUEUED: "Waiting to start",
@@ -53,10 +60,24 @@ def moment(when: datetime, now: datetime | None = None) -> str:
     return clock if days <= 0 else f"tomorrow {clock}" if days == 1 else f"on {local:%d %b} {clock}"
 
 
-def eta(progress: ScanProgress | None) -> str:
+def scan_name(scan: ScanSummary) -> str:
+    """Seller name. Until the seller is known, the last part of the address that was entered."""
+    if scan.demo:
+        return "Demo store"
+    name = scan.label or scan.input_text
+    if "://" in name:
+        return urlsplit(name).path.rstrip("/").split("/")[-1] or name
+    return name
+
+
+def eta(progress: ScanProgress | None, *, more_queued: bool = False) -> str:
     if progress is None or progress.state is not ScanState.RUNNING:
         return "–"
-    return "Calculating" if progress.eta_seconds is None else duration(progress.eta_seconds)
+    if progress.eta_seconds is None:
+        return "Calculating"
+    if more_queued:  # nobody knows yet how large the next stores are, so this is a lower limit
+        return f"Over {duration(max(progress.eta_seconds, 60))}"
+    return duration(progress.eta_seconds)
 
 
 def status_label(row: ResultRow) -> str:

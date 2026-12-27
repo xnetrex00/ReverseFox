@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from sourcefinder.models import Issue, ScanProgress, ScanState, ScanSummary
 from sourcefinder.ui import theme
-from sourcefinder.ui.text import moment, number, plural
+from sourcefinder.ui.text import moment, number, plural, scan_name
 from sourcefinder.ui.widgets import button, icon_button, label
 
 ISSUE_TEXT = {
@@ -25,7 +25,6 @@ ISSUE_TEXT = {
 
 class Action(Enum):
     RESUME = "Resume Scan"
-    TRY_NOW = "Try Now"
     SEARCH_AGAIN = "Search Again"
     COVERAGE = "Show Details"
 
@@ -51,9 +50,10 @@ def scan_notices(
     if progress is not None and progress.issue is not None:
         stopped = progress.state.is_resumable
         actions = []
-        if progress.state is ScanState.WAITING:
-            actions.append(Action.TRY_NOW)
-        elif stopped and progress.issue is not Issue.INVALID_STORE:
+        # One blocked website does not stop the others, so a scan can be blocked and running.
+        waits = progress.state is ScanState.WAITING or progress.issue is Issue.BLOCKED
+        paused = progress.state is ScanState.PAUSED  # the main button says "Resume Scan" then
+        if (stopped or waits) and not paused and progress.issue is not Issue.INVALID_STORE:
             actions.append(Action.RESUME)
         text = progress.message or ISSUE_TEXT.get(progress.issue, ISSUE_TEXT[Issue.UNKNOWN])
         if progress.resumes_at is not None and not stopped:
@@ -74,7 +74,7 @@ def scan_notices(
         if len(lost) == 1:
             done = lost[0].progress
             text = (
-                f"The scan of {lost[0].label} was interrupted after {number(done.scanned)} of"
+                f"The scan of {scan_name(lost[0])} was interrupted after {number(done.scanned)} of"
                 f" {number(done.discovered)} products."
             )
         result.append(
@@ -96,9 +96,15 @@ def scan_notices(
                 scan_ids=tuple(scan.scan_id for scan in left),
             )
         )
-    partial = [scan for scan in shown if scan.progress.coverage_complete is False]
+    # Before the reading has ended, other messages say what is going on.
+    partial = [
+        scan
+        for scan in shown
+        if scan.progress.coverage_complete is False
+        and (scan.progress.discovery_done or scan.progress.state is ScanState.COMPLETED)
+    ]
     if partial:
-        names = ", ".join(scan.label for scan in partial[:3])
+        names = ", ".join(scan_name(scan) for scan in partial[:3])
         more = " and others" if len(partial) > 3 else ""
         result.append(
             Notice(

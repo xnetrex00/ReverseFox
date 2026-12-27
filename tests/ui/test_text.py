@@ -49,6 +49,9 @@ def test_no_time_is_invented() -> None:
     assert text.eta(ScanProgress(1, ScanState.RUNNING)) == "Calculating"
     assert text.eta(ScanProgress(1, ScanState.WAITING, eta_seconds=60)) == "–"
     assert text.eta(None) == "–"
+    running = ScanProgress(1, ScanState.RUNNING, eta_seconds=240)
+    assert text.eta(running) == "4 min"
+    assert text.eta(running, more_queued=True) == "Over 4 min"
 
 
 def test_export_names_are_safe_and_mark_demo_data() -> None:

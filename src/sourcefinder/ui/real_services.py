@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Callable
+
+from sourcefinder.config import AppConfig
 from sourcefinder.interfaces import ImageFetcher
 from sourcefinder.matching.images import HttpImageFetcher
 from sourcefinder.providers import asin_from_clipboard, manual_search_links
 from sourcefinder.providers.demo import DemoImageFetcher
-from sourcefinder.ui.services import Services
+from sourcefinder.ui.services import SelfTestReport, Services
 
 
 class PictureFetcher:
@@ -24,9 +28,18 @@ class PictureFetcher:
         await self._web.aclose()
 
 
+def run_self_test(
+    shop: str, config: AppConfig, progress: Callable[[str, float], None], cancel: threading.Event
+) -> SelfTestReport:
+    from sourcefinder.providers import selftest
+
+    return selftest.run(shop, config, progress=progress, cancel=cancel)
+
+
 def create_services() -> Services:
     return Services(
         fetcher=PictureFetcher(),
         search_links=manual_search_links,
         copied_asin=asin_from_clipboard,
+        self_test=run_self_test,
     )

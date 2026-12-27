@@ -325,6 +325,25 @@ def test_settled_listings_lose_their_details(store: Store) -> None:
     assert open_.listing.image_urls == listing(2).image_urls
 
 
+def test_unsearched_is_not_the_same_as_not_found(store: Store) -> None:
+    scan_id = new_scan(store, listing(1), listing(2))
+    one, two = store.pending(scan_id, 0, 10)
+    nothing = [match(i, None, MatchStatus.NOT_FOUND) for i in (1, 2)]
+    store.save_results(
+        scan_id,
+        [
+            FinishedListing(one.row, "v1|1|0", one.fingerprint, nothing[0]),
+            FinishedListing(two.row, "v1|2|0", two.fingerprint, nothing[1], searched=False),
+        ],
+        "v1",
+    )
+    (row,) = store.results(ResultQuery(view=ResultView.NOT_FOUND), 0, 10)
+    assert (row.listing_id, row.searched) == ("v1|1|0", True)
+    assert [r.searched for r in store.results(ResultQuery(), 0, 10)] == [True, False]
+    counts = store.counts(None)
+    assert (counts.scanned, counts.unsearched) == (1, 1)
+
+
 def test_retry_queues_errors_only(store: Store) -> None:
     scan_id = new_scan(store, listing(1), listing(2))
     finish(store, scan_id, match(1, A), match(2, None, MatchStatus.ERROR))

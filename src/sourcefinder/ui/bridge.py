@@ -20,9 +20,9 @@ class Bridge(QObject):
     Commands run in the order they were given. Results arrive in the interface thread.
     """
 
-    changed = (
-        Signal()
-    )  # the engine reported progress; carries no data because the window re-reads it
+    #: ScanProgress of the running scan. Time left and waiting times are only in here, the
+    #: stored progress does not have them.
+    changed = Signal(object)
     failed = Signal(object)  # an exception that the caller did not ask to handle
     _finished = Signal(object, object)
 
@@ -36,9 +36,9 @@ class Bridge(QObject):
         self._finished.connect(self._deliver, Qt.ConnectionType.QueuedConnection)
         self._unsubscribe = controller.subscribe(self._on_progress)
 
-    def _on_progress(self, _progress: Any) -> None:  # engine thread
+    def _on_progress(self, progress: Any) -> None:  # engine thread
         if not self._closed:
-            self.changed.emit()
+            self.changed.emit(progress)
 
     def query(
         self, work: Callable[[], Any], done: Callback, failed: Callback | None = None

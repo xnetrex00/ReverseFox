@@ -239,6 +239,22 @@ async def test_a_block_stops_and_nothing_is_retried(pages):
         assert page.status == 200 and "Gut" in page.html
 
 
+async def test_a_waiting_call_does_not_replace_the_question(pages):
+    captcha = "<h4>Geben Sie die angezeigten Zeichen im Bild ein:</h4>"
+    async with Site(lambda path, _: captcha if path == "/captcha" else "<h1>Gut</h1>") as site:
+        results = await asyncio.gather(
+            pages.load("Amazon", site.base + "/captcha", "h1"),
+            pages.load("Amazon", site.base + "/next", "h1"),
+            return_exceptions=True,
+        )
+        assert [type(r) for r in results] == [Blocked, Blocked]
+        assert str(results[0]) == str(results[1])
+        assert [path for path, *_ in site.requests] == ["/captcha"]
+        assert "/captcha" in pages._tabs["Amazon"].url
+        # A new attempt after the pause goes through.
+        assert "Gut" in (await pages.load("Amazon", site.base + "/next", "h1")).html
+
+
 def test_block_detection():
     assert looks_blocked(200, "https://www.google.com/sorry/index?q=x", "")
     assert looks_blocked(200, "https://www.ebay.de/splashui/captcha", "")

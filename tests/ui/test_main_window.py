@@ -10,7 +10,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QFileDialog
-from ui_harness import Harness, wait_until
+from ui_harness import Harness, pause, wait_until
 
 from sourcefinder.config import AppConfig
 from sourcefinder.models import (
@@ -148,12 +148,8 @@ def test_dismissed_notice_stays_away_but_a_new_event_shows(harness: Harness) -> 
     assert "2 stores" in window.notices.notices["interrupted"].text
 
 
-@pytest.mark.parametrize(
-    ("state", "button"), [(ScanState.WAITING, "Try Now"), (ScanState.PAUSED, "Resume Scan")]
-)
-def test_block_names_the_site_and_offers_a_way_on(
-    harness: Harness, state: ScanState, button: str
-) -> None:
+@pytest.mark.parametrize("state", [ScanState.RUNNING, ScanState.WAITING, ScanState.PAUSED])
+def test_block_names_the_site_and_offers_a_way_on(harness: Harness, state: ScanState) -> None:
     controller = FakeController()
     text = "Google asked for a CAPTCHA."
     later = datetime.now().astimezone().replace(hour=14, minute=20)
@@ -162,11 +158,45 @@ def test_block_names_the_site_and_offers_a_way_on(
     )
     window = harness.open(controller)
     notice = window.notices.notices["issue"]
-    waits = state is ScanState.WAITING
+    waits = state is not ScanState.PAUSED
     assert notice.text == text + (" The next try is at 14:20." if waits else "")
-    assert [action.value for action in notice.actions] == [button]
+    if state is ScanState.PAUSED:
+        assert notice.actions == ()
+        window.pause_button.click()
+        wait_until(lambda: calls(controller, "resume"))
+        return
+    assert [action.value for action in notice.actions] == ["Resume Scan"]
     window._act_on_notice(notice.actions[0], notice.scan_ids)
     wait_until(lambda: calls(controller, "resume") == [("resume", (1,))])
+
+
+def test_engine_events_add_what_the_store_does_not_know(harness: Harness) -> None:
+    controller = FakeController()
+    controller.add("shop", 1000, 200, state=ScanState.WAITING)
+    window = harness.open(controller)
+    stored = controller.progress((1,))
+    assert stored is not None
+    assert "issue" not in window.notices.notices
+    blocked = replace(
+        stored, state=ScanState.WAITING, issue=Issue.BLOCKED, message="Amazon.de waits."
+    )
+    window._on_engine_event(blocked)
+    harness.settle(window)
+    assert window.notices.notices["issue"].text == "Amazon.de waits."
+    assert window.state_label.text().startswith("Waiting")
+
+    window._on_engine_event(
+        replace(blocked, state=ScanState.RUNNING, issue=None, message="", eta_seconds=240)
+    )
+    harness.settle(window)
+    assert "issue" not in window.notices.notices
+    assert window.figures["Estimated Time Remaining"].value() == "4 min"
+
+    # a saved pause is newer than the last event
+    controller._scans[1].state = ScanState.PAUSED
+    harness.settle(window)
+    assert window.state_label.text().startswith("Paused")
+    assert window.pause_button.text() == "Resume Scan"
 
 
 def test_incomplete_scan_is_never_shown_as_complete(harness: Harness) -> None:
@@ -390,7 +420,7 @@ def test_fast_scrolling_does_not_queue_requests(harness: Harness) -> None:
     bar = window.table.verticalScrollBar()
     for step in range(200):
         bar.setValue(bar.maximum() * step // 199)
-        QTest.qWait(1)
+        pause(1)
     wait_until(lambda: window.model.row_at(99_999) is not None)
     assert len(asked) < 40
 

@@ -66,6 +66,8 @@ class Controller:
         self._callbacks: list[ProgressCallback] = []
         self._callback_lock = threading.Lock()
         self._last_usage: dict[str, Usage] = {}
+        #: What only the running scan knows: waits, blocks and the time estimate.
+        self._live: ScanProgress | None = None
 
         # Everything below is touched by the engine thread only.
         self._queue: deque[int] = deque()
@@ -123,7 +125,7 @@ class Controller:
                 ScanState.FAILED, f"The scan failed: {exc or type(exc).__name__}", Issue.UNKNOWN
             )
         finally:
-            self._run = self._run_task = None
+            self._run = self._run_task = self._live = None
         if outcome.state is ScanState.PAUSED:
             self._queue.appendleft(scan_id)
             self._held = True
@@ -142,7 +144,7 @@ class Controller:
                 await provider.aclose()
             raise
         self._run = ScanRun(
-            self._store, scan_id, config, listings, candidates, matcher, self._publish
+            self._store, scan_id, config, listings, candidates, matcher, self._publish_live
         )
         return await self._run.run()
 
@@ -168,6 +170,10 @@ class Controller:
         )
         if (progress := self.progress([scan_id])) is not None:
             self._publish(progress)
+
+    def _publish_live(self, progress: ScanProgress) -> None:
+        self._live = progress
+        self._publish(progress)
 
     def _publish(self, progress: ScanProgress) -> None:
         with self._callback_lock:
@@ -300,7 +306,18 @@ class Controller:
             return None
         # Newest first, but whatever is going on right now comes before that.
         lead = next((s for s in scans if s.state.is_active), scans[0])
-        return self._stored_progress([s.id for s in scans], lead.id)
+        progress = self._stored_progress([s.id for s in scans], lead.id)
+        live = self._live
+        if live is None or live.scan_id != lead.id or lead.state is not ScanState.RUNNING:
+            return progress
+        return replace(
+            progress,
+            state=live.state,
+            message=live.message,
+            issue=live.issue,
+            resumes_at=live.resumes_at,
+            eta_seconds=live.eta_seconds,
+        )
 
     def _stored_progress(self, scan_ids: Sequence[int], lead_id: int) -> ScanProgress:
         scan, counts = self._store.scan(lead_id), self._store.counts(scan_ids)

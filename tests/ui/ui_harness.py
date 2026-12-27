@@ -6,8 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from fake_controller import FakeController, fake_services
-from PySide6.QtCore import QSettings
-from PySide6.QtTest import QTest
+from PySide6.QtCore import QEventLoop, QSettings, QTimer
 
 from sourcefinder.config import AppConfig
 from sourcefinder.ui.main_window import MainWindow
@@ -42,14 +41,21 @@ class Harness:
         window.refresh()
         waited = 0
         while (window._reading or window._dirty) and waited < timeout:
-            QTest.qWait(5)
+            pause(5)
             waited += 5
-        QTest.qWait(30)
+        pause(30)
+
+
+def pause(milliseconds: int) -> None:
+    """Run the event loop. ``QTest.qWait`` keeps the interpreter lock and starves the workers."""
+    loop = QEventLoop()
+    QTimer.singleShot(milliseconds, loop.quit)
+    loop.exec()
 
 
 def wait_until(condition: Callable[[], object], timeout: int = 5000) -> None:
     waited = 0
     while not condition():
         assert waited < timeout, "timed out"
-        QTest.qWait(10)
+        pause(10)
         waited += 10

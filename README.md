@@ -1,0 +1,92 @@
+# SourceFinder
+
+SourceFinder reads the listings of an eBay.de store, finds the same products on Amazon.de and exports their links
+as a CSV file, one `https://www.amazon.de/dp/ASIN` per line. It is a desktop app for Windows, costs nothing to run
+and needs no account or key.
+
+## Use
+
+1. Start **SourceFinder**. Microsoft Edge or Google Chrome has to be installed (Edge is part of Windows).
+2. Paste the store's address or the seller's name.
+3. Choose how to search:
+   - **Text First**: codes (EAN), then the title, then a reverse image search if both led nowhere. More exact.
+   - **Image Search**: only a reverse image search with the address of the eBay picture. Fewer pages per product.
+4. Press **Start Scan**. The app opens a browser window of its own and works through the store by itself.
+5. Press **Export CSV**, or **Copy All Amazon Links** to paste them elsewhere.
+
+**Try it without the internet:** *Run Demo Scan* works through an invented store. Its products and links do not
+exist, and they are never part of the export over all stores.
+
+### What the results mean
+
+| Status | Meaning | Exported |
+|---|---|---|
+| Exact Match | Same product, by one of the strict rules in [docs/matching.md](docs/matching.md) | yes |
+| Review Required | Probably the same, but something is open. Approve or reject it in the side panel | after approval |
+| Not Found | Nothing on Amazon.de fits, or what came closest contradicts the listing | no |
+| Error | The product could not be processed. *Search Again* tries again | no |
+| Not Searched | A site was not available. The app returns to it by itself, or *Search Again* does | no |
+
+A missing product is better than a wrong link: a contradiction in EAN, model, size, colour, capacity or pack quantity
+always prevents an exact match.
+
+### Export
+
+CSV has one column and no header; the header `amazon_url` can be turned on in Settings. TXT (one link per line) and a
+plain ASIN list are in the menu next to the button. Files are UTF-8. Each product appears once, even if several
+listings or stores lead to it. Export one store or all of them.
+
+Whether another tool accepts the CSV file directly depends on that tool. The import of EZFOX has not been checked. The
+copied list has one link per line and can be pasted by hand.
+
+## What to expect
+
+- **Speed.** The app waits between two pages of the same site: 5 s on eBay, 6 s on Amazon, 15 s on Google (Settings).
+  That sets the pace, not the computer: at best about 600 products per hour with Text First and 240 with Image Search.
+  These are calculated limits. The speed of a real scan has not been measured yet and will be lower.
+- **Interruptions are fine.** Every finished product is saved at once. Pause, stop, close the app or lose power, and
+  continue later with *Resume Scan*. A repeated scan of a store searches only what is new or has changed.
+- **Blocks.** eBay, Google and Amazon may answer automated visits with a CAPTCHA or refuse access for a while.
+  SourceFinder never tries to get around that. It leaves the site alone for 30 minutes, then longer each time, goes on
+  with everything that does not need the site, and searches the rest later. You can answer the question in the browser
+  window and press *Try Now* to continue at once.
+- **Large stores.** eBay shows at most 10,000 results per search. The app divides larger stores by price. If part of a
+  store stays out of reach, the app says so instead of calling the scan complete.
+
+## Terms of the websites
+
+The app opens public pages in a normal browser, slowly and without signing in. The terms of eBay, Google and Amazon
+restrict or forbid automated access, and they may block your connection for a time. Whether to use the app under these
+conditions is your decision. Details are in [docs/providers.md](docs/providers.md).
+
+## Data on your computer
+
+Everything stays in `%LOCALAPPDATA%\SourceFinder`: the database, settings, logs, and the app's own browser profile.
+Pictures are compared in memory and never saved. Uninstalling or deleting the folder removes everything.
+
+## Development
+
+Python 3.12 and [uv](https://docs.astral.sh/uv/).
+
+```
+uv venv --python 3.12
+uv pip install -e ".[dev,onnx]"
+python -m sourcefinder            # start the app
+pytest -n 4                       # all tests except load tests
+pytest -m load -s tests/load      # 1,000, 10,000 and 100,000 listings, about 4 minutes
+ruff check . && ruff format --check .
+```
+
+| Path | Content |
+|---|---|
+| `src/sourcefinder/models.py`, `interfaces.py` | Types and interfaces that all parts share |
+| `src/sourcefinder/providers/` | Sources: eBay store pages, Amazon search, Google Lens, CSV import, demo store ([docs/providers.md](docs/providers.md)) |
+| `src/sourcefinder/matching/` | Decides whether two offers are the same product ([docs/matching.md](docs/matching.md)) |
+| `src/sourcefinder/engine/` | Scan queue, retry, pauses after a block, batching, progress |
+| `src/sourcefinder/db/`, `export/` | SQLite storage, CSV and TXT export |
+| `src/sourcefinder/ui/` | The window (PySide6) |
+| `packaging/` | Windows build: `packaging/build.ps1` creates `SourceFinder.exe` and the installer |
+
+`SOURCEFINDER_DATA_DIR` moves the data folder, `SOURCEFINDER_DEMO_DELAY` (seconds per request) slows the demo down.
+
+State of the work: [PROGRESS.md](PROGRESS.md). What has been tested, and what has not: [TEST_REPORT.md](TEST_REPORT.md).

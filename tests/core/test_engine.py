@@ -326,6 +326,10 @@ def test_block_is_left_alone_and_the_scan_continues_later(make_rig: MakeRig) -> 
     assert waiting.message == "Amazon asks for a CAPTCHA or refuses access."
     assert waiting.resumes_at is not None and waiting.eta_seconds is None
     assert waiting.scanned == 10
+    asked = rig.controller.progress()
+    assert asked is not None
+    assert (asked.state, asked.issue) == (ScanState.WAITING, Issue.BLOCKED)
+    assert asked.resumes_at is not None
     end = rig.finish()
     assert (end.scanned, end.matches, end.unsearched, end.issue) == (60, 60, 0, None)
     assert len(times) == 62

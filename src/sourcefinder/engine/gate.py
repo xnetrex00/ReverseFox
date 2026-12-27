@@ -144,6 +144,8 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
                     seconds = (exc.resets_at - datetime.now(UTC)).total_seconds()
                     self._wait(max(1.0, seconds), Issue.QUOTA, str(exc))
                 except Blocked as exc:
+                    if (known := self.suspended) is not None:
+                        raise known.copy() from exc  # the same block, met by a parallel call
                     pause = min(_LONGEST_BLOCK, exc.retry_after * 2**self._blocks)
                     self._blocks += 1
                     self._suspend(Issue.BLOCKED, str(exc), pause)

@@ -306,6 +306,7 @@ class ResultView(StrEnum):
     REVIEW = "review"
     #: REVIEW and NOT_FOUND without a decision: what the user can still settle by hand.
     OPEN = "open"
+    #: Searched without success.
     NOT_FOUND = "not_found"
     ERROR = "error"
 
@@ -340,6 +341,8 @@ class ResultRow:
     status: MatchStatus
     decision: Decision
     error: str | None = None
+    #: False if no search took place so far, so NOT_FOUND says nothing yet.
+    searched: bool = True
 
 
 @dataclass(frozen=True, slots=True)
