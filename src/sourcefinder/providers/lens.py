@@ -194,8 +194,11 @@ class GoogleLensProvider:
         self._pages = pages or browser.acquire(config)
         self._base = base
         self._requests = 0
+        #: Results by picture address that name Amazon.de and have not been opened.
+        self._unopened: dict[str, list[HiddenResult]] = {}
 
     async def by_image(self, image_url: str) -> list[Candidate]:
+        """Products with a readable link. ``unopened`` tells whether Google hides more of them."""
         if not image_url.startswith("https://"):
             return []
         self._requests += 1
@@ -210,29 +213,55 @@ class GoogleLensProvider:
             len(results.products),
             len(results.hidden),
         )
-        if results.products:
-            return results.products
-        opened = [
-            await self._open(urljoin(page.url, result.link), result.title)
-            for result in results.hidden[:MAX_OPENED]
-        ]
-        return list({c.asin: c for c in opened if c is not None}.values())
+        if not results.products and results.hidden:
+            self._unopened[image_url] = [
+                HiddenResult(urljoin(page.url, r.link), r.title)
+                for r in results.hidden[:MAX_OPENED]
+            ]
+        return results.products
 
-    async def _open(self, link: str, title: str) -> Candidate | None:
-        """Follow the link as a click would. None if it does not lead to a product."""
+    def unopened(self, image_url: str) -> bool:
+        """Whether ``more_by_image`` has something to open."""
+        return bool(self._unopened.get(image_url))
+
+    async def more_by_image(self, image_url: str) -> list[Candidate]:
+        """The next product behind Google's links. Each one costs a page of Amazon, not of Google.
+
+        So the second one is opened only if the first one did not settle the search. If Amazon
+        does not answer, the link stays for a later try.
+        """
+        while results := self._unopened.get(image_url):
+            result = results[0]
+            versions = await self._open(result.link, result.title)
+            results.pop(0)
+            if versions:
+                return versions
+        self._unopened.pop(image_url, None)
+        return []
+
+    async def _open(self, link: str, title: str) -> list[Candidate]:
+        """Follow the link as a click would. The product comes with its other sizes and colours."""
         page = await self._pages.load(AMAZON, link, amazon.PRODUCT_READY)
         asin = asin_from_link(page.url)
         if asin is None:
             log.info("Lens: a result for Amazon.de led to %s", urlsplit(page.url).hostname)
-            return None
-        product = amazon.read_product(page.html, asin, self.name)
-        product = replace(product, title=product.title or title, by_picture=True)
-        return product if product.title else None
+            return []
+        product, *others = amazon.read_product_page(page.html, asin, self.name) or [
+            Candidate(asin, title, source=self.name)
+        ]
+        same_look = product.image_urls
+        others = [
+            replace(c, by_picture=bool(same_look) and c.image_urls == same_look) for c in others
+        ]
+        return [replace(product, by_picture=True), *others] if product.title else []
 
     async def by_identifiers(self, codes: Sequence[str]) -> list[Candidate]:
         raise NotImplementedError("Google Lens takes only pictures")
 
     async def by_keywords(self, query: str, limit: int = 10) -> list[Candidate]:
+        raise NotImplementedError("Google Lens takes only pictures")
+
+    async def by_product(self, asin: str) -> list[Candidate]:
         raise NotImplementedError("Google Lens takes only pictures")
 
     def usage(self) -> Usage:

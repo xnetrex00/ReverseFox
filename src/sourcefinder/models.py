@@ -193,6 +193,8 @@ class MatchResult:
     alternatives: tuple[Candidate, ...] = ()
     #: Set for ERROR.
     error: str | None = None
+    #: ASIN whose own page could still make this an exact match. Not stored.
+    look_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

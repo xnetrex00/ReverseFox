@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from sourcefinder.interfaces import InvalidResponse
-from sourcefinder.models import Listing
+from sourcefinder.models import VERSIONS, Listing
 from sourcefinder.providers import amazon, lens
 from sourcefinder.providers.ebay_pages import read_item_page, read_shop_page
 
@@ -82,6 +82,22 @@ def test_amazon_results():
     assert amazon.read_results(empty, "x") == []
     with pytest.raises(InvalidResponse):
         amazon.read_results("<html><body>Neues Layout</body></html>", "x")
+
+
+@pytest.mark.parametrize(
+    ("label", "choice"),
+    [
+        ("Optionen: 2 Größen", {VERSIONS: "Größe"}),
+        ("Options: 12 sizes", {VERSIONS: "Größe"}),
+        ("Optionen: 3 Farben", {}),
+        ("Optionen: 1 Größe", {}),
+    ],
+)
+def test_amazon_results_with_several_sizes(label, choice):
+    page = f"""<div data-component-type="s-search-result" data-asin="B07ABCDEF1"><h2>Kabel</h2>
+    <span class="s-variation-options-text"><a class="s-variation-options-link"
+    aria-label="{label}">x</a></span></div>"""
+    assert amazon.read_results(page, "x")[0].attributes == choice
 
 
 def test_lens_results():

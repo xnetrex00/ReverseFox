@@ -8,6 +8,7 @@ import hashlib
 import io
 import ipaddress
 import logging
+import math
 import re
 import socket
 import warnings
@@ -104,6 +105,12 @@ def _smaller(url: str) -> str:
     """The same picture at 640 px. That is more than the comparison uses, and a fraction of the size."""
     url = _EBAY_SIZE.sub(r"\1/s-l640\2", url)
     return _AMAZON_FULL.sub(r"\1._SL640_\2", url)
+
+
+def thumbnail_address(url: str) -> str:
+    """The same picture at about 160 px, enough to see whether it is the same photo."""
+    url = _EBAY_SIZE.sub(r"\1/s-l225\2", url)
+    return _AMAZON_FULL.sub(r"\1._SL160_\2", url)
 
 
 def _host(url: str) -> str:
@@ -325,7 +332,10 @@ def _differs_locally(a: np.ndarray, b: np.ndarray, matrix: np.ndarray | None = N
         matrix = np.array([[width / a.shape[1], 0, 0], [0, height / a.shape[0], 0]], np.float64)
     zoom = float(np.sqrt(abs(np.linalg.det(matrix[:, :2]))))
     scale = min(1.0, _COMPARE_SIZE / max(height, width), 1.4 / max(zoom, 1e-6))
-    size = (max(_WINDOW + 3 * _SHIFT, round(width * scale)), max(_WINDOW + 3 * _SHIFT, round(height * scale)))
+    size = (
+        max(_WINDOW + 3 * _SHIFT, round(width * scale)),
+        max(_WINDOW + 3 * _SHIFT, round(height * scale)),
+    )
     second = cv2.cvtColor(cv2.resize(b, size, interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)
     second = cv2.GaussianBlur(second, (0, 0), 1.2)
 
@@ -337,9 +347,7 @@ def _differs_locally(a: np.ndarray, b: np.ndarray, matrix: np.ndarray | None = N
     first = cv2.GaussianBlur(cv2.warpAffine(gray, onto, size), (0, 0), 1.2)
     covered = cv2.warpAffine(np.full(gray.shape, 255, np.uint8), onto, size) > 250
 
-    padded = cv2.copyMakeBorder(
-        second, _SHIFT, _SHIFT, _SHIFT, _SHIFT, cv2.BORDER_REPLICATE
-    )
+    padded = cv2.copyMakeBorder(second, _SHIFT, _SHIFT, _SHIFT, _SHIFT, cv2.BORDER_REPLICATE)
     weak = 0
     # The outermost pixels depend on where the plain border was cut off.
     for top in range(_SHIFT, size[1] - _WINDOW - _SHIFT + 1, _STEP):
@@ -351,7 +359,11 @@ def _differs_locally(a: np.ndarray, b: np.ndarray, matrix: np.ndarray | None = N
             if contrast[1] < 14:
                 continue
             around = padded[top : top + _WINDOW + 2 * _SHIFT, left : left + _WINDOW + 2 * _SHIFT]
-            found = cv2.matchTemplate(around, first[area], cv2.TM_CCOEFF_NORMED).max() if contrast[0] >= 3 else 0.0
+            found = (
+                cv2.matchTemplate(around, first[area], cv2.TM_CCOEFF_NORMED).max()
+                if contrast[0] >= 3
+                else 0.0
+            )
             weak += float(found) < _LOCAL_AGREEMENT
             if weak >= 2:  # windows overlap, so a real difference shows up more than once
                 return True
@@ -373,6 +385,27 @@ def same_picture(a: Picture, b: Picture) -> Likeness | None:
     if _chroma_distance(a.lab, b.lab) > _CHROMA_LIMIT:
         return Likeness.RECOLORED
     return Likeness.EDITED if _differs_locally(a.work, b.work) else Likeness.SAME
+
+
+@dataclass(frozen=True, slots=True)
+class Thumbnail:
+    """What tells from a small picture whether a larger one is worth loading."""
+
+    phash: int
+    dhash: int
+    aspect: float
+
+    @classmethod
+    def of(cls, picture: Picture) -> Thumbnail:
+        return cls(picture.phash, picture.dhash, picture.aspect)
+
+    def resembles(self, other: Thumbnail) -> bool:
+        """Looser than ``same_picture``, which has the last word."""
+        return (
+            abs(math.log(self.aspect / other.aspect)) < 0.2
+            and (self.phash ^ other.phash).bit_count() <= 16
+            and (self.dhash ^ other.dhash).bit_count() <= 20
+        )
 
 
 def aligned_picture(a: Picture, b: Picture) -> Likeness | None:

@@ -12,8 +12,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from ..models import Candidate, Evidence, Verdict
-from .compare import Check, Level, compare, title_similarity
+from ..models import VERSIONS, Candidate, Evidence, Verdict
+from .compare import VERSION_KINDS, Check, Level, compare, title_similarity
 from .facts import Product
 from .images import ImageVerdict, Likeness
 
@@ -43,6 +43,7 @@ _SETTLED_BY_GTIN = {
     "target",
     "part",
     "versions",
+    "amazon_versions",
 }
 # Weaker: Amazon's search returned only this product for the EAN.
 _SETTLED_BY_SEARCH = {
@@ -60,9 +61,10 @@ _SETTLED_BY_SEARCH = {
     "bundle",
     "thin",
     "versions",
+    "amazon_versions",
 }
-_SETTLED_BY_MPN = {"number", "model_partial", "bundle", "versions"}
-_SETTLED_BY_MODEL = {"thin", "versions"}
+_SETTLED_BY_MPN = {"number", "model_partial", "bundle", "versions", "amazon_versions"}
+_SETTLED_BY_MODEL = {"thin", "versions", "amazon_versions"}
 # The same photo shows the same product. It does not show which size, length or pack count is sold.
 _SETTLED_BY_PICTURE = {"thin", "bundle"}
 _SETTLED_BY_MAIN_PICTURE = _SETTLED_BY_PICTURE | {"color", "material", "flavor", "model_partial"}
@@ -115,19 +117,59 @@ class Assessment:
         return any(c.level is Level.HARD for c in self.checks) and "gtin" in self.kinds
 
 
+def is_other_version(a: Assessment) -> bool:
+    """Rejected, but perhaps only because Amazon showed another size or colour of the right product."""
+    return a.rejected and all(c.kind in VERSION_KINDS for c in a.checks if c.level is Level.HARD)
+
+
+def page_helps(a: Assessment) -> bool:
+    """Whether the product's own page on Amazon could make this an exact match.
+
+    It names size, colour and pack count, and lists the product's other versions. That helps if the
+    product as such is right, and only the version is open or wrong.
+    """
+    if has_details(a.candidate) or (a.rejected and not is_other_version(a)):
+        return False
+    same_photo = a.image is not None and a.image.likeness in (
+        Likeness.SAME,
+        Likeness.EDITED,
+        Likeness.RECOLORED,
+    )
+    same_model = bool(a.kinds & {"mpn", "model"}) and "brand" in a.kinds
+    if not ((same_photo and a.title_score >= 0.45) or (same_model and a.title_score >= 0.5)):
+        return False
+    recolored = a.image is not None and a.image.likeness is Likeness.RECOLORED
+    open_ones = [
+        c
+        for c in a.checks
+        if c.level is Level.HARD
+        or (c.level is Level.BLOCK and not c.minor and c.kind not in _SETTLED_BY_MAIN_PICTURE)
+    ]
+    if any(c.kind not in VERSION_KINDS | {"amazon_versions"} for c in open_ones):
+        return False
+    # What only the Amazon title states, the listing's page has to answer.
+    return recolored or any(
+        c.level is Level.HARD or c.only == "eBay" or c.kind == "color_differs" for c in open_ones
+    )
+
+
 def is_thin(candidate: Candidate) -> bool:
     """True for candidates that are little more than a title and a thumbnail, as image search delivers them."""
     return not (
         candidate.gtins
-        or candidate.brand
         or candidate.mpn
         or candidate.model
         or candidate.color
         or candidate.size
         or candidate.dimensions
         or candidate.quantity
-        or candidate.attributes
+        or has_details(candidate)
     )
+
+
+def has_details(candidate: Candidate) -> bool:
+    """Whether the product's own page has been read. A result page tells only that it has versions."""
+    return bool(candidate.brand or candidate.attributes.keys() - {VERSIONS})
 
 
 def assess(
@@ -271,7 +313,12 @@ def _way(a: Assessment) -> tuple[str | None, list[Check]]:
         "model_weak",
     }
     # A badge, or perhaps another number on the pack: every detail in the titles has to agree.
-    if likeness is Likeness.EDITED and (brand or details) and title >= 0.75 and not left({"thin"}, minor=False):
+    if (
+        likeness is Likeness.EDITED
+        and (brand or details)
+        and title >= 0.75
+        and not left({"thin"}, minor=False)
+    ):
         return "image", []
     if brand and details and not left({"thin", "versions"}, minor=False):
         # Both titles say the same, down to version, size and quantity.

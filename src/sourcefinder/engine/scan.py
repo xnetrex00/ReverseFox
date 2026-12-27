@@ -28,7 +28,9 @@ from ..interfaces import (
     CAP_IDENTIFIER,
     CAP_IMAGE,
     CAP_KEYWORD,
+    CAP_PRODUCT,
     CandidateProvider,
+    HidesResults,
     InvalidResponse,
     ListingProvider,
     Matcher,
@@ -55,6 +57,7 @@ from ..models import (
 )
 from .batcher import Batcher
 from .gate import Outage, ProviderGate, Suspend
+from .words import covers, words_of
 
 log = logging.getLogger(__name__)
 
@@ -83,9 +86,11 @@ _REPORT_EVERY = 300.0
 #: So long the browser stays open for the user to answer a site's question, before the next
 #: store gets it.
 _PATIENCE = 300.0
+#: Amazon pages opened for one listing to settle its size, colour or pack count, at most.
+_PRODUCT_PAGES = 2
 
 _CAPABILITIES = {
-    SearchMode.CASCADE: {CAP_IDENTIFIER, CAP_KEYWORD, CAP_IMAGE},
+    SearchMode.CASCADE: {CAP_IDENTIFIER, CAP_KEYWORD, CAP_IMAGE, CAP_PRODUCT},
     SearchMode.IMAGE: {CAP_IMAGE},
 }
 
@@ -186,6 +191,8 @@ class ScanRun:
         #: SQLite and GPU work each get one thread; reads for progress must not wait for writes.
         self._writer = ThreadPoolExecutor(1, "db-writer")
         self._reader = ThreadPoolExecutor(1, "db-reader")
+        #: Looking for a title takes some milliseconds, which should not hold up the progress.
+        self._finder = ThreadPoolExecutor(1, "db-finder")
         self._match_thread = ThreadPoolExecutor(1, "matcher")
 
         self._enricher = Batcher(
@@ -202,6 +209,11 @@ class ScanRun:
                 parallel=gate.provider.concurrency,
             )
             for gate in self._with(CAP_IDENTIFIER)
+        }
+        #: As many calls as the gate lets through. The others wait here, where they can still do
+        #: without their page.
+        self._turns = {
+            gate.name: asyncio.Semaphore(max(1, gate.provider.concurrency)) for gate in self._gates
         }
         #: One lock per question that is being asked, so that the next one finds the answer.
         self._asking: WeakValueDictionary[tuple[str, str, str], asyncio.Lock] = (
@@ -222,6 +234,12 @@ class ScanRun:
         self._used_before = {g.name: g.provider.usage().requests for g in self._all_gates}
         #: Listings whose text search is over, and those of them that went on to pictures.
         self._text_done = self._to_pictures = 0
+        #: Products behind hidden results of the picture search, by picture address.
+        self._opened: dict[str, list[Candidate]] = {}
+        #: Listings that are being searched by their picture or wait for that.
+        self._at_pictures = 0
+        #: Listings whose product was on a result page that had been loaded for another one.
+        self._already_loaded = 0
         self._picture_queue = asyncio.Semaphore(_PICTURE_QUEUE)
         self._expected: int | None = None
         self._active: set[asyncio.Task[None]] = set()
@@ -255,6 +273,8 @@ class ScanRun:
         asked = [self._scan.mode, *sorted(gate.name for gate in self._gates)]
         if self._scan.mode is SearchMode.CASCADE and self._config.search.read_item_pages:
             asked.append("item_pages_if_needed")
+        if self._with(CAP_PRODUCT):
+            asked.append("versions")
         return Reuse(
             source=self._scan.source,
             rules=rules_of(self._matcher.version, self._config.matching),
@@ -372,7 +392,7 @@ class ScanRun:
                 await provider.aclose()
             except Exception:
                 log.exception("Closing %s failed", provider.name)
-        for executor in (self._match_thread, self._reader, self._writer):
+        for executor in (self._match_thread, self._finder, self._reader, self._writer):
             await asyncio.to_thread(executor.shutdown)
 
     # ----------------------------------------------------------------- discovery
@@ -534,9 +554,25 @@ class ScanRun:
     async def _search_possible(self) -> None:
         """Hold the listings back while every search site is out of reach."""
         since = time.monotonic()
-        while self._gates and all(g.suspended_for_now for g in self._gates):
+        while self._gates and (
+            all(g.suspended_for_now for g in self._gates)
+            or (self._text_is_away() and self._pictures_busy())
+        ):
             await self._step_aside(self._gates, since)
             await asyncio.sleep(_POLL)
+
+    def _text_is_away(self) -> bool:
+        text = [*self._with(CAP_KEYWORD), *self._with(CAP_IDENTIFIER)]
+        return bool(text) and all(g.suspended_for_now for g in text)
+
+    def _pictures_busy(self) -> bool:
+        """Whether the picture search has enough to do for the next minute.
+
+        It is by far the slowest search. While the text search is out of reach, it takes listings
+        that the text search might settle, but only as many as it needs to stay busy. Otherwise
+        thousands of them would line up for it within a minute.
+        """
+        return self._at_pictures >= sum(g.provider.concurrency for g in self._with(CAP_IMAGE)) + 2
 
     async def _back(self, gates: Sequence[ProviderGate[Any]]) -> None:
         """Wait until one of the suspended ``gates`` may be tried again."""
@@ -640,7 +676,7 @@ class ScanRun:
         since = self._oldest_answer(item)
         candidates: dict[str, Candidate] = {}
         result: MatchResult | None = None
-        searched = bool(self._gates)
+        searched, later = bool(self._gates), False
         asked: set[str] = set()
 
         def is_exact() -> bool:
@@ -650,9 +686,10 @@ class ScanRun:
             return result is None or result.status is MatchStatus.NOT_FOUND
 
         def postpone(reason: Suspend) -> None:
-            nonlocal searched
+            nonlocal searched, later
             searched = False
-            self._deferred |= reason.until is not None
+            if reason.until is not None:
+                self._deferred = later = True
 
         async def search(requests: Iterable[_Request]) -> None:
             nonlocal result
@@ -668,10 +705,35 @@ class ScanRun:
                 if is_exact():
                     return
 
+        opened: set[str] = set()
+
+        async def look_closer() -> None:
+            """Amazon showed the right product, but perhaps in another size, colour or pack.
+
+            Its own page lists them all. That is one page instead of up to three: the listing's
+            own page, the search for its code and the picture search.
+            """
+            while result is not None and not is_exact() and len(opened) < _PRODUCT_PAGES:
+                asin = result.look_at
+                if asin is None or asin in opened:
+                    return
+                opened.add(asin)
+                try:
+                    await search(self._by_product(asin, since))
+                except InvalidResponse:
+                    return
+                except ProviderUnavailable as exc:
+                    if isinstance(exc, PageFailed) and item.row not in self._failed_once:
+                        raise
+                    return  # it has to do without
+
         if self._scan.mode is SearchMode.CASCADE:
-            await search(self._by_code(listing, since, asked))
+            await search([partial(self._among_loaded, listing, since)])
+            if not is_exact():
+                await search(self._by_code(listing, since, asked))
             if not is_exact():
                 await search(self._by_title(listing, since, asked))
+            await look_closer()
             # If the title could not be searched, nobody knows yet whether the page is needed.
             if not is_exact() and searched and self._needs_details(listing):
                 try:
@@ -695,9 +757,12 @@ class ScanRun:
                     if is_open():
                         again = self._another_title(listing, before, asked, bool(candidates))
                         await search(self._by_title(listing, since, asked, again))
+                    await look_closer()
         self._text_done += 1
 
-        if is_open() and (requests := list(self._image_requests(listing, since))):
+        # What the text search could not settle for now comes back later. See ``_pictures_busy``.
+        enough = later and self._pictures_busy()
+        if is_open() and not enough and (requests := list(self._image_requests(listing, since))):
             self._to_pictures += 1
             if self._scan.mode is SearchMode.CASCADE:
                 async with self._picture_queue:
@@ -705,14 +770,42 @@ class ScanRun:
                     # The details are kept even if the app closes before its turn comes.
                     waiting = result or _not_found(listing.listing_id, "Waits for its turn.")
                     self._save(item, listing, waiting, False)
-                    await search(requests)
+                    self._at_pictures += 1
+                    try:
+                        await search(requests)
+                    finally:
+                        self._at_pictures -= 1
             else:
                 await search(requests)
+
+            await look_closer()
 
         if result is None:
             reason = "No Amazon.de product was found." if searched else str(self._search_off())
             result = _not_found(listing.listing_id, reason)
         return listing, result, searched
+
+    async def _among_loaded(self, listing: Listing, since: float) -> list[Candidate]:
+        """Products of result pages loaded for other listings, if one is an exact match.
+
+        Those pages were not searched for this listing, so a better product may be missing on
+        them. Therefore only a product counts that has nearly all the words, and all the numbers.
+        """
+        queries = self._matcher.queries(listing)
+        words = words_of(queries[0]) if queries else []
+        for gate in self._with(CAP_KEYWORD) if words else ():
+            found = await self._in(
+                self._finder, self._store.known_products, gate.name, words, since
+            )
+            if not any(covers(c.title, words) for c in found):
+                continue
+            # The matcher sees all of them, because another version may fit as well.
+            result = await self._decide(listing, found)
+            best = result.candidate
+            if result.status is MatchStatus.EXACT and best and covers(best.title, words):
+                self._already_loaded += 1
+                return found
+        return []
 
     def _by_code(self, listing: Listing, since: float, asked: set[str]) -> Iterator[_Request]:
         codes = [c for c in self._matcher.identifiers(listing) if c not in asked]
@@ -742,20 +835,63 @@ class ScanRun:
         self, listing: Listing, since: float, asked: set[str], queries: list[str] | None = None
     ) -> Iterator[_Request]:
         engine = self._config.engine
-        limit = engine.max_candidates
+        limit = engine.results_per_search
         if queries is None:
             queries = self._matcher.queries(listing)[: engine.max_keyword_queries]
         for query in [q for q in queries if q not in asked]:
             asked.add(query)
             for gate in self._with(CAP_KEYWORD):
                 request = partial(gate.provider.by_keywords, query, limit)
-                yield partial(self._cached, gate, "keyword", f"{limit}:{query}", since, request)
+                key = f"{limit}:{query}"
+                loaded = partial(self._among_loaded, listing, since)
+                yield partial(self._cached, gate, "keyword", key, since, request, loaded)
 
     def _image_requests(self, listing: Listing, since: float) -> Iterator[_Request]:
         for url in listing.image_urls[:1]:
             for gate in self._with(CAP_IMAGE):
-                request = partial(gate.provider.by_image, url)
-                yield partial(self._cached, gate, "image", picture_key(url), since, request)
+                yield partial(self._pictures, gate, url, since)
+                if isinstance(gate.provider, HidesResults):
+                    yield from [partial(self._more_pictures, gate, gate.provider, url)] * 2
+
+    async def _pictures(
+        self, gate: ProviderGate[CandidateProvider], url: str, since: float
+    ) -> list[Candidate]:
+        key, provider = picture_key(url), gate.provider
+
+        def unopened() -> bool:
+            return isinstance(provider, HidesResults) and provider.unopened(url)
+
+        async def ask() -> list[Candidate]:
+            if unopened():
+                return []  # Google has answered, only Amazon was out of reach since then
+            found = await gate.call(partial(provider.by_image, url), _CALL_TIMEOUT)
+            if not unopened():
+                await self._remember(gate, "image", {key: found})
+            return found
+
+        return await self._once(gate, "image", key, since, ask)
+
+    async def _more_pictures(
+        self, gate: ProviderGate[CandidateProvider], provider: HidesResults, url: str
+    ) -> list[Candidate]:
+        """What the picture search has left out, because it costs a page of the other site.
+
+        The call goes through that site's gate: if Amazon is blocked, Google can still be asked.
+        """
+        if not provider.unopened(url):
+            return []
+        opener = next(iter(self._with(CAP_KEYWORD)), gate)
+        found = await opener.call(partial(provider.more_by_image, url), _CALL_TIMEOUT)
+        self._opened.setdefault(url, []).extend(found)
+        await self._remember(gate, "image", {picture_key(url): self._opened[url]})
+        if not provider.unopened(url):
+            del self._opened[url]
+        return found
+
+    def _by_product(self, asin: str, since: float) -> Iterator[_Request]:
+        for gate in self._with(CAP_PRODUCT):
+            request = partial(gate.provider.by_product, asin)
+            yield partial(self._cached, gate, "product", asin, since, request)
 
     async def _by_codes(
         self, gate: ProviderGate[CandidateProvider], codes: list[str], since: float
@@ -794,9 +930,16 @@ class ScanRun:
         key: str,
         since: float,
         request: _Request,
+        loaded: _Request | None = None,
     ) -> list[Candidate]:
+        """``loaded`` may answer without a page. It is asked when the page's turn has come: until
+        then the pages of similar listings have arrived, which often stand next to each other."""
+
         async def ask() -> list[Candidate]:
-            found = await gate.call(request, _CALL_TIMEOUT)
+            async with self._turns[gate.name]:
+                if loaded is not None and (known := await loaded()):
+                    return known
+                found = await gate.call(request, _CALL_TIMEOUT)
             await self._remember(gate, kind, {key: found})
             return found
 
@@ -817,10 +960,16 @@ class ScanRun:
         """
         lock = self._asking.setdefault((gate.name, kind, key), asyncio.Lock())
         async with lock:
+            keys = [key]
+            if kind == "keyword" and not since:
+                # Up to version 0.4 answers had ten products. They do for another decision.
+                keys.append(f"10:{key.partition(':')[2]}")
             known = await self._in(
-                self._reader, self._store.cached_candidates, gate.name, kind, [key], since
+                self._reader, self._store.cached_candidates, gate.name, kind, keys, since
             )
-            return known[key] if key in known else await ask()
+            return next((known[k] for k in keys if k in known), None) or (
+                [] if known else await ask()
+            )
 
     async def _remember(
         self, gate: ProviderGate[CandidateProvider], kind: str, found: dict[str, list[Candidate]]
@@ -831,7 +980,18 @@ class ScanRun:
         max_age = self._config.engine.keep_answers_days * _DAY
         if policy.max_age_seconds is not None:
             max_age = min(max_age, policy.max_age_seconds)
-        await self._in(self._writer, self._store.save_candidates, gate.name, kind, found, max_age)
+        loop = asyncio.get_running_loop()
+        # Handed to the database at once and not taken back when the scan is stopped: the page was
+        # loaded, and after Resume it would be loaded again.
+        saved = loop.run_in_executor(
+            self._writer, self._store.save_candidates, gate.name, kind, found, max_age
+        )
+        if CAP_KEYWORD in gate.provider.capabilities:
+            products = [c for candidates in found.values() for c in candidates]
+            saved = loop.run_in_executor(
+                self._writer, self._store.save_products, gate.name, products
+            )
+        await asyncio.shield(saved)
 
     async def _match_batch(self, jobs: list[MatchJob]) -> list[MatchResult]:
         try:
@@ -886,7 +1046,8 @@ class ScanRun:
         pages = ", ".join(f"{g.name} {g.provider.usage().requests}" for g in self._all_gates)
         log.info(
             "Scan %d: %s, %d of %d products done, %d matches, %d to review, %d errors, %d put back;"
-            " %d in work, %d went on to pictures; requests: %s",
+            " %d in work, %d answered from pages already loaded, %d went on to pictures;"
+            " requests: %s",
             p.scan_id,
             p.state,
             p.scanned,
@@ -896,6 +1057,7 @@ class ScanRun:
             p.errors,
             p.unsearched,
             len(self._active),
+            self._already_loaded,
             self._to_pictures,
             pages,
         )
@@ -989,14 +1151,29 @@ def _first(errors: ExceptionGroup) -> Exception:
 
 
 def _news(known: dict[str, Candidate], found: Iterable[Candidate]) -> dict[str, Candidate]:
-    """What an answer adds: new products, and known ones that the picture has confirmed."""
+    """What an answer adds: new products, details of known ones, and that the picture fits."""
     news: dict[str, Candidate] = {}
     for c in found:
         if (old := known.get(c.asin)) is None:
             news.setdefault(c.asin, c)
+        elif _has_details(c) and not _has_details(old):
+            # A code that Amazon was only asked for is not one that the page states.
+            codes = c if c.gtins or not old.gtins else old
+            news[c.asin] = replace(
+                c,
+                gtins=codes.gtins,
+                source=codes.source,
+                by_picture=c.by_picture or old.by_picture,
+                image_urls=c.image_urls or old.image_urls,
+            )
         elif c.by_picture and not old.by_picture:
             news[c.asin] = replace(old, by_picture=True, image_urls=old.image_urls or c.image_urls)
     return news
+
+
+def _has_details(c: Candidate) -> bool:
+    """Whether this is from the product's own page. Results tell only that it has versions."""
+    return bool(c.brand or c.attributes.keys() - {VERSIONS})
 
 
 def _not_found(listing_id: str, detail: str) -> MatchResult:

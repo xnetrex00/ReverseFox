@@ -69,7 +69,9 @@ class EngineConfig:
     network_concurrency: int = 16
     #: Every query loads a page, which takes seconds.
     max_keyword_queries: int = 1
-    max_candidates: int = 10
+    #: Products to compare per search. A result page of Amazon holds about 50, and all of them are
+    #: loaded anyway.
+    results_per_search: int = 60
     max_attempts: int = 3
     #: Scanning a store again searches only new and changed listings. Matches of the others are
     #: kept, and those without a match are searched again after this time.

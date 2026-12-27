@@ -316,7 +316,7 @@ def test_captcha_in_the_middle(controller: Controller, sites: Sites) -> None:
     assert waiting.resumes_at is not None
     # Pages that were under way in the other tabs may still arrive. Then it is left alone.
     before = sites.loads["Amazon"]
-    assert before <= 5 + 3
+    assert before <= 5 + 2 * 3  # there are no pauses here, so each tab may start another one
     time.sleep(1)
     assert sites.loads["Amazon"] == before
     controller.resume()  # the user has answered the question

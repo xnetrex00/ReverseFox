@@ -7,15 +7,17 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 
 import pytest
-from fakes import FakeAmazon, FakeMatcher, FakeStore, Rig, make_listing
+from fakes import FakeAmazon, FakeMatcher, FakeStore, Rig, asin, make_listing
 
 from sourcefinder.config import AppConfig
 from sourcefinder.db import Store
 from sourcefinder.engine import scan as scan_module
+from sourcefinder.engine.words import covers
 from sourcefinder.identifiers import normalize_gtin
 from sourcefinder.interfaces import CAP_IDENTIFIER, CAP_IMAGE, CAP_KEYWORD, Blocked
 from sourcefinder.models import (
     VERSIONS,
+    Candidate,
     Listing,
     MatchJob,
     MatchResult,
@@ -155,6 +157,47 @@ def test_a_second_search_needs_a_reason(
     rig.shop.enrich = enrich  # type: ignore[method-assign]
     rig.scan()
     assert amazon.calls == asked
+
+
+class ShowsAll(FakeAmazon):
+    """Every result page has all products of the shop, as with a shop that sells one brand."""
+
+    async def by_keywords(self, query: str, limit: int = 10):  # type: ignore[no-untyped-def]
+        await super().by_keywords(query, limit)
+        return [
+            Candidate(asin(n), f"Acme Lampe Modell {n}", image_urls=(f"https://x/{n}",))
+            for n in range(self.known)
+        ]
+
+
+def test_products_on_a_page_that_is_already_loaded_need_no_other(make_rig: MakeRig) -> None:
+    listings = [replace(make_listing(n), title=f"Acme Lampe Modell {n}") for n in range(40)]
+    rig = make_rig(listings, amazon := ShowsAll(known=38, delay=0.05), matcher=FakeMatcher())
+    _, end = rig.scan()
+    assert end.matches == 38
+    # Those that waited for their turn did without. The last two are really not there.
+    assert len(amazon.calls) <= 2 * amazon.concurrency + 2
+    assert {"keyword:Acme Lampe Modell 38", "keyword:Acme Lampe Modell 39"} <= set(amazon.calls)
+
+    # A scan that searches everything again uses only pages of its own.
+    amazon.calls.clear()
+    rig.controller.start(["shop"], full=True)
+    assert rig.finish().matches == 38
+    assert 3 <= len(amazon.calls) <= 2 * amazon.concurrency + 2
+
+
+@pytest.mark.parametrize(
+    ("title", "words", "enough"),
+    [
+        ("Bosch GSR 12V-15 Akkuschrauber für Holz", "bosch gsr 12v 15 akkuschrauber", True),
+        ("Bosch GSR 18V-15 Akkuschrauber für Holz", "bosch gsr 12v 15 akkuschrauber", False),
+        ("Schreibtischlampe LED dimmbar Schwarz", "schreibtisch lampe led dimmbar", True),
+        ("Tischlampe LED dimmbar Schwarz", "schreibtisch lampe led dimmbar usb", False),
+        ("Acme Lampe", "acme lampe", False),  # two words say too little
+    ],
+)
+def test_nearly_all_words_and_every_number(title: str, words: str, enough: bool) -> None:
+    assert covers(title, words.split()) is enough
 
 
 def test_several_versions_need_the_page_first(make_rig: MakeRig) -> None:
@@ -297,3 +340,50 @@ def _finished_run(rig: Rig):  # type: ignore[no-untyped-def]
     )
     run.counts = rig.store.counts([scan_id])  # type: ignore[attr-defined]
     return run
+
+
+def test_google_gets_no_queue_of_products_that_only_wait_for_amazon(make_rig: MakeRig) -> None:
+    """While Amazon is blocked, the slow picture search takes only as many as keep it busy."""
+    amazon = Amazon(by_title=300, known=300)
+    blocks = [Blocked("Amazon", retry_after=2.0)]
+    amazon.hook = lambda what: blocks.pop() if blocks else None
+    google = lens(delay=0.2)
+    rig = make_rig(pictures(300), amazon, google)
+    _, end = rig.scan()
+    assert (end.matches, end.unsearched) == (300, 0)
+    # Busy until Amazon was back, but no backlog after that.
+    assert 0 < len(google.calls) <= 2.0 / 0.2 * google.concurrency + 10
+
+
+class Hides(FakeAmazon):
+    """Google Lens with two results that have to be opened. The first one is a wrong product."""
+
+    left: dict[str, int]
+
+    async def by_image(self, image_url: str) -> list[Candidate]:
+        await super().by_image(image_url)
+        self.left.setdefault(image_url, 2)
+        return []
+
+    def unopened(self, image_url: str) -> bool:
+        return self.left.get(image_url, 0) > 0
+
+    async def more_by_image(self, image_url: str) -> list[Candidate]:
+        await self.step(f"open:{image_url}")
+        self.left[image_url] -= 1
+        number = int(image_url) + 100 * self.left[image_url]
+        return [Candidate(asin(number), f"Product {number}")]
+
+
+def test_hidden_results_are_opened_one_by_one_through_amazons_gate(make_rig: MakeRig) -> None:
+    google = Hides(capabilities=(CAP_IMAGE,))
+    google.name, google.left = "lens", {}
+    blocked = Blocked("Amazon", retry_after=0.3)
+    google.hook = lambda what: (
+        blocked if what == "open:1" and google.calls.count(what) == 1 else None
+    )
+    rig = make_rig(pictures(3)[1:], Amazon(by_title=0, known=0), google, matcher=FakeMatcher())
+    _, end = rig.scan()
+    assert end.matches == 2
+    # Amazon's block costs no second page of Google, and Google itself does not count as blocked.
+    assert sorted(google.calls) == ["image:1", "image:2", *["open:1"] * 3, *["open:2"] * 2]

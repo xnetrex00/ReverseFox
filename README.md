@@ -81,7 +81,8 @@ copied list has one link per line and can be pasted by hand.
 
 - **Speed.** The app waits between two pages of the same site. The pause gets shorter while a site answers, down to 3 s
   on eBay and Amazon and 10 s on Google (Settings), and much longer after a block. That sets the pace, not the computer:
-  at best 600 to 1,200 products per hour with Text First and 360 with Image Search. These are calculated limits. The
+  at best 600 to 1,200 products per hour with Text First and 360 with Image Search. Products that were already on a
+  result page loaded for another one come on top, because they need no page. These are calculated limits. The
   speed of a real scan with this version has not been measured yet and will be lower.
 - **A site asks a question.** The app does not solve CAPTCHAs. It shows the browser window and a notification, and goes
   on with everything that does not need the site. Once you have answered the question, the scan continues by itself.

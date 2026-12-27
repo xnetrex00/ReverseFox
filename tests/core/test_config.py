@@ -25,14 +25,14 @@ def test_unknown_and_mistyped_values_are_ignored(tmp_path: Path) -> None:
     raw = {
         "from_a_newer_version": 1,
         "export_header": "yes",
-        "engine": {"max_attempts": "many", "max_candidates": 5},
+        "engine": {"max_attempts": "many", "results_per_search": 5},
         "matching": {"exact_threshold": 95},
     }
     path.write_text(json.dumps(raw), "utf-8")
     config = load_config(path)
     assert config.export_header is False
     assert config.engine.max_attempts == AppConfig().engine.max_attempts
-    assert config.engine.max_candidates == 5
+    assert config.engine.results_per_search == 5
     assert config.matching.exact_threshold == 95.0
 
 

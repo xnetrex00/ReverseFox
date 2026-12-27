@@ -648,6 +648,9 @@ class DemoCandidateProvider:
         keys += _lookalikes(_product(product).template, product, 3)
         return [_candidate(*key, self.name, by_picture=True) for key in keys]
 
+    async def by_product(self, asin: str) -> list[Candidate]:
+        raise NotImplementedError("The demo catalogue has no product pages")
+
     def usage(self) -> Usage:
         return Usage(self.name, requests=self._requests)
 

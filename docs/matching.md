@@ -14,7 +14,9 @@ itself: it writes the search queries, and the engine hands it the products that 
      such goods do not differ in it (the length of a lamp, but not of a cable), or if only the long Amazon title
      goes into it (parts of a set, the year of a model);
    - *conflict*: they contradict each other. The product is rejected, whatever else agrees.
-3. **Compare pictures** (`images.py`), only for the best four candidates that are still possible and undecided.
+3. **Compare pictures** (`images.py`) with the best four candidates that are still possible and undecided. All other
+   products of the result page are compared as thumbnails of 160 px, and up to four that seem to show the same photo
+   are then compared in full. This includes products that were rejected only for their size, colour or pack count.
 4. **Decide** (`score.py`). An exact match needs a confidence of at least 90 (setting) *and* one of the ways below
    with no open question left that this way does not settle.
 
@@ -29,9 +31,16 @@ itself: it writes the search queries, and the engine hands it the products that 
 | Same picture with a change | a badge, for example; 75 % title similarity, and the same brand or a matching detail | none |
 | Title | same brand, a matching detail such as a size, and at least 90 % of both titles found in each other; or 85 % title similarity and pictures that look alike | none |
 
+"Same brand" also covers the first word of the Amazon title if the eBay title has it too, since Amazon titles mostly
+start with the brand. Everyday words and names of goods such as "Riemchensandale" do not count.
+
 So the same picture never settles a pack count, a clothing size, the length of a cable, the size of a rug, the storage
 of a phone, a version such as "Pro", or the device that an accessory fits. If only one side states one of these, the
-product goes to review. The same holds if the eBay page lets the buyer choose more than the colour.
+product goes to review. The same holds if the eBay page lets the buyer choose more than the colour, and if Amazon
+sells the product in several sizes or packs and nothing in both offers tells which one is meant.
+
+Unbranded goods are sold under many labels, and each reseller buys EANs of their own. So a different EAN or label is
+only a minor question if the listing names no known brand. For branded goods, a different EAN is a conflict.
 
 A product that an image search found for the listing's picture goes to review even if the titles have little in common,
 as long as nothing contradicts: with the same picture always, with a similar one from 30 % title similarity, and without
@@ -45,6 +54,20 @@ because the missing part may name another variant.
 An EAN that agrees while something essential contradicts goes to review: typically a seller offers a multipack under
 the EAN of the single item. If the EAN belongs to a completely different product, it is ignored and the best other
 product goes to review.
+
+## Amazon's product page
+
+Amazon's search shows one version of a product, often not the size, colour or pack count that the listing sells. If the
+product as such fits (same photo with 45 % title similarity, or same part or model number, brand and 50 %) and only
+such a detail is wrong or missing on Amazon's side, the matcher names the product (`MatchResult.look_at`). The engine
+then opens its page before it asks eBay's page, the code search or Google, at most two pages per listing. The search by picture alone does without this step, but reads the versions of the products that
+it opens anyway.
+
+The page's script lists the ASIN of every version with its values (`providers/amazon_versions.py`). Each becomes a
+candidate of its own and is judged like any other. ASINs come only from the page. Versions that differ in size or
+quantity share the page's picture. For another colour, the picture is taken from the page if it names one; if not, the
+version counts as pictured when the seller's photo shows the page's product in another colour and the colour names
+agree. Products with more than 400 versions are not split up.
 
 ## Stored results
 
@@ -87,6 +110,9 @@ Measured on 4 CPU cores without a GPU:
 
 - Text comparison: 370 listings per second with 7 candidates each (synthetic titles).
 - OpenCLIP on the CPU: 27 ms per picture, same output as the original PyTorch model (cosine 1.000).
+- 50 candidates per listing: 8 ms; a page with 200 versions: 6 ms to read, 34 ms to judge (one run, without pictures).
+- Thumbnails of 160 px on 29 sample photos: 27 recognised, also with 15 % more border; none of 406 pairs of different
+  photos taken for the same.
 - Picture comparison on 28 public sample photos: 27 of 28 recognised after shrinking to 160 px, strong compression
   or added borders; none of 378 pairs of different photos taken for the same; another printed pack count noticed in
   all 28 at full size. These are general photos, not product pictures.
@@ -100,6 +126,11 @@ Not measured yet:
   none of 30 wrong ones instead of 1. The rules were tuned on these pairs, so this shows that they work as intended,
   not how often they are right. Wrong links are to be expected where neither title mentions the difference: the same
   photo for two sizes or pack counts, or a copy of the product from another maker.
+- **The page step of version 4.** The form of the script was taken from excerpts of real pages in public code, and
+  the tests use invented pages in that form. It has not been tried on a page of today. If Amazon has changed the form,
+  the step brings only the product itself, and the search goes on as before.
+- **How often the page step helps.** It costs one page and saves up to three (eBay page, code search, Google Lens)
+  when it settles the match. When it does not, it is one page more.
 - **GPU operation.** CUDA and DirectML have not run anywhere yet. Recovery from full GPU memory is tested only with a
   simulated graphics card.
 

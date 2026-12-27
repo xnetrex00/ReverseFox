@@ -593,7 +593,9 @@ def _could_be_brand(word: str) -> bool:
         vocab.EDITIONS,
         vocab.PART_MARKERS,
     )
-    return len(word) >= 3 and word.isalpha() and not any(word in table for table in known)
+    if len(word) < 3 or not word.isalpha() or vocab.names_goods(word):
+        return False
+    return not any(word in table for table in known)
 
 
 def normalize_size(value: object) -> set[str]:

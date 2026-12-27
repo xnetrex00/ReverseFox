@@ -1,6 +1,6 @@
 # Test report
 
-State: 27 December 2026, version 0.4.0. The automated tests and the demo store table were run on
+State: 27 December 2026, version 0.5.0. The automated tests and the demo store table were run on
 this code. The load figures were measured with 0.2.0, the figures under "Whole app" with earlier versions. Where a figure
 is missing, it was not measured.
 
@@ -13,10 +13,10 @@ Linux, Python 3.12.13, 4 CPU cores (Xeon, 2.1 GHz), no graphics card.
 
 | Suite | Covers | Result |
 |---|---|---|
-| `tests/core` | ASIN, address and EAN rules, settings, export files, database, scan engine, queue of stores, repeated scans, start of the app | 206 passed, 2 skipped (run on Windows only) |
-| `tests/integration` | Whole scans: demo store to CSV, and a real Chromium on local pages imitating eBay, Google Lens and Amazon | 11 passed |
-| `tests/providers` | Page readers, browser control, CSV import, demo store, self-test | 98 passed |
-| `tests/matching` | Text, attributes, codes, pictures, decision rules | 400 passed, 1 skipped (needs the picture model file) |
+| `tests/core` | ASIN, address and EAN rules, settings, export files, database, scan engine, queue of stores, repeated scans, start of the app | 221 passed, 2 skipped (run on Windows only) |
+| `tests/integration` | Whole scans: demo store to CSV, and a real Chromium on local pages imitating eBay, Google Lens and Amazon | 12 passed |
+| `tests/providers` | Page readers, browser control, CSV import, demo store, self-test | 104 passed |
+| `tests/matching` | Text, attributes, codes, pictures, decision rules | 441 passed, 1 skipped (needs the picture model file) |
 | `tests/ui` | Window, results table, review, settings, queue, notices | 111 passed |
 
 `ruff check` reports nothing. `mypy --strict` reports nothing for the database, engine and export, and 13 messages in the
@@ -32,6 +32,11 @@ closed. It has no effect on the results and its cause was not investigated.
   searched later in the same scan.
 - Pause, resume and stop at any point, closing the app during a scan, a user limit on searches.
 - A damaged database, one from a newer version, a second instance of the app, a full disk during export.
+
+## Update from an older version
+
+Databases written by 0.1.0 and 0.4.0, each with a finished and a stopped demo scan, were opened with 0.5.0 on Linux. All
+results were still there, and the stopped scan went on to its end without a wrong link.
 
 ## Demo store: does a wrong link get out?
 
@@ -76,6 +81,9 @@ Queries with 100,000 products in the database:
 | Sorting by confidence | 64 ms |
 | Counters | 28 ms |
 | CSV export of 70,000 links | 288 ms |
+
+With version 0.5.0 the runs with 1,000 and 10,000 products passed at about 180 to 220 products per second, because it
+keeps and searches whole result pages. The run with 100,000 did not finish within its time limit.
 
 **A real scan is far slower**, because the app waits between two pages on purpose. The shortest pauses allow at most
 600 to 1,200 products an hour with Text First and 360 with Image Search. These figures are calculated from the

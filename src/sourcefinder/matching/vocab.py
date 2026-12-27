@@ -337,6 +337,24 @@ def sold_by(kind: str, words: Iterable[str]) -> bool:
     )
 
 
+#: Ends of words that name goods, so "Riemchensandale" at the start of a title is no brand.
+_GOODS = tuple(
+    """sandale sandalen schuh schuhe stiefel stiefeletten sneaker pantoffeln hausschuhe hose hosen jeans shirt
+    hemd bluse kleid kleider rock jacke weste mantel pullover pulli cardigan socke socken struempfe strumpfhose
+    slip unterhose pyjama schlafanzug bademantel muetze schal handschuhe guertel kostuem lampe lampen leuchte
+    leuchten laterne stuhl stuehle tisch regal schrank kommode sofa sessel hocker kissen decke decken spiegel uhr
+    wecker waage halter halterung staender haken ringe schraube schrauben duebel naegel bohrer zange messer schere
+    saege schrauber schluessel hammer mixer maschine kocher ofen grill spiel spielzeug puzzle puppe figur ball
+    korb box kiste beutel pumpe ventil motor schalter stecker buchse sensor halskette armband ohrringe anhaenger
+    kette brille geldboerse portemonnaie spender buerste buersten pinsel rolle rollen besteck teller glaeser
+    schuessel schale vase girlande luftballons kerze kerzen aufbewahrung organizer abdeckung zubehoer""".split()
+)
+
+
+def names_goods(word: str) -> bool:
+    return word.endswith(_GOODS) or any(sold_by(kind, [word]) for kind in SIZED_GOODS)
+
+
 #: Names of a choice that only changes the look: "Farbe", "Motiv".
 IS_LOOK = re.compile(r"farb|colou?r|motiv|muster|design")
 

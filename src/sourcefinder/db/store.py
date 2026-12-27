@@ -20,6 +20,7 @@ from typing import Any
 
 from ..identifiers import amazon_url, normalize_asin
 from ..models import (
+    VERSIONS,
     Candidate,
     Decision,
     Issue,
@@ -45,6 +46,12 @@ log = logging.getLogger(__name__)
 
 #: SQLite allows more, but short statements keep the statement cache useful.
 _CHUNK = 500
+#: Products from result pages may leave the shop, so they are not remembered for ever.
+_KEEP_PRODUCTS = 30 * 86_400.0
+#: So many words are enough to find a title among hundreds of thousands, within milliseconds.
+_RAREST_WORDS = 4
+#: Words are left out if so many titles have them, because each title has to be ranked.
+_MOST_TITLES = 1000
 #: Stored in a rejection that means "nothing fits" instead of "not this product".
 _ANY_ASIN = ""
 #: What a match says, apart from the scan it belongs to.
@@ -148,6 +155,8 @@ class Store:
         self._closed = False
         #: Grows with everything that changes the counts of a scan at rest.
         self.edits = 0
+        #: Words that very many product titles contain, with the number of titles.
+        self._common_words: dict[str, int] = {}
         self._db = self._connect()
         try:
             self._db.execute("PRAGMA journal_mode = WAL")
@@ -634,6 +643,72 @@ class Store:
                 answers[r["key"]] = codec.load_candidates(r["candidates"])
         return answers
 
+    def save_products(self, provider: str, products: Sequence[Candidate]) -> None:
+        """Remember what a result page showed, for ``known_products``."""
+        now = time.time()
+        with self._write() as db:
+            for p in products:
+                if not p.title or not p.image_urls:
+                    continue
+                choice = p.attributes.get(VERSIONS, "")
+                values = (p.image_urls[0], choice, now, provider, p.asin)
+                if db.execute(
+                    "UPDATE products SET picture = ?, choice = ?, seen_at = ?"
+                    " WHERE provider = ? AND asin = ?",
+                    values,
+                ).rowcount:
+                    continue
+                row = db.execute(
+                    "INSERT INTO products (picture, choice, seen_at, provider, asin, title)"
+                    " VALUES (?,?,?,?,?,?)",
+                    (*values, p.title),
+                ).lastrowid
+                db.execute("INSERT INTO product_words (rowid, title) VALUES (?,?)", (row, p.title))
+
+    def known_products(
+        self, provider: str, words: Sequence[str], since: float, limit: int = 10
+    ) -> list[Candidate]:
+        """Products from result pages loaded after ``since`` whose titles are close to ``words``.
+
+        Looks for the rarest words only: they tell the most, and common ones would take long.
+        """
+        counted = []
+        for word in dict.fromkeys(words):
+            count = self._common_words.get(word)
+            if count is None:
+                row = self._read.execute(
+                    "SELECT doc FROM product_terms WHERE term = ?", (word,)
+                ).fetchone()
+                count = row["doc"] if row is not None else 0
+                if count > _MOST_TITLES:  # it will stay common, and counting it takes long
+                    self._common_words[word] = count
+            if count:
+                counted.append((count, word))
+        rarest, titles = [], 0
+        for count, word in sorted(counted)[:_RAREST_WORDS]:
+            titles += count
+            if titles > _MOST_TITLES:
+                break
+            rarest.append(f'"{word}"')
+        if not rarest:
+            return []
+        rows = self._read.execute(
+            "SELECT p.asin, p.title, p.picture, p.choice FROM product_words w JOIN products p"
+            " ON p.id = w.rowid WHERE product_words MATCH ? AND p.provider = ? AND p.seen_at >= ?"
+            " ORDER BY w.rank LIMIT ?",
+            (" OR ".join(rarest), provider, since, limit),
+        )
+        return [
+            Candidate(
+                r["asin"],
+                r["title"],
+                image_urls=(r["picture"],),
+                attributes={VERSIONS: r["choice"]} if r["choice"] else {},
+                source=provider,
+            )
+            for r in rows
+        ]
+
     def purge_expired(self) -> None:
         """Drop provider data that has reached the end of its permitted storage time.
 
@@ -641,6 +716,13 @@ class Store:
         """
         now = time.time()
         with self._write() as db:
+            old = now - _KEEP_PRODUCTS
+            db.execute(
+                "INSERT INTO product_words (product_words, rowid, title)"
+                " SELECT 'delete', id, title FROM products WHERE seen_at < ?",
+                (old,),
+            )
+            db.execute("DELETE FROM products WHERE seen_at < ?", (old,))
             db.execute("DELETE FROM answers WHERE expires_at <= ?", (now,))
             db.execute(
                 "UPDATE listings SET payload = '{}', expires_at = NULL"

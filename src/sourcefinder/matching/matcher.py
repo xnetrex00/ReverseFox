@@ -17,7 +17,16 @@ from . import score
 from .compare import Level, compare
 from .embedding import Embedder, create_embedder
 from .facts import Product, describe
-from .images import HttpImageFetcher, Likeness, Picture, judge, load_picture
+from .images import (
+    HttpImageFetcher,
+    ImageVerdict,
+    Likeness,
+    Picture,
+    Thumbnail,
+    judge,
+    load_picture,
+    thumbnail_address,
+)
 from .ocr import create_reader
 from .queries import build_queries
 from .score import Assessment
@@ -25,7 +34,9 @@ from .score import Assessment
 log = logging.getLogger(__name__)
 
 _CACHED_PICTURES = 600  # about 0.6 MB each at most
-_COMPARED_CANDIDATES = 4  # pictures are compared only with the best few
+_COMPARED_CANDIDATES = 4  # pictures are compared in full only with the best few
+_LOOK_ALIKES = 4  # and with those that look the same at the size of a thumbnail
+_CACHED_THUMBNAILS = 50_000
 _SAME_FROM_CLIP = 0.90
 _DIFFERENT_BELOW_CLIP = 0.45
 _WAY_RANK = {"gtin": 3, "search": 2, "mpn": 2, "model": 1, "image": 1, "title": 1}
@@ -36,7 +47,7 @@ Prepared = Mapping[str, Picture | None]
 class ProductMatcher:
     """Implements ``interfaces.Matcher``."""
 
-    version = "3"
+    version = "4"
 
     def __init__(
         self,
@@ -57,6 +68,7 @@ class ProductMatcher:
         self._embedder_ready = False
         self._read_text = create_reader() if config.ocr_enabled else None
         self._pictures: OrderedDict[str, Picture | None] = OrderedDict()
+        self._thumbnails: OrderedDict[str, Thumbnail | None] = OrderedDict()
         self._loading: dict[str, asyncio.Task[Picture | None]] = {}
         self._lock = Lock()
         self._deciding = Lock()
@@ -107,9 +119,13 @@ class ProductMatcher:
 
     async def prepare(self, listing: Listing, candidates: Sequence[Candidate]) -> Prepared:
         """Download the pictures that can still change the decision for this listing."""
-        chosen = self._needing_pictures(self._assess_all(describe(listing), candidates))
+        assessments = self._assess_all(describe(listing), candidates)
+        chosen = self._needing_pictures(assessments)
         ours = listing.image_urls[: self._config.max_images_per_product]
-        if not chosen or not ours:
+        if not ours or not self._config.image_matching_enabled or _is_settled(assessments):
+            return {}
+        chosen += await self._look_alikes(ours[0], [a for a in assessments if a not in chosen])
+        if not chosen:
             return {}
         urls = list(ours)
         for a in chosen:
@@ -117,6 +133,38 @@ class ProductMatcher:
         urls = list(dict.fromkeys(urls))
         pictures = await asyncio.gather(*(self._picture(u) for u in urls))
         return dict(zip(urls, pictures, strict=True))
+
+    async def _look_alikes(self, ours: str, others: Sequence[Assessment]) -> list[Assessment]:
+        """Products further down the result page, or of another size, that show the same photo."""
+        worth = [
+            a
+            for a in others
+            if a.candidate.image_urls
+            and a.title_score >= 0.2
+            and (not a.rejected or score.is_other_version(a))
+        ]
+        if not worth or (picture := await self._picture(ours)) is None:
+            return []
+        mine = Thumbnail.of(picture)
+        seen = await asyncio.gather(*(self._thumbnail(a.candidate.image_urls[0]) for a in worth))
+        alike = [a for a, t in zip(worth, seen, strict=True) if t is not None and mine.resembles(t)]
+        return alike[:_LOOK_ALIKES]
+
+    async def _thumbnail(self, url: str) -> Thumbnail | None:
+        address = thumbnail_address(url)
+        if address == url:  # there is no smaller one
+            picture = await self._picture(url)
+            return Thumbnail.of(picture) if picture else None
+        if address in self._thumbnails:
+            self._thumbnails.move_to_end(address)
+            return self._thumbnails[address]
+        picture = await self._load(address, keep=False)
+        found = Thumbnail.of(picture) if picture else None
+        if found is not None:
+            self._thumbnails[address] = found
+            while len(self._thumbnails) > _CACHED_THUMBNAILS:
+                self._thumbnails.popitem(last=False)
+        return found
 
     async def _picture(self, url: str) -> Picture | None:
         with self._lock:
@@ -130,7 +178,7 @@ class ProductMatcher:
             task.add_done_callback(lambda _: self._loading.pop(url, None))
         return await asyncio.shield(task)
 
-    async def _load(self, url: str) -> Picture | None:
+    async def _load(self, url: str, keep: bool = True) -> Picture | None:
         if self._fetcher is None:
             self._fetcher = HttpImageFetcher(self._download_concurrency)
         try:
@@ -139,7 +187,7 @@ class ProductMatcher:
         except Exception as error:  # one bad picture must not stop a scan
             log.info("Picture skipped: %s", type(error).__name__)
             return None
-        if picture is not None:  # a failed download may work the next time
+        if picture is not None and keep:  # a failed download may work the next time
             with self._lock:
                 self._pictures[url] = picture
                 while len(self._pictures) > _CACHED_PICTURES:
@@ -189,7 +237,9 @@ class ProductMatcher:
             job, _, assessments = entry
             pictures: Prepared = job.prepared or {}
             limit = self._config.max_images_per_product
-            for a in self._needing_pictures(assessments):
+            needed = self._needing_pictures(assessments)
+            needed += [a for a in assessments if a not in needed and _is_loaded(a, pictures)]
+            for a in needed:
                 ours = [pictures.get(u) for u in job.listing.image_urls[:limit]]
                 theirs = [pictures.get(u) for u in a.candidate.image_urls[:limit]]
                 a.images_missing = not any(ours) or not any(theirs)
@@ -221,6 +271,9 @@ class ProductMatcher:
             except Exception as error:
                 log.info("Picture comparison skipped: %s", error)
                 a.images_missing = True
+        for entry in work:
+            if not isinstance(entry, MatchResult):
+                _judge_by_family(entry[2])
 
         results = []
         for entry in work:
@@ -229,7 +282,12 @@ class ProductMatcher:
                 continue
             job, product, assessments = entry
             try:
-                results.append(self._result(job, sorted(assessments, key=_rank, reverse=True)))
+                ranked = sorted(assessments, key=_rank, reverse=True)
+                result = self._result(job, ranked)
+                if result.status is not MatchStatus.EXACT:
+                    helped = (a.candidate.asin for a in ranked if score.page_helps(a))
+                    result = replace(result, look_at=next(helped, None))
+                results.append(result)
             except Exception as error:
                 results.append(_error(job, error))
         return results
@@ -291,6 +349,7 @@ class ProductMatcher:
         """Release models and pictures. The engine closes a fetcher that it passed in."""
         with self._deciding, self._lock:
             self._pictures.clear()
+            self._thumbnails.clear()
             self._embedder = None
             self._embedder_ready = False
 
@@ -298,6 +357,33 @@ class ProductMatcher:
         if self._own_fetcher and self._fetcher is not None:
             await self._fetcher.aclose()
             self._fetcher = None
+
+
+def _is_settled(assessments: Sequence[Assessment]) -> bool:
+    return any(a.way == "gtin" and not a.rejected for a in assessments)
+
+
+def _is_loaded(a: Assessment, pictures: Prepared) -> bool:
+    return any(pictures.get(url) is not None for url in a.candidate.image_urls[:1])
+
+
+def _judge_by_family(assessments: Sequence[Assessment]) -> None:
+    """The seller's photo shows a product of this family in another colour, and its colour is stated.
+
+    Amazon's page rarely gives a picture for each of its versions, but the versions share one photo.
+    """
+    recolored = {
+        a.candidate.parent_asin
+        for a in assessments
+        if a.candidate.parent_asin and a.image and a.image.likeness is Likeness.RECOLORED
+    }
+    for a in assessments:
+        if a.candidate.parent_asin in recolored and a.image is None and "color" in a.kinds:
+            detail = (
+                "The picture shows another version of this product in the colour of the listing"
+            )
+            a.image = ImageVerdict(Likeness.SAME, None, detail, strong=True, main=True)
+            score.decide(a)
 
 
 def _rank(a: Assessment) -> tuple[bool, int, float, float]:
@@ -337,8 +423,7 @@ def _are_versions(a: Assessment, b: Assessment) -> bool:
     if a.image and b.image and a.image.main and b.image.main:
         ignored.add("color")
     return any(
-        c.level is Level.HARD
-        or (c.level is Level.BLOCK and not c.minor and c.kind not in ignored)
+        c.level is Level.HARD or (c.level is Level.BLOCK and not c.minor and c.kind not in ignored)
         for c in compare(a.product, b.product)
     )
 

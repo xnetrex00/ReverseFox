@@ -128,10 +128,22 @@ def test_pictures_are_downloaded_once():
     assert fetcher.calls == {"ours": 1, "theirs": 1}
 
 
-def test_no_download_for_rejected_candidates():
+def test_pictures_are_not_loaded_for_another_product():
     fetcher = Pictures(ours=RED, theirs=RED)
-    match(fetcher, listing(title=f"{TITLE} 2m"), candidate(title=f"{TITLE} 3m"))
+    match(fetcher, listing(title=f"{TITLE} 10er Pack"), candidate(title="Hundeleine 20er Pack"))
     assert not fetcher.calls
+
+
+def test_all_products_of_a_result_page_are_compared_with_the_picture():
+    """The seller's wording is far from Amazon's, and other products are worded more closely."""
+    others = [
+        candidate(f"B00000001{n}", title=f"{TITLE} {word}", image_urls=(f"other{n}",))
+        for n, word in enumerate(["Holz", "Glas", "Metall", "Stoff", "Beton", "Draht", "Papier"])
+    ]
+    right = candidate("B000000099", title="Nordlicht Wandleuchte rund für den Flur, modern")
+    pictures = Pictures(ours=RED, theirs=RED, **{f"other{n}": OTHER for n in range(7)})
+    result = match(pictures, listing(), *others, right)
+    assert (result.status, result.candidate.asin) == (MatchStatus.EXACT, "B000000099")
 
 
 def test_image_matching_can_be_switched_off():

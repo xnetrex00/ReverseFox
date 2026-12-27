@@ -109,6 +109,7 @@ class SellerNotFound(ProviderError):
 CAP_IDENTIFIER = "identifier"
 CAP_KEYWORD = "keyword"
 CAP_IMAGE = "image"
+CAP_PRODUCT = "product"
 
 
 @runtime_checkable
@@ -183,11 +184,28 @@ class CandidateProvider(Protocol):
 
     async def by_image(self, image_url: str) -> list[Candidate]: ...
 
+    async def by_product(self, asin: str) -> list[Candidate]:
+        """What the product's own page says about it, then its other sizes, colours and packs."""
+        ...
+
     def usage(self) -> Usage: ...
 
     def policy(self) -> DataPolicy: ...
 
     async def aclose(self) -> None: ...
+
+
+@runtime_checkable
+class HidesResults(Protocol):
+    """A picture search that shows products without saying which ones. Finding out costs a page."""
+
+    def unopened(self, image_url: str) -> bool:
+        """Whether ``by_image`` has left such products for ``more_by_image``."""
+        ...
+
+    async def more_by_image(self, image_url: str) -> list[Candidate]:
+        """The next one of them. Empty if none was left or none is a product of Amazon.de."""
+        ...
 
 
 @runtime_checkable

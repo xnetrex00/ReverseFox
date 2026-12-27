@@ -8,10 +8,11 @@ from dataclasses import replace
 from urllib.parse import urlencode
 
 from ..config import AppConfig
-from ..identifiers import normalize_asin
-from ..interfaces import CAP_IDENTIFIER, CAP_KEYWORD, InvalidResponse
-from ..models import Candidate, DataPolicy, Usage
+from ..identifiers import asin_from_url, normalize_asin
+from ..interfaces import CAP_IDENTIFIER, CAP_KEYWORD, CAP_PRODUCT, InvalidResponse
+from ..models import VERSIONS, Candidate, DataPolicy, Usage
 from . import browser
+from .amazon_versions import with_versions
 from .browser import AMAZON, Browser
 from .html import Node, parse
 from .text import squeeze
@@ -26,9 +27,13 @@ _NOTHING = re.compile(
 )
 _SPONSORED = re.compile(r"^(?:gesponserte anzeige|sponsored ad)\s*[–\-:]\s*", re.IGNORECASE)
 _SPONSORED_LABEL = re.compile(r"\b(?:gesponsert|sponsored)\b", re.IGNORECASE)
+#: "Optionen: 2 Größen" below the picture. Colours do not count: the picture shows which one it is.
+_SIZES = re.compile(r"\b([2-9]|\d{2,})\s+(größen|sizes|packungen|packungsgrößen)\b", re.IGNORECASE)
 _IMAGE_SIZE = re.compile(r"\._[^/]+_(?=\.\w+$)")
 
 PRODUCT_READY = "#productTitle"
+#: Not the name of the search: codes on the product's own page are the product's own.
+PAGE_SOURCE = "amazon_page"
 #: Parts of a product page that hold names and values.
 _DETAILS = re.compile(r"productOverview|productDetails|detailBullets|prodDetails", re.IGNORECASE)
 _INVISIBLE = re.compile("[\u200e\u200f]")
@@ -64,10 +69,17 @@ def read_results(html: str, source: str, *, for_code: bool = False) -> list[Cand
             continue
         picture = card.find(lambda n: n.tag == "img" and "s-image" in n.get("class").split())
         url = picture.get("src") if picture else ""
+        choice = card.find(
+            lambda n: (
+                "s-variation-options" in n.get("class")
+                and _SIZES.search(f"{n.get('aria-label')} {n.text()}") is not None
+            )
+        )
         candidate = Candidate(
             asin=asin,
             title=title,
             image_urls=(_IMAGE_SIZE.sub("", url),) if url.startswith("https://") else (),
+            attributes={VERSIONS: "Größe"} if choice else {},
             source=source,
         )
         (adverts if advert else organic).setdefault(asin, candidate)
@@ -124,6 +136,12 @@ def read_product(html: str, asin: str, source: str) -> Candidate:
     )
 
 
+def read_product_page(html: str, asin: str, source: str) -> list[Candidate]:
+    """The product and its other versions. Empty if the page could not be read."""
+    product = read_product(html, asin, source)
+    return with_versions(html, product) if product.title else []
+
+
 def _pairs(area: Node) -> Iterator[tuple[str, str]]:
     """Name and value from the rows of a table, or from a list with the names in bold."""
     for node in area.walk():
@@ -173,7 +191,7 @@ def _title(card: Node) -> tuple[str, bool]:
 
 class AmazonSearchProvider:
     name = "amazon_search"
-    capabilities = frozenset({CAP_IDENTIFIER, CAP_KEYWORD})
+    capabilities = frozenset({CAP_IDENTIFIER, CAP_KEYWORD, CAP_PRODUCT})
     identifier_batch_size = 1
     #: One call more than there are tabs waits in line, so there is no gap.
     concurrency = browser.LANES[AMAZON] + 1
@@ -203,6 +221,14 @@ class AmazonSearchProvider:
     async def by_keywords(self, query: str, limit: int = 10) -> list[Candidate]:
         query = squeeze(query)[:MAX_QUERY]
         return (await self._search(query))[: max(0, limit)] if query else []
+
+    async def by_product(self, asin: str) -> list[Candidate]:
+        """The product as its own page describes it, and its other sizes, colours and packs."""
+        self._requests += 1
+        page = await self._pages.load(AMAZON, f"{self._base}/dp/{asin}", PRODUCT_READY)
+        # Amazon answers with another version if this one is no longer sold.
+        shown = asin_from_url(page.url) or asin
+        return read_product_page(page.html, shown, PAGE_SOURCE)
 
     async def by_image(self, image_url: str) -> list[Candidate]:
         raise NotImplementedError("Amazon search takes no pictures")

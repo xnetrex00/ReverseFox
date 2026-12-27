@@ -3,6 +3,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ import pytest
 from sourcefinder.db import Store
 from sourcefinder.db.store import FinishedListing
 from sourcefinder.models import (
+    VERSIONS,
     Candidate,
     Decision,
     Evidence,
@@ -427,3 +429,29 @@ def test_database_of_a_newer_version_is_refused(tmp_path: Path) -> None:
     db.close()
     with pytest.raises(RuntimeError, match="newer version"):
         Store(path)
+
+
+def test_products_of_loaded_pages_are_found_by_their_title(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def product(asin: str, title: str, picture: str = "https://x/1.jpg") -> Candidate:
+        return Candidate(asin, title, image_urls=(picture,))
+
+    drill = product(A, "Bosch Professional GSR 12V-15 Akkuschrauber für Metall & Holz")
+    others = [product(f"B0{n:08d}", f"Akkuschrauber Set für Holz Nummer {n}") for n in range(50)]
+    store.save_products("amazon", [drill, *others, Candidate(B, "GSR ohne Bild")])
+    store.save_products("demo", [product(C, "Bosch GSR 12V-15 aus der Demo")])
+    words = ["bosch", "gsr", "12v", "15", "akkuschrauber", "gibtesnicht"]
+    best, *_ = store.known_products("amazon", words, 0.0)
+    assert (best.asin, best.title, best.image_urls) == (A, drill.title, drill.image_urls)
+    assert store.known_products("amazon", ["gibtesnicht"], 0.0) == []
+    assert store.known_products("amazon", words, time.time() + 1) == []
+
+    # Seen again on another page: known once, with the new picture and the sizes to choose from.
+    again = replace(drill, image_urls=("https://x/2.jpg",), attributes={VERSIONS: "Größe"})
+    store.save_products("amazon", [again])
+    found = [c for c in store.known_products("amazon", ["gsr"], 0.0) if c.asin == A]
+    assert found == [replace(again, source="amazon")]
+    monkeypatch.setattr("sourcefinder.db.store._KEEP_PRODUCTS", -1.0)
+    store.purge_expired()
+    assert store.known_products("amazon", words, 0.0) == []

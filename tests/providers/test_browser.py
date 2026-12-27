@@ -248,6 +248,41 @@ async def test_amazon_and_lens(pages):
         assert (amazon.usage().requests, google.usage().requests) == (3, 1)
 
 
+VERSIONS_SCRIPT = """<script>var data = {"parentAsin" : "B0PARENT01",
+  "dimensionsDisplay" : ["Größe"], "dimensions" : ["size_name"],
+  "dimensionValuesDisplayData" : {"B07ABCDEF1":["1 Stück"],"B07ABCDEF2":["2 Stück"]}};</script>"""
+
+
+async def test_a_product_page_brings_all_versions(pages, monkeypatch):
+    monkeypatch.setattr(identifiers, "_HOSTS", {"127.0.0.1"})  # plays Amazon.de
+    product = html.AMAZON_PRODUCT_PAGE.replace("</body>", VERSIONS_SCRIPT + "</body>")
+
+    def answer(path, query):
+        if path == "/goto":
+            return 302, "/dp/B07ABCDEF2"
+        if path == "/dp/B0GONE0001":
+            return 404, "<h1>Seite nicht gefunden</h1>"
+        return product if path.startswith("/dp/") else results
+
+    results = html.LENS_HIDDEN_PAGE.replace("https://www.google.com/goto?url=CAES4", "/nowhere")
+
+    async with Site(answer) as site:
+        amazon = AmazonSearchProvider(AppConfig(), pages, site.base)
+        one, two = await amazon.by_product("B07ABCDEF1")
+        assert (one.asin, one.size, one.gtins) == ("B07ABCDEF1", "1 Stück", ("4006381333931",))
+        assert (two.asin, two.size, two.gtins) == ("B07ABCDEF2", "2 Stück", ())
+        assert one.source == two.source == "amazon_page"
+        assert await amazon.by_product("B0GONE0001") == []
+
+        google = GoogleLensProvider(AppConfig(), pages, site.base)
+        assert await google.by_image("https://i.ebayimg.com/a.jpg") == []
+        found = await google.more_by_image("https://i.ebayimg.com/a.jpg")
+        assert [(c.asin, c.by_picture) for c in found] == [
+            ("B07ABCDEF2", True),
+            ("B07ABCDEF1", True),
+        ]
+
+
 async def test_lens_opens_what_google_hides(pages, monkeypatch):
     monkeypatch.setattr(identifiers, "_HOSTS", {"127.0.0.1"})  # plays Amazon.de
     leads_to = {"CAES2": "/dp/B07ABCDEF1?ref=x", "CAES5": "/s?k=bosch"}
@@ -260,12 +295,20 @@ async def test_lens_opens_what_google_hides(pages, monkeypatch):
     lens_page = html.LENS_HIDDEN_PAGE.replace("https://www.google.com/goto?url=CAES4", "/nowhere")
     async with Site(answer) as site:
         google = GoogleLensProvider(AppConfig(), pages, site.base)
-        (product,) = await google.by_image("https://i.ebayimg.com/a.jpg")
+        picture = "https://i.ebayimg.com/a.jpg"
+        assert await google.by_image(picture) == [] and google.unopened(picture)
+        (product,) = await google.more_by_image(picture)
         assert (product.asin, product.brand) == ("B07ABCDEF1", "Bosch Professional")
         assert product.by_picture and product.source == "google_lens"
-        opened = [query["url"] for path, query, _ in site.requests if path == "/goto"]
-        assert opened == ["CAES2", "CAES5"]
-        assert google.usage().requests == 1
+
+        def opened():
+            return [query["url"] for path, query, _ in site.requests if path == "/goto"]
+
+        assert opened() == ["CAES2"]  # the second one costs another page, so only on request
+        assert await google.more_by_image(picture) == []
+        assert opened() == ["CAES2", "CAES5"]
+        assert not google.unopened(picture) and await google.more_by_image(picture) == []
+        assert (len(opened()), google.usage().requests) == (2, 1)
 
 
 async def test_results_that_arrive_in_steps_are_all_read(pages):

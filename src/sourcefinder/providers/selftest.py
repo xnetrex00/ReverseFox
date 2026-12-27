@@ -62,7 +62,12 @@ MODES = (SearchMode.IMAGE, SearchMode.CASCADE)
 MODE_NAMES = {SearchMode.IMAGE: "Image Search", SearchMode.CASCADE: "Text First"}
 
 _SITES = {"ebay": EBAY, "amazon_search": AMAZON, "google_lens": GOOGLE}
-_SOURCES = {"amazon_search": "Amazon search", "google_lens": "Google Lens", "demo_amazon": "Demo"}
+_SOURCES = {
+    "amazon_search": "Amazon search",
+    "amazon_page": "Amazon product page",
+    "google_lens": "Google Lens",
+    "demo_amazon": "Demo",
+}
 _POLL = 0.25
 #: The connection may drop for a moment. After this the mode ends with what it has.
 _PATIENCE = 180.0
@@ -437,6 +442,9 @@ class _WatchedSearch:
 
     async def by_image(self, image_url: str) -> list[Candidate]:
         return await self._test.guard(self.name, lambda: self._inner.by_image(image_url))
+
+    async def by_product(self, asin: str) -> list[Candidate]:
+        return await self._test.guard(self.name, lambda: self._inner.by_product(asin))
 
     def usage(self) -> Usage:
         return self._inner.usage()

@@ -16,6 +16,7 @@ from rapidfuzz import fuzz
 
 from ..models import Verdict
 from . import vocab
+from .brands import find_brands
 from .codes import display_gtin, is_distinctive, same_brand
 from .facts import Product
 from .text import Dims
@@ -37,6 +38,8 @@ class Check:
     score: float | None = None
     weight: float = 0.0  # log-odds added to the confidence
     minor: bool = False
+    #: "eBay" or "Amazon" if only that side states it.
+    only: str = ""
 
 
 def _support(kind: str, name: str, detail: str, weight: float, score: float = 1.0) -> Check:
@@ -52,7 +55,8 @@ def _block(
 ) -> Check:
     if minor:
         weight = max(weight, -0.1)
-    return Check(kind, name, detail, Verdict.NEUTRAL, Level.BLOCK, None, weight, minor)
+    only = next((side for side in ("eBay", "Amazon") if f"only on {side}" in detail), "")
+    return Check(kind, name, detail, Verdict.NEUTRAL, Level.BLOCK, None, weight, minor, only)
 
 
 # Measurements whose absence on one side leaves open which variant is meant.
@@ -117,7 +121,36 @@ def compare(listing: Product, candidate: Product) -> list[Check]:
         _title,
     ):
         checks.extend(part(listing, candidate))
-    return checks
+    return [*checks, *_amazon_versions(candidate, checks)]
+
+
+#: Facts by which versions of one product differ.
+VERSION_KINDS = frozenset(
+    (
+        "size",
+        "color",
+        "color_differs",
+        "quantity",
+        "measure",
+        "dimensions",
+        "flavor",
+        "edition",
+        "variant",
+        "feature",
+    )
+)
+
+
+def _amazon_versions(candidate: Product, checks: list[Check]) -> list[Check]:
+    """Amazon sells it in several sizes, for example, and nothing says that this is the right one."""
+    choices = [c for c in candidate.versions or () if c and not vocab.IS_LOOK.search(c)]
+    agreed = VERSION_KINDS - {"color", "color_differs"}
+    if not choices or any(c.verdict is Verdict.SUPPORT and c.kind in agreed for c in checks):
+        return []
+    detail = (
+        f"Amazon sells it in several versions ({', '.join(choices)}), and the listing names none"
+    )
+    return [_block("amazon_versions", "Versions", detail, -0.3)]
 
 
 def _is_minor(kind: str, a: Product, b: Product) -> bool:
@@ -155,13 +188,19 @@ def _gtins(a: Product, b: Product) -> list[Check]:
         )
     if shared:
         return [_support("gtin", "GTIN", f"Same EAN/GTIN {display_gtin(min(shared))}", 6.5)]
-    return [
-        _hard(
-            "gtin",
-            "GTIN",
-            f"eBay {_fmt({display_gtin(g) for g in a.gtins})}, Amazon {_fmt({display_gtin(g) for g in b.gtins})}",
-        )
-    ]
+    detail = f"eBay {_fmt({display_gtin(g) for g in a.gtins})}, Amazon {_fmt({display_gtin(g) for g in b.gtins})}"
+    if _has_own_label(a):
+        # Whoever sells unbranded goods buys a code of his own for them.
+        return [_block("gtin_differs", "GTIN", detail, -1.5, minor=True)]
+    return [_hard("gtin", "GTIN", detail)]
+
+
+def _has_own_label(listing: Product) -> bool:
+    """No brand, or one that only the seller's own field mentions and nobody knows."""
+    if listing.title.brands:
+        return False
+    brand = listing.brand
+    return not brand or not (_names_brand(listing, brand) or find_brands(brand.split()))
 
 
 def _names_brand(product: Product, brand: str) -> bool:
@@ -178,6 +217,9 @@ def _brands(a: Product, b: Product) -> list[Check]:
         if shared:
             return [_support("brand", "Brand", f"Same brand: {shared}", 0.8)]
         detail = f"eBay {_fmt(names_a)}, Amazon {_fmt(names_b)}"
+        if _has_own_label(a) and not find_brands(" ".join(sorted(names_b)).split()):
+            # The same unbranded product under two labels.
+            return [_block("brand_differs", "Brand", detail, -1.0, minor=True)]
         return [Check("brand", "Brand", detail, Verdict.CONFLICT, Level.BLOCK, 0.0, -3.0)]
     if names_a or names_b:
         known, other, where = (names_a, b, "eBay") if names_a else (names_b, a, "Amazon")
@@ -356,6 +398,7 @@ def _batteries(a: Product, b: Product) -> Check | None:
         return None
     if other.counts and not other.counts_weak and not _only_parts(other):
         return _hard("quantity", "Pack quantity", detail)
+    detail = f"{_fmt(stated)} stated only on {'eBay' if ba else 'Amazon'}"
     return _block("quantity", "Batteries", detail)
 
 
@@ -509,8 +552,16 @@ def _sizes(a: Product, b: Product) -> list[Check]:
         if lettered[0] != lettered[1]:  # "M" and "38" may be the same size
             return [_block("size", "Size", f"eBay {_fmt(a.sizes)}, Amazon {_fmt(b.sizes)}")]
         return [_hard("size", "Size", f"eBay {_fmt(a.sizes)}, Amazon {_fmt(b.sizes)}")]
-    where = "eBay" if a.sizes else "Amazon"
-    return [_block("size", "Size", f"{_fmt(a.sizes or b.sizes)} stated only on {where}")]
+    where, stated, other = ("eBay", a.sizes, b) if a.sizes else ("Amazon", b.sizes, a)
+    if _plain_size(other, stated):
+        return [_support("size", "Size", f"Both {_fmt(stated)}", 0.4)]
+    return [_block("size", "Size", f"{_fmt(stated)} stated only on {where}")]
+
+
+def _plain_size(product: Product, stated: frozenset[str]) -> bool:
+    """ "Sandale Beige 39" does not say what the 39 is. The other side does."""
+    plain = {n for n in product.title.numbers if n.isdigit() and len(n) in (2, 3)}
+    return not product.sizes and plain == stated
 
 
 # --- variants --------------------------------------------------------------------------------------
@@ -557,7 +608,9 @@ def _colors(a: Product, b: Product) -> list[Check]:
     if a.colors and b.colors:
         if a.colors == b.colors:
             return [_support("color", "Colour", f"Both {_fmt(a.colors)}", 0.5)]
-        if "multicolor" in a.colors | b.colors:  # sellers also use it for "several colours available"
+        if (
+            "multicolor" in a.colors | b.colors
+        ):  # sellers also use it for "several colours available"
             detail = f"eBay {_fmt(a.colors)}, Amazon {_fmt(b.colors)}"
             return [_block("color", "Colour", detail, -0.6)]
         if not a.colors & b.colors and not _related(a.colors, b.colors, vocab.CLOSE_COLORS):
@@ -638,14 +691,11 @@ def _axes(a: Product, b: Product) -> list[Check]:
             checks.append(_hard("variant", label, f"eBay {_fmt(va)}, Amazon {_fmt(vb)}"))
         elif va and vb and axis == "gender":
             continue  # "Herren" and "Herren und Damen"
-        elif va != vb and ((va and vb) or axis in {"side", "position", "layout"}):
-            checks.append(
-                _block(
-                    "variant",
-                    label,
-                    f"eBay {_fmt(va) or 'not stated'}, Amazon {_fmt(vb) or 'not stated'}",
-                )
-            )
+        elif va and vb and va != vb:
+            checks.append(_block("variant", label, f"eBay {_fmt(va)}, Amazon {_fmt(vb)}"))
+        elif va != vb and axis in {"side", "position", "layout"}:
+            detail = f"{_fmt(va or vb)} stated only on {'eBay' if va else 'Amazon'}"
+            checks.append(_block("variant", label, detail))
     return checks
 
 
@@ -675,7 +725,9 @@ def _codes(a: Product, b: Product) -> list[Check]:
                     f"{_fmt(va or vb).upper()} stated only on {'eBay' if va else 'Amazon'}",
                     -0.3,
                     # The socket of a floor lamp, or the batteries in its remote control.
-                    minor=not va and name in {"lamp base", "battery type"} and _is_minor("power", a, b),
+                    minor=not va
+                    and name in {"lamp base", "battery type"}
+                    and _is_minor("power", a, b),
                 )
             )
     return checks
@@ -760,7 +812,10 @@ def _inside(number: str, before: frozenset[str], codes: set[str]) -> bool:
 
 
 def _numbers(a: Product, b: Product) -> list[Check]:
-    na, nb = a.title.numbers, b.title.numbers
+    na, nb = (
+        {n: w for n, w in x.title.numbers.items() if not (n in y.sizes and _plain_size(x, y.sizes))}
+        for x, y in ((a, b), (b, a))
+    )
     if not na and not nb:
         return []
     known_a = {m.lower() for m in a.title.joined | a.title.models | a.part_numbers}

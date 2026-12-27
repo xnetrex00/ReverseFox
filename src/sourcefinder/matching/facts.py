@@ -24,6 +24,11 @@ _QUANTITY_KEYS = re.compile(
     r"^(anzahl der einheiten|anzahl einheiten|stueckzahl|packungsgroesse|anzahl in packung|anzahl pro packung|"
     r"stueck pro packung|number of items|unit count|item package quantity|menge pro packung|anzahl|number in pack|units per pack)$"
 )
+#: "10", "10.0 Stück", "10,00 stück", but not "400.0 Milliliter", which Amazon has in the same field.
+_COUNT = re.compile(
+    r"(\d{1,4})(?:[.,]0+)?(?:\s?(?:stk\.?|stueck|count|counts|pcs|pieces|piece|einheit|einheiten|unit|units|"
+    r"artikel|paar|er[- ]?pack|packung|packungen|pack|packs|set|sets|rollen|kapseln|tabletten|beutel|blatt))?"
+)
 _MEASURE_KEYS = re.compile(
     r"laenge|length|gewicht|weight|volumen|volume|fuellmenge|inhalt|kapazitaet|capacity|speicher|storage|"
     r"leistung|wattage|watt|spannung|voltage|bildschirmdiagonale|screen size|displaygroesse"
@@ -148,7 +153,7 @@ def _counts(
 ) -> tuple[frozenset[int], bool]:
     stated = {item.quantity} if item.quantity and item.quantity > 0 else set()
     for key, value in attributes.items():
-        if _QUANTITY_KEYS.match(key) and (number := re.match(r"\s*(\d{1,4})\b(?![.,]\d)", value)):
+        if _QUANTITY_KEYS.match(key) and (number := _COUNT.fullmatch(fold(value))):
             stated.add(int(number.group(1)))
     stated.discard(0)
     if title.counts:

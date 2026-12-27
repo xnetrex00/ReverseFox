@@ -158,6 +158,26 @@ MIGRATIONS = [
         WHERE status = 'not_found' AND decision = 'none'
         AND scan_id IN (SELECT id FROM scans WHERE demo = 0);
     """,
+    # Every product from the result pages that were loaded, to find it again by its title without
+    # another page. ``product_terms`` tells how many titles contain a word.
+    """
+    CREATE TABLE IF NOT EXISTS products (
+        id INTEGER PRIMARY KEY,
+        provider TEXT NOT NULL,
+        asin TEXT NOT NULL,
+        title TEXT NOT NULL,
+        picture TEXT NOT NULL,
+        choice TEXT NOT NULL,  -- what the buyer can choose, such as the size
+        seen_at REAL NOT NULL,
+        UNIQUE (provider, asin)
+    );
+    CREATE INDEX IF NOT EXISTS products_seen ON products (seen_at);
+    CREATE VIRTUAL TABLE IF NOT EXISTS product_words USING fts5(
+        title, content='products', content_rowid='id', detail=none,
+        tokenize='unicode61 remove_diacritics 2'
+    );
+    CREATE VIRTUAL TABLE IF NOT EXISTS product_terms USING fts5vocab('product_words', 'row');
+    """,
 ]
 
 
