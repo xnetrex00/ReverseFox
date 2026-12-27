@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 """The matching engine: cheap comparisons first, pictures only where they can change the decision."""
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ _CACHED_PICTURES = 600  # about 0.6 MB each at most
 _COMPARED_CANDIDATES = 4  # pictures are compared only with the best few
 _SAME_FROM_CLIP = 0.90
 _DIFFERENT_BELOW_CLIP = 0.45
-_WAY_RANK = {"gtin": 3, "mpn": 2, "model": 1, "image": 1, "title": 1}
+_WAY_RANK = {"gtin": 3, "search": 2, "mpn": 2, "model": 1, "image": 1, "title": 1}
 
 Prepared = Mapping[str, Picture | None]
 
@@ -49,7 +50,9 @@ class ProductMatcher:
         self._fetcher = fetcher
         self._own_fetcher = fetcher is None
         self._download_concurrency = download_concurrency
-        self._make_embedder = embedder or (lambda: create_embedder(config.device, config.image_batch_size))
+        self._make_embedder = embedder or (
+            lambda: create_embedder(config.device, config.image_batch_size)
+        )
         self._embedder: Embedder | None = None
         self._embedder_ready = False
         self._read_text = create_reader() if config.ocr_enabled else None
@@ -65,17 +68,25 @@ class ProductMatcher:
     def queries(self, listing: Listing) -> list[str]:
         return build_queries(listing)
 
-    def prefilter(self, listing: Listing, candidates: Sequence[Candidate]) -> list[Candidate]:
-        ranked = [a for a in self._assess_all(describe(listing), candidates) if not a.rejected and _plausible(a)]
-        return [a.candidate for a in ranked]
-
     def _assess_all(self, listing: Product, candidates: Sequence[Candidate]) -> list[Assessment]:
         unique = {c.asin: c for c in reversed(candidates)}
-        found = [score.assess(listing, c, describe(c)) for c in unique.values()]
+        products = {asin: describe(c) for asin, c in unique.items()}
+        hits = {
+            asin for asin, p in products.items() if p.gtins_from_search and p.gtins & listing.gtins
+        }
+        found = [
+            score.assess(listing, c, products[asin], only_hit=hits == {asin})
+            for asin, c in unique.items()
+        ]
         if any(a.misused_gtin for a in found):
             # The listing's EAN is wrong, so it must not rule out the right product. A person has to confirm it.
             without = replace(listing, gtins=frozenset())
-            found = [a if a.misused_gtin else score.assess(without, a.candidate, a.product, wrong_gtin=True) for a in found]
+            found = [
+                a
+                if a.misused_gtin
+                else score.assess(without, a.candidate, a.product, wrong_gtin=True)
+                for a in found
+            ]
         return sorted(found, key=_rank, reverse=True)
 
     def _needing_pictures(self, assessments: Sequence[Assessment]) -> list[Assessment]:
@@ -130,7 +141,9 @@ class ProductMatcher:
         return picture
 
     def _embed(self, pictures: list[Picture]) -> None:
-        waiting = list({id(p): p for p in pictures if p.embedding is None and p.informative}.values())
+        waiting = list(
+            {id(p): p for p in pictures if p.embedding is None and p.informative}.values()
+        )
         if not waiting:
             return
         if not self._embedder_ready:
@@ -139,7 +152,9 @@ class ProductMatcher:
         if self._embedder is None:
             return
         try:
-            for picture, vector in zip(waiting, self._embedder.embed([p.clip_input for p in waiting]), strict=True):
+            for picture, vector in zip(
+                waiting, self._embedder.embed([p.clip_input for p in waiting]), strict=True
+            ):
                 picture.embedding = vector
         except Exception as error:
             log.warning("Image model switched off after an error: %s", error)
@@ -178,8 +193,19 @@ class ProductMatcher:
 
         for _, a, ours, theirs in pending:
             try:
-                a.image = judge(ours, theirs, similar_from=_SAME_FROM_CLIP, different_below=_DIFFERENT_BELOW_CLIP)
-                if self._read_text and a.image and a.image.likeness is Likeness.SAME and ours[0] and theirs[0]:
+                a.image = judge(
+                    ours,
+                    theirs,
+                    similar_from=_SAME_FROM_CLIP,
+                    different_below=_DIFFERENT_BELOW_CLIP,
+                )
+                if (
+                    self._read_text
+                    and a.image
+                    and a.image.likeness in (Likeness.SAME, Likeness.EDITED)
+                    and ours[0]
+                    and theirs[0]
+                ):
                     a.checks += self._read_text.compare(ours[0], theirs[0])
                 score.decide(a)
             except Exception as error:
@@ -201,22 +227,55 @@ class ProductMatcher:
     def _result(self, job: MatchJob, ranked: list[Assessment]) -> MatchResult:
         listing_id = job.listing.listing_id
         if not ranked:
-            note = Evidence("Search", None, Verdict.NEUTRAL, "No Amazon product was found for this listing")
+            note = Evidence(
+                "Search", None, Verdict.NEUTRAL, "No Amazon product was found for this listing"
+            )
             return MatchResult(listing_id, MatchStatus.NOT_FOUND, 0.0, None, (note,))
         config = self._config
         best, others = ranked[0], ranked[1:]
-        alternatives = tuple(a.candidate for a in others if not a.rejected and a.confidence >= config.review_threshold / 2)[:5]
+        alternatives = tuple(
+            a.candidate
+            for a in others
+            if not a.rejected and a.confidence >= config.review_threshold / 2
+        )[:5]
         reasons = score.evidence(best, images_enabled=config.image_matching_enabled)
 
         if best.way and best.confidence >= config.exact_threshold:
             if rival := _rival(best, others, config.exact_threshold):
-                note = Evidence("Ambiguity", None, Verdict.NEUTRAL,
-                                f"{rival.candidate.asin} fits just as well, so the exact variant is not certain")
-                return MatchResult(listing_id, MatchStatus.REVIEW, 89.0, best.candidate, (note, *reasons), alternatives)
-            return MatchResult(listing_id, MatchStatus.EXACT, best.confidence, best.candidate, reasons, alternatives)
+                note = Evidence(
+                    "Ambiguity",
+                    None,
+                    Verdict.NEUTRAL,
+                    f"{rival.candidate.asin} fits just as well, so the exact variant is not certain",
+                )
+                return MatchResult(
+                    listing_id,
+                    MatchStatus.REVIEW,
+                    89.0,
+                    best.candidate,
+                    (note, *reasons),
+                    alternatives,
+                )
+            return MatchResult(
+                listing_id,
+                MatchStatus.EXACT,
+                best.confidence,
+                best.candidate,
+                reasons,
+                alternatives,
+            )
         if not best.rejected and best.confidence >= config.review_threshold:
-            return MatchResult(listing_id, MatchStatus.REVIEW, best.confidence, best.candidate, reasons, alternatives)
-        return MatchResult(listing_id, MatchStatus.NOT_FOUND, best.confidence, None, (_closest(best), *reasons))
+            return MatchResult(
+                listing_id,
+                MatchStatus.REVIEW,
+                best.confidence,
+                best.candidate,
+                reasons,
+                alternatives,
+            )
+        return MatchResult(
+            listing_id, MatchStatus.NOT_FOUND, best.confidence, None, (_closest(best), *reasons)
+        )
 
     def close(self) -> None:
         """Release models and pictures. The engine closes a fetcher that it passed in."""
@@ -236,7 +295,7 @@ def _rank(a: Assessment) -> tuple[bool, int, float, float]:
 
 def _plausible(a: Assessment) -> bool:
     """Worth the cost of comparing pictures."""
-    if a.kinds & {"gtin", "mpn", "model"} or not a.product.words:
+    if a.kinds & {"gtin", "gtin_search", "mpn", "model"} or not a.product.words:
         return True
     return a.title_score >= 0.3
 
@@ -255,13 +314,19 @@ def _rival(best: Assessment, others: Sequence[Assessment], threshold: float) -> 
 def _closest(a: Assessment) -> Evidence:
     conflict = next((c for c in a.checks if c.level is Level.HARD), None)
     reason = f"{conflict.name}: {conflict.detail}" if conflict else "too little in common"
-    return Evidence("Closest candidate", None, Verdict.NEUTRAL, f"{a.candidate.asin} was rejected. {reason}")
+    return Evidence(
+        "Closest candidate", None, Verdict.NEUTRAL, f"{a.candidate.asin} was rejected. {reason}"
+    )
 
 
 def _error(job: MatchJob, error: Exception) -> MatchResult:
     log.exception("Matching failed for listing %s", job.listing.listing_id)
-    return MatchResult(job.listing.listing_id, MatchStatus.ERROR, error=f"Matching failed: {type(error).__name__}")
+    return MatchResult(
+        job.listing.listing_id, MatchStatus.ERROR, error=f"Matching failed: {type(error).__name__}"
+    )
 
 
 def create_matcher(config: AppConfig, fetcher: ImageFetcher | None = None) -> ProductMatcher:
-    return ProductMatcher(config.matching, fetcher, download_concurrency=config.engine.network_concurrency)
+    return ProductMatcher(
+        config.matching, fetcher, download_concurrency=config.engine.network_concurrency
+    )

@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import IO
 
 from .config import AppConfig, data_dir, load_config
-from .credentials import CredentialStore
 from .db import Store
 from .engine import Components, Controller
 from .interfaces import Matcher
@@ -23,28 +22,19 @@ log = logging.getLogger(__name__)
 DATABASE = "sourcefinder.db"
 
 
-def create_controller(
-    config: AppConfig | None = None,
-    credentials: CredentialStore | None = None,
-    database: Path | None = None,
-) -> Controller:
+def create_controller(config: AppConfig | None = None, database: Path | None = None) -> Controller:
     """The complete engine without a window. Call ``shutdown()`` when done."""
     from . import providers
 
     config = config or load_config()
-    secrets = credentials or CredentialStore()
     return Controller(
         _open_store(database or data_dir() / DATABASE),
         config,
         Components(
-            listing_provider=lambda source, cfg: providers.create_listing_provider(
-                source, cfg, secrets
-            ),
-            candidate_providers=lambda source, cfg: providers.create_candidate_providers(
-                source, cfg, secrets
-            ),
+            listing_provider=providers.create_listing_provider,
+            candidate_providers=providers.create_candidate_providers,
             matcher=_create_matcher,
-            provider_status=lambda cfg: providers.provider_status(cfg, secrets),
+            provider_status=providers.provider_status,
         ),
     )
 
@@ -82,7 +72,7 @@ def setup_logging() -> None:
     )
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
-    # These log full request addresses, which can contain keys and what is being searched for.
+    # These log the full address of every picture.
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)
     sys.excepthook = lambda *error: log.critical("Unhandled error", exc_info=error)
@@ -124,8 +114,8 @@ def main() -> int:
         _show_error("SourceFinder is already running.")
         return 0
     try:
-        config, credentials = load_config(), CredentialStore()
-        controller = create_controller(config, credentials)
+        config = load_config()
+        controller = create_controller(config)
     except Exception as exc:
         log.exception("Start failed")
         _show_error(f"SourceFinder could not start: {exc}")
@@ -133,7 +123,7 @@ def main() -> int:
     try:
         from .ui.main_window import run
 
-        return run(controller, config, credentials)
+        return run(controller, config)
     finally:
         controller.shutdown()
         lock.close()

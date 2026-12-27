@@ -1,0 +1,212 @@
+"""Settings: how strictly and how fast SourceFinder works. Nothing here is required."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import Any
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QAbstractSpinBox,
+    QDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from sourcefinder.config import AppConfig
+from sourcefinder.ui.widgets import CheckBox, ComboBox, button, hairline, label
+
+
+class NumberField(QSpinBox):
+    def __init__(
+        self, value: int, low: int, high: int, name: str, *, zero: str = "", suffix: str = ""
+    ) -> None:
+        super().__init__()
+        self.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.setRange(low, high)
+        self.setGroupSeparatorShown(True)
+        if zero:
+            self.setSpecialValueText(zero)
+        if suffix:
+            self.setSuffix(suffix)
+        self.setValue(value)
+        self.setFixedWidth(170)
+        self.setAccessibleName(name)
+
+    def wheelEvent(self, event: Any) -> None:
+        event.ignore()
+
+
+def _page(*sections: QWidget) -> QScrollArea:
+    content = QWidget()
+    layout = QVBoxLayout(content)
+    layout.setContentsMargins(2, 20, 14, 12)
+    layout.setSpacing(20)
+    for position, section in enumerate(sections):
+        if position:
+            layout.addWidget(hairline())
+        layout.addWidget(section)
+    layout.addStretch(1)
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    area.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    area.setWidget(content)
+    return area
+
+
+def _section(title: str, note: str, *rows: tuple[str, QWidget] | QWidget) -> QWidget:
+    section = QWidget()
+    form = QFormLayout(section)
+    form.setContentsMargins(0, 0, 0, 0)
+    form.setHorizontalSpacing(18)
+    form.setVerticalSpacing(10)
+    form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+    form.addRow(label(title, size=14, bold=True))
+    if note:
+        form.addRow(label(note, "muted", wrap=True))
+    for row in rows:
+        if isinstance(row, QWidget):
+            form.addRow(row)
+        else:
+            name = label(row[0])
+            name.setMinimumWidth(178)
+            name.setMinimumHeight(34)
+            name.setBuddy(row[1])
+            form.addRow(name, row[1])
+    return section
+
+
+class SettingsDialog(QDialog):
+    config_saved = Signal(object)
+
+    def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Settings")
+        self.setModal(True)
+        self.resize(600, 640)
+        self._config = config
+        page = _page(*self._sections())
+
+        self._save = button("Save", self.save, "primary")
+        self._cancel = button("Cancel", self.reject)
+        foot = QHBoxLayout()
+        foot.setContentsMargins(0, 12, 0, 0)
+        foot.addStretch(1)
+        foot.addWidget(self._cancel)
+        foot.addWidget(self._save)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 12, 24, 20)
+        layout.setSpacing(0)
+        layout.addWidget(page, 1)
+        layout.addWidget(hairline())
+        layout.addLayout(foot)
+
+    # pages
+
+    def _sections(self) -> tuple[QWidget, ...]:
+        config = self._config
+        self.threshold = NumberField(
+            round(config.matching.exact_threshold),
+            80,
+            100,
+            "Confidence for an automatic match",
+            suffix="%",
+        )
+        self.images = CheckBox("Compare product pictures")
+        self.images.setChecked(config.matching.image_matching_enabled)
+        self.ocr = CheckBox("Read text in pictures (slower)")
+        self.ocr.setChecked(config.matching.ocr_enabled)
+        self.device = ComboBox()
+        for title, value in (("Automatic", "auto"), ("NVIDIA GPU", "cuda"), ("CPU only", "cpu")):
+            self.device.addItem(title, value)
+        self.device.setCurrentIndex(max(self.device.findData(config.matching.device), 0))
+        self.device.setAccessibleName("Picture analysis runs on")
+        self.device.setFixedWidth(170)
+        self.batch = NumberField(config.matching.image_batch_size, 1, 512, "Pictures per batch")
+        self.item_pages = CheckBox("Read every eBay product page")
+        self.item_pages.setChecked(config.search.read_item_pages)
+        self.lens = CheckBox("Search by picture when number and title find nothing")
+        self.lens.setChecked(config.search.use_lens)
+        self.search_limit = NumberField(
+            config.search.searches_per_scan_limit,
+            0,
+            1_000_000,
+            "Searches per store",
+            zero="No limit",
+        )
+        self.pauses = {
+            site: NumberField(round(seconds), floor, 300, f"Pause on {site}", suffix=" s")
+            for site, seconds, floor in (
+                ("eBay", config.browser.ebay_delay, 5),
+                ("Amazon", config.browser.amazon_delay, 6),
+                ("Google", config.browser.google_delay, 15),
+            )
+        }
+        for widget in (self.ocr, self.device, self.batch):
+            widget.setEnabled(self.images.isChecked())
+            self.images.toggled.connect(widget.setEnabled)
+        return (
+            _section(
+                "Accuracy",
+                "Matches below this confidence go to Review Required and are not exported. A higher"
+                " value means fewer wrong links and more reviews.",
+                ("Automatic match from", self.threshold),
+            ),
+            _section(
+                "Product pictures",
+                "",
+                self.images,
+                self.ocr,
+                ("Runs on", self.device),
+                ("Pictures per batch", self.batch),
+            ),
+            _section(
+                "Search",
+                "Product pages contain the EAN and the part number. Without them a scan is faster"
+                " and finds fewer exact matches.",
+                self.item_pages,
+                self.lens,
+                ("Searches per store", self.search_limit),
+            ),
+            _section(
+                "Pause between two pages",
+                "Raise these if a website keeps stopping the scan.",
+                *((site, field) for site, field in self.pauses.items()),
+            ),
+        )
+
+    def collect(self) -> AppConfig:
+        config = self._config
+        return replace(
+            config,
+            matching=replace(
+                config.matching,
+                exact_threshold=float(self.threshold.value()),
+                image_matching_enabled=self.images.isChecked(),
+                ocr_enabled=self.ocr.isChecked(),
+                device=self.device.currentData(),
+                image_batch_size=self.batch.value(),
+            ),
+            search=replace(
+                config.search,
+                read_item_pages=self.item_pages.isChecked(),
+                use_lens=self.lens.isChecked(),
+                searches_per_scan_limit=self.search_limit.value(),
+            ),
+            browser=replace(
+                config.browser,
+                ebay_delay=float(self.pauses["eBay"].value()),
+                amazon_delay=float(self.pauses["Amazon"].value()),
+                google_delay=float(self.pauses["Google"].value()),
+            ),
+        )
+
+    def save(self) -> None:
+        self.config_saved.emit(self.collect())
+        self.accept()

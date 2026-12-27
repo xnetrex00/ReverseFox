@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 """Safe loading of untrusted product images, and comparison without a neural network."""
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
 from threading import Lock
+from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import cv2
@@ -35,7 +37,12 @@ CLIP_SIZE = 224
 class HttpImageFetcher:
     """Downloads images over https. Refuses private addresses, large files and anything not an image."""
 
-    def __init__(self, concurrency: int = 16, timeout: float = 15.0, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        concurrency: int = 16,
+        timeout: float = 15.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self._client = httpx.AsyncClient(
             timeout=timeout,
             follow_redirects=False,
@@ -64,7 +71,9 @@ class HttpImageFetcher:
     @staticmethod
     async def _read(response: httpx.Response) -> bytes | None:
         kind = response.headers.get("content-type", "").split(";")[0].strip().lower()
-        if response.status_code != 200 or not (kind.startswith("image/") or kind == "application/octet-stream"):
+        if response.status_code != 200 or not (
+            kind.startswith("image/") or kind == "application/octet-stream"
+        ):
             return None
         length = response.headers.get("content-length", "")
         if length.isdigit() and int(length) > MAX_BYTES:
@@ -103,7 +112,9 @@ async def _is_public_https(url: str) -> bool:
         found = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError:
         # Behind a proxy, names may resolve only at the proxy. Single-label names are always internal.
-        return "." in host and not host.endswith((".local", ".internal", ".localhost", ".lan", ".home.arpa"))
+        return "." in host and not host.endswith(
+            (".local", ".internal", ".localhost", ".lan", ".home.arpa")
+        )
     return all(ipaddress.ip_address(info[4][0]).is_global for info in found)
 
 
@@ -117,11 +128,11 @@ def decode(data: bytes) -> np.ndarray | None:
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(data), formats=_FORMATS) as image:
-                if image.width * image.height > MAX_PIXELS or min(image.size) < 32:
+            with Image.open(io.BytesIO(data), formats=_FORMATS) as file:
+                if file.width * file.height > MAX_PIXELS or min(file.size) < 32:
                     return None
-                image.draft("RGB", (1000, 1000))  # lets the JPEG decoder skip work
-                image = ImageOps.exif_transpose(image)
+                file.draft("RGB", (1000, 1000))  # lets the JPEG decoder skip work
+                image: Image.Image = ImageOps.exif_transpose(file)
                 if image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info:
                     rgba = image.convert("RGBA")
                     flat = Image.new("RGB", rgba.size, "white")
@@ -142,7 +153,10 @@ def _trim(rgb: np.ndarray) -> np.ndarray:
     if np.abs(corners - border).max() > 24:
         return rgb
     busy = np.abs(rgb.astype(np.int16) - border).max(axis=2) > 24
-    rows, columns = np.flatnonzero(busy.mean(axis=1) > 0.004), np.flatnonzero(busy.mean(axis=0) > 0.004)
+    rows, columns = (
+        np.flatnonzero(busy.mean(axis=1) > 0.004),
+        np.flatnonzero(busy.mean(axis=0) > 0.004),
+    )
     if len(rows) < 24 or len(columns) < 24:
         return rgb
     return rgb[rows[0] : rows[-1] + 1, columns[0] : columns[-1] + 1]
@@ -175,15 +189,20 @@ class Picture:
     _keypoints: tuple[np.ndarray, np.ndarray] | None = field(default=None, repr=False)
     _lock: Lock = field(default_factory=Lock, repr=False)
 
+    @property
+    def legible(self) -> bool:
+        """Large enough to notice a different number printed on the product."""
+        return max(self.work.shape[:2]) >= 230
+
     def keypoints(self) -> tuple[np.ndarray, np.ndarray]:
         with self._lock:
             if self._keypoints is None:
                 gray = cv2.cvtColor(self.work, cv2.COLOR_RGB2GRAY)
-                points, descriptors = cv2.SIFT_create(nfeatures=500, contrastThreshold=0.03).detectAndCompute(gray, None)  # type: ignore[attr-defined]
+                points, descriptors = _detector().detectAndCompute(gray, None)  # type: ignore[attr-defined]
                 if descriptors is None:
                     self._keypoints = np.empty((0, 2), np.float32), np.empty((0, 128), np.float32)
                 else:
-                    self._keypoints = np.float32([p.pt for p in points]), descriptors  # type: ignore[assignment]
+                    self._keypoints = np.array([p.pt for p in points], np.float32), descriptors  # type: ignore[assignment]
             return self._keypoints  # type: ignore[return-value]
 
 
@@ -193,7 +212,9 @@ def _bits(flags: np.ndarray) -> int:
 
 def _perceptual_hash(gray: np.ndarray) -> int:
     """64 bits of the lowest frequencies: stable under scaling, compression and small edits."""
-    low = cv2.dct(cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32))[:8, :8]
+    low = cv2.dct(cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32))[
+        :8, :8
+    ]
     return _bits(low > np.median(low))
 
 
@@ -201,6 +222,10 @@ def _difference_hash(gray: np.ndarray) -> int:
     """64 bits that say where the picture gets brighter from left to right."""
     small = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA)
     return _bits(small[:, 1:] > small[:, :-1])
+
+
+def _detector() -> Any:
+    return cv2.SIFT_create(nfeatures=500, contrastThreshold=0.03)  # type: ignore[attr-defined]
 
 
 def load_picture(data: bytes | None) -> Picture | None:
@@ -211,8 +236,14 @@ def load_picture(data: bytes | None) -> Picture | None:
     gray = cv2.cvtColor(trimmed, cv2.COLOR_RGB2GRAY)
     height, width = trimmed.shape[:2]
     scale = min(1.0, _WORK_SIZE / max(height, width))
-    work = cv2.resize(trimmed, (max(1, round(width * scale)), max(1, round(height * scale))), interpolation=cv2.INTER_AREA)
-    lab = cv2.cvtColor(cv2.resize(trimmed, (24, 24), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2LAB).astype(np.float32)
+    work = cv2.resize(
+        trimmed,
+        (max(1, round(width * scale)), max(1, round(height * scale))),
+        interpolation=cv2.INTER_AREA,
+    )
+    lab = cv2.cvtColor(
+        cv2.resize(trimmed, (24, 24), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2LAB
+    ).astype(np.float32)
     return Picture(
         digest=hashlib.sha256(rgb.tobytes()).hexdigest(),
         phash=_perceptual_hash(gray),
@@ -233,7 +264,8 @@ class Likeness(IntEnum):
     UNCLEAR = 1
     SIMILAR = 2
     RECOLORED = 3  # the same picture in another colour, typical for colour variants
-    SAME = 4
+    EDITED = 4  # the same picture, but a part differs: a badge, a watermark or another pack count
+    SAME = 5
 
 
 @dataclass(frozen=True)
@@ -241,7 +273,10 @@ class ImageVerdict:
     likeness: Likeness
     score: float | None
     detail: str
-    strong: bool = False  # the main pictures agree, or at least two pictures do
+    strong: bool = (
+        False  # Amazon's main picture is among the seller's, or at least two pictures agree
+    )
+    main: bool = False  # both main pictures are the same
 
 
 _CHROMA_LIMIT = 11.0
@@ -257,15 +292,70 @@ def _chroma_distance(a: np.ndarray, b: np.ndarray) -> float:
     return float(max(chroma, (light - 25) * 0.5))
 
 
+_COMPARE_SIZE = 256
+_WINDOW, _STEP, _SHIFT = 28, 14, 4
+_LOCAL_AGREEMENT = 0.925  # "10" against "20" printed on sample photos gave at most 0.93
+
+
+def _differs_locally(a: np.ndarray, b: np.ndarray, matrix: np.ndarray | None = None) -> bool:
+    """True if some spot differs, for example a printed pack count, although the pictures agree overall.
+
+    Compares small windows by correlation, so size, compression and brightness hardly matter. ``matrix``
+    maps points of ``a`` to points of ``b``. Without it, both show the same section.
+    """
+    height, width = b.shape[:2]
+    if matrix is None:
+        matrix = np.array([[width / a.shape[1], 0, 0], [0, height / a.shape[0], 0]], np.float64)
+    zoom = float(np.sqrt(abs(np.linalg.det(matrix[:, :2]))))
+    scale = min(1.0, _COMPARE_SIZE / max(height, width), 1.4 / max(zoom, 1e-6))
+    size = (max(_WINDOW + 3 * _SHIFT, round(width * scale)), max(_WINDOW + 3 * _SHIFT, round(height * scale)))
+    second = cv2.cvtColor(cv2.resize(b, size, interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)
+    second = cv2.GaussianBlur(second, (0, 0), 1.2)
+
+    onto = np.diag([size[0] / width, size[1] / height]) @ matrix
+    shrink = float(np.sqrt(abs(np.linalg.det(onto[:, :2]))))
+    gray = cv2.cvtColor(a, cv2.COLOR_RGB2GRAY)
+    if shrink < 1:
+        gray = cv2.GaussianBlur(gray, (0, 0), 0.5 / max(shrink, 0.02))
+    first = cv2.GaussianBlur(cv2.warpAffine(gray, onto, size), (0, 0), 1.2)
+    covered = cv2.warpAffine(np.full(gray.shape, 255, np.uint8), onto, size) > 250
+
+    padded = cv2.copyMakeBorder(
+        second, _SHIFT, _SHIFT, _SHIFT, _SHIFT, cv2.BORDER_REPLICATE
+    )
+    weak = 0
+    # The outermost pixels depend on where the plain border was cut off.
+    for top in range(_SHIFT, size[1] - _WINDOW - _SHIFT + 1, _STEP):
+        for left in range(_SHIFT, size[0] - _WINDOW - _SHIFT + 1, _STEP):
+            area = np.s_[top : top + _WINDOW, left : left + _WINDOW]
+            if not covered[area].all():
+                continue
+            contrast = sorted((float(first[area].std()), float(second[area].std())))
+            if contrast[1] < 14:
+                continue
+            around = padded[top : top + _WINDOW + 2 * _SHIFT, left : left + _WINDOW + 2 * _SHIFT]
+            found = cv2.matchTemplate(around, first[area], cv2.TM_CCOEFF_NORMED).max() if contrast[0] >= 3 else 0.0
+            weak += float(found) < _LOCAL_AGREEMENT
+            if weak >= 2:  # windows overlap, so a real difference shows up more than once
+                return True
+    return False
+
+
 def same_picture(a: Picture, b: Picture) -> Likeness | None:
-    """SAME or RECOLORED if both show one picture (any resolution, padding, small edits), else None."""
+    """SAME, EDITED or RECOLORED if both show one picture at any size or padding, else None."""
     if a.digest == b.digest:
         return Likeness.SAME
     if not (a.informative and b.informative):
         return None
-    if abs(np.log(a.aspect / b.aspect)) < 0.12 and (a.phash ^ b.phash).bit_count() <= 8 and (a.dhash ^ b.dhash).bit_count() <= 12:
-        return Likeness.RECOLORED if _chroma_distance(a.lab, b.lab) > _CHROMA_LIMIT else Likeness.SAME
-    return None
+    if (
+        abs(np.log(a.aspect / b.aspect)) >= 0.12
+        or (a.phash ^ b.phash).bit_count() > 8
+        or (a.dhash ^ b.dhash).bit_count() > 12
+    ):
+        return None
+    if _chroma_distance(a.lab, b.lab) > _CHROMA_LIMIT:
+        return Likeness.RECOLORED
+    return Likeness.EDITED if _differs_locally(a.work, b.work) else Likeness.SAME
 
 
 def aligned_picture(a: Picture, b: Picture) -> Likeness | None:
@@ -280,9 +370,11 @@ def aligned_picture(a: Picture, b: Picture) -> Likeness | None:
     good = [p[0] for p in pairs if len(p) == 2 and p[0].distance < 0.72 * p[1].distance]
     if len(good) < 16:
         return None
-    src = np.float32([points_a[m.queryIdx] for m in good])
-    dst = np.float32([points_b[m.trainIdx] for m in good])
-    matrix, mask = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=5.0)
+    src = np.array([points_a[m.queryIdx] for m in good], np.float32)
+    dst = np.array([points_b[m.trainIdx] for m in good], np.float32)
+    matrix, mask = cv2.estimateAffinePartial2D(
+        src, dst, method=cv2.RANSAC, ransacReprojThreshold=5.0
+    )
     if matrix is None or mask is None:
         return None
     inliers = mask.ravel().astype(bool)
@@ -293,7 +385,9 @@ def aligned_picture(a: Picture, b: Picture) -> Likeness | None:
         return None
     colors_a, colors_b = _colors_at(a.work, src[inliers]), _colors_at(b.work, dst[inliers])
     shift = float(np.median(np.linalg.norm(colors_a[:, 1:] - colors_b[:, 1:], axis=1)))
-    return Likeness.RECOLORED if shift > _CHROMA_LIMIT else Likeness.SAME
+    if shift > _CHROMA_LIMIT:
+        return Likeness.RECOLORED
+    return Likeness.EDITED if _differs_locally(a.work, b.work, matrix) else Likeness.SAME
 
 
 def _spread(points: np.ndarray, everything: np.ndarray) -> float:
@@ -302,14 +396,21 @@ def _spread(points: np.ndarray, everything: np.ndarray) -> float:
 
 
 def _colors_at(rgb: np.ndarray, points: np.ndarray) -> np.ndarray:
-    lab = cv2.cvtColor(cv2.GaussianBlur(rgb, (0, 0), 3), cv2.COLOR_RGB2LAB).astype(np.float32)
+    blurred = cv2.GaussianBlur(
+        rgb, (0, 0), max(rgb.shape) * 0.012
+    )  # the same area of the product at any size
+    lab = cv2.cvtColor(blurred, cv2.COLOR_RGB2LAB).astype(np.float32)
     x = np.clip(points[:, 0].astype(int), 0, rgb.shape[1] - 1)
     y = np.clip(points[:, 1].astype(int), 0, rgb.shape[0] - 1)
     return lab[y, x]
 
 
 def judge(
-    ours: Sequence[Picture | None], theirs: Sequence[Picture | None], *, similar_from: float, different_below: float
+    ours: Sequence[Picture | None],
+    theirs: Sequence[Picture | None],
+    *,
+    similar_from: float,
+    different_below: float,
 ) -> ImageVerdict | None:
     """Compare all pictures of a listing with all pictures of a candidate. None if there is nothing to compare."""
     left = [(i, p) for i, p in enumerate(ours) if p is not None and p.informative]
@@ -317,29 +418,51 @@ def judge(
     if not left or not right:
         return None
     same: list[tuple[int, int]] = []
-    recolored = False
+    others: set[Likeness] = set()
     for i, a in left:
         for j, b in right:
             found = same_picture(a, b)
-            if found is None and i == 0 and j <= 1:
+            if found is None and ((i == 0 and j <= 1) or (j == 0 and i <= 2)):
                 found = aligned_picture(a, b)
             if found is Likeness.SAME:
                 same.append((i, j))
-            recolored |= found is Likeness.RECOLORED
+            elif found is not None:
+                others.add(found)
     if same:
-        strong = (0, 0) in same or (len({i for i, _ in same}) >= 2 and len({j for _, j in same}) >= 2)
-        what = "The main pictures are the same" if (0, 0) in same else f"{len(same)} matching picture pair(s)"
-        return ImageVerdict(Likeness.SAME, 1.0, what, strong)
-    if recolored:
-        return ImageVerdict(Likeness.RECOLORED, 0.3, "Same picture, but the product has a different colour")
+        if not any(ours[i].legible and theirs[j].legible for i, j in same):  # type: ignore[union-attr]
+            detail = "Same picture, but too small to rule out a different pack count or label"
+            return ImageVerdict(Likeness.SAME, 0.9, detail)
+        main = (0, 0) in same
+        strong = any(j == 0 for _, j in same) or (
+            len({i for i, _ in same}) >= 2 and len({j for _, j in same}) >= 2
+        )
+        what = "The main pictures are the same" if main else "Amazon and eBay share a picture"
+        return ImageVerdict(Likeness.SAME, 1.0, what, strong, main)
+    if Likeness.EDITED in others:
+        detail = "Same picture, but a part of it differs, for example a badge or a printed number"
+        return ImageVerdict(Likeness.EDITED, 0.8, detail)
+    if Likeness.RECOLORED in others:
+        return ImageVerdict(
+            Likeness.RECOLORED, 0.3, "Same picture, but the product has a different colour"
+        )
 
-    scores = [float(a.embedding @ b.embedding) for _, a in left for _, b in right
-              if a.embedding is not None and b.embedding is not None]
+    scores = [
+        float(a.embedding @ b.embedding)
+        for _, a in left
+        for _, b in right
+        if a.embedding is not None and b.embedding is not None
+    ]
     if not scores:
         return ImageVerdict(Likeness.UNCLEAR, None, "The pictures are not identical")
     best = max(scores)
     if best >= similar_from:
-        return ImageVerdict(Likeness.SIMILAR, best, f"The pictures look alike (similarity {best:.2f})")
+        return ImageVerdict(
+            Likeness.SIMILAR, best, f"The pictures look alike (similarity {best:.2f})"
+        )
     if best < different_below:
-        return ImageVerdict(Likeness.DIFFERENT, best, f"The pictures show different things (similarity {best:.2f})")
-    return ImageVerdict(Likeness.UNCLEAR, best, f"The pictures are inconclusive (similarity {best:.2f})")
+        return ImageVerdict(
+            Likeness.DIFFERENT, best, f"The pictures show different things (similarity {best:.2f})"
+        )
+    return ImageVerdict(
+        Likeness.UNCLEAR, best, f"The pictures are inconclusive (similarity {best:.2f})"
+    )

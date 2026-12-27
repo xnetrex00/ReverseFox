@@ -11,6 +11,7 @@ MIGRATIONS = [
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         source TEXT NOT NULL,
         demo INTEGER NOT NULL,
+        mode TEXT NOT NULL,
         input_text TEXT NOT NULL,
         seller_ref TEXT,
         label TEXT NOT NULL,
@@ -61,13 +62,14 @@ MIGRATIONS = [
         amazon_title TEXT,
         result TEXT NOT NULL,
         error TEXT,
+        searched INTEGER NOT NULL,
         decision TEXT NOT NULL,
         link_asin TEXT,
         matcher_version TEXT NOT NULL,
         matched_at REAL NOT NULL
     );
     CREATE INDEX matches_scan ON matches (scan_id, id);
-    CREATE INDEX matches_status ON matches (scan_id, status, decision, id);
+    CREATE INDEX matches_status ON matches (scan_id, status, decision, searched, id);
     CREATE INDEX matches_link ON matches (scan_id, link_asin) WHERE link_asin IS NOT NULL;
     CREATE INDEX matches_listing ON matches (listing_id);
 

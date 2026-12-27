@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 """Short Amazon search queries made from an eBay listing.
 
 Searches are the scarce resource, so the first query has to work on its own: it names brand, model and product
@@ -18,6 +19,7 @@ _MAX_WORDS = 10
 _BROAD_WORDS = 5
 _WORD = re.compile(r"(?:[^\s,;|()\[\]{}!?*~\"“”„]|(?<=\d),(?=\d))+")
 _EDGE = re.compile(r"^[^\w]+|[^\w+²³°%]+$")
+_COUNTED = UNIT_WORDS | {"stueck", "stk", "paar", "teilig", "pack", "er"}
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
 
 
@@ -35,7 +37,9 @@ def build_queries(listing: Listing) -> list[str]:
     queries = [" ".join(chosen)]
     if part and brand:
         queries.append(f"{brand} {part}")
-    broad = _most_telling([w for w in chosen if _importance(w, 0) > 1 and not _is_detail(w)], _BROAD_WORDS)
+    broad = _most_telling(
+        [w for w in chosen if _importance(w, 0) > 1 and not _is_detail(w)], _BROAD_WORDS
+    )
     if len(broad) >= 2:
         queries.append(" ".join(broad))
     return [q for q in dict.fromkeys(queries) if q]
@@ -60,7 +64,7 @@ def _clean(title: str) -> list[str]:
             continue
         if key in vocab.STOPWORDS and key not in vocab.COMPAT_MARKERS:
             continue
-        if key in UNIT_WORDS and words and _NUMBER.fullmatch(words[-1]):
+        if key in _COUNTED and words and _NUMBER.fullmatch(words[-1]):
             words[-1] += word if key in {"%", '"'} else f" {word}"  # keep "140 cm" together
             continue
         meaning = canonical_token(key)

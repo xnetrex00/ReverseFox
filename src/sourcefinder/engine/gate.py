@@ -1,4 +1,4 @@
-"""One gate per provider: pausing, retry, backoff, user limits and usage records."""
+"""One gate per provider: pausing, retry, backoff, blocks, the user's limit, usage records."""
 
 from __future__ import annotations
 
@@ -8,10 +8,12 @@ import random
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from typing import NoReturn
 
 from ..interfaces import (
     AuthError,
+    Blocked,
     CandidateProvider,
     InvalidResponse,
     ListingProvider,
@@ -24,30 +26,42 @@ from ..models import Issue, Usage
 
 log = logging.getLogger(__name__)
 
+#: Callers sit out waits up to this long. For longer ones they are sent away.
+_SHORT_WAIT = 120.0
 #: Shorter waits are normal pacing and not worth telling the user about.
 _VISIBLE_WAIT = 5.0
+#: A scan does not wait longer than this for a quota to return.
+_LONGEST_PAUSE = 86_400.0
 _MAX_BACKOFF = 60.0
+#: After this many failures in a row, roughly ten minutes, the line counts as down.
+_MAX_FAILURES = 15
+_OUTAGE_PAUSE = 600.0
+#: Repeated blocks double the pause up to this.
+_LONGEST_BLOCK = 21_600.0
 
 
 class Suspend(Exception):
-    """The scan cannot continue until the user does something."""
+    """The provider is out of service.
 
-    def __init__(self, issue: Issue, message: str) -> None:
+    ``until`` says when it is worth another try (``time.monotonic``); None means not before the
+    user has done something.
+    """
+
+    def __init__(self, issue: Issue, message: str, until: float | None) -> None:
         super().__init__(message)
         self.issue = issue
+        self.until = until
+
+    def copy(self) -> Suspend:
+        """Raising one object thousands of times would grow its traceback each time."""
+        return Suspend(self.issue, str(self), self.until)
 
 
 @dataclass(frozen=True, slots=True)
-class Limit:
-    """The user's own cap on a provider."""
-
-    #: "requests" or "tokens"
-    unit: str
-    #: "day" or "scan"
-    per: str
-    value: int
-    #: Consumption before this run, on the same day or in the same scan.
-    used_before: int = 0
+class Trouble:
+    issue: Issue
+    message: str
+    resumes_at: datetime | None
 
 
 @dataclass(slots=True)
@@ -61,8 +75,8 @@ class _Hold:
 class ProviderGate[P: ListingProvider | CandidateProvider]:
     """All calls to one provider go through ``call``.
 
-    Rate limits and outages hold back every caller of the provider together, so 48 listings do
-    not each find out on their own that the connection is gone.
+    Trouble holds back every caller of the provider together, so 48 listings do not each find
+    out on their own that the connection is gone or that the site shows a CAPTCHA.
     """
 
     def __init__(
@@ -70,128 +84,165 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
         provider: P,
         running: asyncio.Event,
         *,
-        concurrency: int,
         max_attempts: int,
-        limit: Limit | None = None,
+        requests_left: int | None = None,
     ) -> None:
+        """``requests_left`` is what remains of the user's own limit for this scan."""
         self.provider = provider
         self._running = running
-        self._slots = asyncio.Semaphore(max(1, concurrency))
+        self._slots = asyncio.Semaphore(max(1, provider.concurrency))
         self._max_attempts = max_attempts
-        self._limit = limit
-        self._limit_day = date.today()
-        self._used_before = limit.used_before if limit else 0
+        self._requests_left = requests_left
         self._hold = _Hold()
+        self._suspended: Suspend | None = None
         self._failures = 0
+        self._blocks = 0
         self._last_success = 0.0
         self._recorded = Usage(provider.name)
-
-    # ------------------------------------------------------------- calls
-
-    async def call[T](self, request: Callable[[], Awaitable[T]]) -> T:
-        """Run ``request`` until it succeeds, fails for good, or the scan has to stop.
-
-        Raises ``Suspend`` when the user has to act, and the provider's own error when only
-        this request is at fault.
-        """
-        attempts = 0
-        while True:
-            await self.ready()
-            async with self._slots:
-                if self._blocked():
-                    continue
-                started = time.monotonic()
-                try:
-                    result = await request()
-                except RateLimited as exc:
-                    self._block(exc.retry_after, Issue.RATE_LIMITED, str(exc))
-                except QuotaExceeded as exc:
-                    if exc.resets_at is None:
-                        raise Suspend(Issue.QUOTA, str(exc)) from exc
-                    wait = (exc.resets_at - datetime.now(UTC)).total_seconds()
-                    self._block(max(wait, 1.0), Issue.QUOTA, str(exc))
-                except ProviderUnavailable as exc:
-                    # If others got through meanwhile, the request is the problem, not the line.
-                    if self._last_success > started:
-                        attempts += 1
-                        if attempts >= self._max_attempts:
-                            raise
-                    self._back_off(started, exc)
-                except InvalidResponse:
-                    attempts += 1
-                    if attempts >= self._max_attempts:
-                        raise
-                    self._block(1.0, Issue.UNKNOWN, "")
-                except AuthError as exc:
-                    raise Suspend(Issue.AUTH, str(exc)) from exc
-                except NotConfigured as exc:
-                    raise Suspend(Issue.NOT_CONFIGURED, str(exc)) from exc
-                else:
-                    self.succeeded()
-                    return result
-
-    async def ready(self) -> None:
-        """Wait while the scan is paused or the provider is held back; check the limit."""
-        while True:
-            await self._running.wait()
-            wait = self._hold.until - time.monotonic()
-            if wait > 0:
-                await asyncio.sleep(min(wait, 1.0))
-            elif self._limit_reached():
-                self._enforce_limit()
-            else:
-                return
-
-    def succeeded(self) -> None:
-        self._last_success = time.monotonic()
-        self._failures = 0
-
-    def _blocked(self) -> bool:
-        return not self._running.is_set() or self._hold.until > time.monotonic()
-
-    def _block(self, seconds: float, issue: Issue, message: str) -> None:
-        now = time.monotonic()
-        if now + seconds > self._hold.until:
-            self._hold = _Hold(now + seconds, now, issue, message)
-
-    def _back_off(self, started: float, exc: ProviderUnavailable) -> None:
-        # Parallel requests that fail together count as one failure.
-        if started >= self._hold.since:
-            self._failures += 1
-            log.warning("%s unavailable (%d in a row): %s", self.name, self._failures, exc)
-        wait = min(_MAX_BACKOFF, 2.0 ** min(self._failures, 6)) * random.uniform(0.8, 1.0)
-        self._block(wait, Issue.OFFLINE, f"{self.name} cannot be reached: {exc}")
-
-    # ------------------------------------------------------------- limits and usage
 
     @property
     def name(self) -> str:
         return self.provider.name
 
-    def _limit_reached(self) -> bool:
-        limit = self._limit
-        if limit is None or limit.value <= 0:
-            return False
-        used: int = getattr(self.provider.usage(), limit.unit)
-        if limit.per == "day" and date.today() != self._limit_day:
-            self._limit_day = date.today()
-            self._used_before = -used
-        return self._used_before + used >= limit.value
+    @property
+    def suspended(self) -> Suspend | None:
+        """Set while the provider is out of service."""
+        s = self._suspended
+        if s is not None and s.until is not None and s.until <= time.monotonic():
+            self._suspended = None
+        return self._suspended
 
-    def _enforce_limit(self) -> None:
-        limit = self._limit
-        assert limit is not None
-        what = f"Your limit of {limit.value:,} {self.name} {limit.unit}"
-        if limit.per == "scan":
-            raise Suspend(
-                Issue.QUOTA,
-                f"{what} for one scan is used up. Raise it in Settings, then press Resume.",
-            )
-        now = datetime.now()
-        midnight = datetime.combine(now.date() + timedelta(days=1), datetime.min.time())
-        self._block(
-            (midnight - now).total_seconds() + 1, Issue.QUOTA, f"{what} for today is used up."
+    @property
+    def suspended_for_now(self) -> bool:
+        """Out of service, but coming back by itself."""
+        return (s := self.suspended) is not None and s.until is not None
+
+    # ------------------------------------------------------------- calls
+
+    async def call[T](self, request: Callable[[], Awaitable[T]], timeout: float | None = None) -> T:
+        """Run ``request`` until it succeeds or fails for good.
+
+        Raises ``Suspend`` when the provider is out of service, and the provider's own error
+        when only this request is at fault. A request that hangs counts as unavailable.
+        """
+        attempts = 0
+        first_failure: float | None = None
+        while True:
+            await self.ready()
+            async with self._slots:
+                if self._changed():
+                    continue
+                started = time.monotonic()
+                try:
+                    async with asyncio.timeout(timeout):
+                        result = await request()
+                except RateLimited as exc:
+                    self._wait(exc.retry_after, Issue.RATE_LIMITED, str(exc))
+                except QuotaExceeded as exc:
+                    if exc.resets_at is None:
+                        self._suspend(Issue.QUOTA, str(exc))
+                    seconds = (exc.resets_at - datetime.now(UTC)).total_seconds()
+                    self._wait(max(1.0, seconds), Issue.QUOTA, str(exc))
+                except Blocked as exc:
+                    pause = min(_LONGEST_BLOCK, exc.retry_after * 2**self._blocks)
+                    self._blocks += 1
+                    self._suspend(Issue.BLOCKED, str(exc), pause)
+                except (ProviderUnavailable, TimeoutError) as exc:
+                    # If others got through meanwhile, the request is the problem, not the line.
+                    if first_failure is not None and self._last_success > first_failure:
+                        attempts += 1
+                        if attempts >= self._max_attempts:
+                            if isinstance(exc, ProviderUnavailable):
+                                raise
+                            raise ProviderUnavailable(f"{self.name} did not answer") from exc
+                    first_failure = first_failure or time.monotonic()
+                    self._back_off(started, str(exc) or f"{self.name} did not answer")
+                except InvalidResponse:
+                    attempts += 1
+                    if attempts >= self._max_attempts:
+                        raise
+                    await asyncio.sleep(1.0)
+                except AuthError as exc:
+                    self._suspend(Issue.AUTH, str(exc))
+                except NotConfigured as exc:
+                    self._suspend(Issue.NOT_CONFIGURED, str(exc))
+                else:
+                    self.succeeded()
+                    return result
+
+    async def ready(self) -> None:
+        """Wait while the scan is paused or the provider needs a moment."""
+        while True:
+            await self._running.wait()
+            if (suspended := self.suspended) is not None:
+                raise suspended.copy()
+            left = self._requests_left
+            if left is not None and self.provider.usage().requests >= left:
+                self._suspend(Issue.QUOTA, "Your own search limit for this scan is reached.")
+            wait = self._hold.until - time.monotonic()
+            if wait <= 0:
+                return
+            await asyncio.sleep(min(wait, 1.0))
+
+    def succeeded(self) -> None:
+        self._last_success = time.monotonic()
+        self._failures = self._blocks = 0
+
+    def retry_now(self) -> None:
+        """The user wants no more waiting."""
+        self._hold = _Hold()
+        if self._suspended is not None and self._suspended.until is not None:
+            self._suspended = None
+
+    # ------------------------------------------------------------- trouble
+
+    def _changed(self) -> bool:
+        """Whether something happened while the caller waited for a slot."""
+        return (
+            not self._running.is_set()
+            or self.suspended is not None
+            or self._hold.until > time.monotonic()
         )
+
+    def _suspend(self, issue: Issue, message: str, seconds: float | None = None) -> NoReturn:
+        until = None if seconds is None else time.monotonic() + seconds
+        log.warning("%s is out of service (%s): %s", self.name, issue, message)
+        self._suspended = Suspend(issue, message, until)
+        raise self._suspended.copy()
+
+    def _wait(self, seconds: float, issue: Issue, message: str) -> None:
+        if seconds > _LONGEST_PAUSE:
+            self._suspend(issue, message)
+        if seconds > _SHORT_WAIT:
+            self._suspend(issue, message, seconds)
+        now = time.monotonic()
+        if now + seconds > self._hold.until:
+            self._hold = _Hold(now + seconds, now, issue, message)
+
+    def _back_off(self, started: float, message: str) -> None:
+        # Parallel requests that fail together count as one failure.
+        if started >= self._hold.since:
+            self._failures += 1
+            log.warning("%s unavailable (%d in a row): %s", self.name, self._failures, message)
+        if self._failures >= _MAX_FAILURES:
+            self._failures = 0
+            self._suspend(Issue.OFFLINE, message, _OUTAGE_PAUSE)
+        seconds = min(_MAX_BACKOFF, 2.0 ** min(self._failures, 6)) * random.uniform(0.8, 1.0)
+        self._wait(seconds, Issue.OFFLINE, message)
+
+    # ------------------------------------------------------------- status
+
+    def trouble(self) -> Trouble | None:
+        """Why the provider is out of reach at the moment, if it is worth showing."""
+        now = time.monotonic()
+        if (suspended := self.suspended) is not None:
+            until = suspended.until
+            resumes = None if until is None else _clock(until - now)
+            return Trouble(suspended.issue, str(suspended), resumes)
+        hold = self._hold
+        if hold.until > now and hold.until - hold.since >= _VISIBLE_WAIT:
+            return Trouble(hold.issue, hold.message, _clock(hold.until - now))
+        return None
 
     def unrecorded_usage(self) -> tuple[int, int]:
         """Requests and tokens since the last call of this method."""
@@ -199,29 +250,6 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
         self._recorded = now
         return now.requests - before.requests, now.tokens - before.tokens
 
-    # ------------------------------------------------------------- status
 
-    def waiting(self) -> tuple[Issue, str] | None:
-        """Why the provider is held back, if it is worth showing."""
-        hold = self._hold
-        left = hold.until - time.monotonic()
-        if left <= 0 or hold.until - hold.since < _VISIBLE_WAIT:
-            return None
-        return hold.issue, f"{hold.message} Continuing in {_duration(left)}."
-
-    def seconds_needed(self, listings: int, finished: int) -> float | None:
-        """Time that ``listings`` more listings take at the provider's own pace, if limited."""
-        usage = self.provider.usage()
-        if not finished or not usage.refill_per_minute or usage.tokens_left is None:
-            return None
-        missing = listings * usage.tokens / finished - usage.tokens_left
-        return max(0.0, missing) / usage.refill_per_minute * 60
-
-
-def _duration(seconds: float) -> str:
-    if seconds < 90:
-        return f"{seconds:.0f} s"
-    if seconds < 5400:
-        return f"{seconds / 60:.0f} min"
-    until = datetime.now().astimezone() + timedelta(seconds=seconds)
-    return f"{seconds / 3600:.0f} h (at {until:%H:%M})"
+def _clock(seconds: float) -> datetime:
+    return datetime.now(UTC) + timedelta(seconds=seconds)

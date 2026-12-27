@@ -68,7 +68,7 @@ exe = EXE(
     analysis.scripts,
     exclude_binaries=True,
     name="SourceFinder",
-    icon=str(HERE / "sourcefinder.ico") if WINDOWS else None,
+    icon=str(ROOT / "src/sourcefinder/ui/app.ico") if WINDOWS else None,
     version=version_info,
     console=False,
     # Compressed executables start more slowly and are often reported by virus scanners.

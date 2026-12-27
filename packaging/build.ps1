@@ -30,7 +30,7 @@ Invoke-Step 'Install PyInstaller' {
     uv pip install --quiet 'pyinstaller==6.22.3' 'pyinstaller-hooks-contrib==2026.11'
 }
 if (-not $SkipTests) {
-    Invoke-Step 'Tests' { uv run --no-sync python -m pytest -q }
+    Invoke-Step 'Tests' { uv run --no-sync python -m pytest -q -n auto }
 }
 $model = 'models\openclip-vit-b-32-visual-fp16.onnx'
 if (-not (Test-Path $model)) {

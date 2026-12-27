@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 """Which identifiers can be trusted, and how to compare part numbers and brands."""
 
 from __future__ import annotations
@@ -9,27 +10,90 @@ from ..identifiers import normalize_gtin
 
 # Values sellers type into identifier fields when there is no identifier.
 _PLACEHOLDERS = {
-    "", "-", "--", "/", "0", "1", "n/a", "na", "n.a.", "none", "null", "nil", "unknown", "unbekannt",
-    "nicht zutreffend", "nicht zutreffend.", "trifft nicht zu", "does not apply", "not applicable",
-    "doesnotapply", "keine", "keiner", "kein", "keine angabe", "keine angaben", "k.a.", "k. a.", "ka",
-    "ohne", "siehe beschreibung", "siehe artikelbeschreibung", "see description", "not specified",
-    "nicht angegeben", "nicht vorhanden", "nicht verfügbar", "not available", "various", "diverse",
-    "verschiedene", "other", "andere", "sonstige", "standard", "custom", "generic",
+    "",
+    "-",
+    "--",
+    "/",
+    "0",
+    "1",
+    "n/a",
+    "na",
+    "n.a.",
+    "none",
+    "null",
+    "nil",
+    "unknown",
+    "unbekannt",
+    "nicht zutreffend",
+    "nicht zutreffend.",
+    "trifft nicht zu",
+    "does not apply",
+    "not applicable",
+    "doesnotapply",
+    "keine",
+    "keiner",
+    "kein",
+    "keine angabe",
+    "keine angaben",
+    "k.a.",
+    "k. a.",
+    "ka",
+    "ohne",
+    "siehe beschreibung",
+    "siehe artikelbeschreibung",
+    "see description",
+    "not specified",
+    "nicht angegeben",
+    "nicht vorhanden",
+    "nicht verfügbar",
+    "not available",
+    "various",
+    "diverse",
+    "verschiedene",
+    "other",
+    "andere",
+    "sonstige",
+    "standard",
+    "custom",
+    "generic",
 }
 _UNBRANDED = {
-    "markenlos", "ohne markenzeichen", "ohne marke", "no name", "noname", "no-name", "unbranded",
-    "unbranded/generic", "generic", "generisch", "eigenmarke", "nobrand", "no brand", "neutral",
-    "does not apply", "nicht zutreffend", "handmade", "handgefertigt", "oem", "unbekannt", "unknown",
+    "markenlos",
+    "ohne markenzeichen",
+    "ohne marke",
+    "no name",
+    "noname",
+    "no-name",
+    "unbranded",
+    "unbranded/generic",
+    "generic",
+    "generisch",
+    "eigenmarke",
+    "nobrand",
+    "no brand",
+    "neutral",
+    "does not apply",
+    "nicht zutreffend",
+    "handmade",
+    "handgefertigt",
+    "oem",
+    "unbekannt",
+    "unknown",
 }
 _COMPANY_SUFFIX = re.compile(
     r"\b(gmbh|co|kg|ag|se|ltd|limited|inc|llc|corp|corporation|company|s\.?a|s\.?r\.?l|b\.?v|"
     r"deutschland|germany|europe|electronics|official|original|store|shop|marke|brand)\b\.?",
     re.IGNORECASE,
 )
-_DUMMY_GTINS = {code.zfill(14) for code in ("1234567890128", "0123456789012", "123456789012", "12345670", "4012345678901")}
+_DUMMY_GTINS = {
+    code.zfill(14)
+    for code in ("1234567890128", "0123456789012", "123456789012", "12345670", "4012345678901")
+}
 _DIGITS = re.compile(r"\d+")
 _NON_ALNUM = re.compile(r"[^0-9A-Z]+")
-_GTIN_KEY = re.compile(r"\b(ean|gtin|upc|isbn|jan|barcode|strichcode|artikelnummer \(ean\))\b", re.IGNORECASE)
+_GTIN_KEY = re.compile(
+    r"\b(ean|gtin|upc|isbn|jan|barcode|strichcode|artikelnummer \(ean\))\b", re.IGNORECASE
+)
 
 
 def is_placeholder(value: object) -> bool:
@@ -61,7 +125,9 @@ def _isbn10_to_13(text: str) -> str | None:
     return body + str(-sum(int(d) * (3 if i % 2 else 1) for i, d in enumerate(body)) % 10)
 
 
-def collect_gtins(gtins: Iterable[object] | None, attributes: Mapping[str, object] | None = None) -> frozenset[str]:
+def collect_gtins(
+    gtins: Iterable[object] | None, attributes: Mapping[str, object] | None = None
+) -> frozenset[str]:
     """All trustworthy GTINs from the identifier field and from identifier-like attributes."""
     found: set[str] = set()
     values: list[object] = list(gtins or ())

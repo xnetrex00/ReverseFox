@@ -37,6 +37,7 @@ from ..models import (
     ScanProgress,
     ScanState,
     ScanSummary,
+    SearchMode,
     Source,
     Usage,
 )
@@ -99,11 +100,9 @@ class Controller:
                 await self._run_scan(self._queue.popleft())
             else:
                 self._wake.clear()
+                await self._close_matcher()
                 await self._wake.wait()
-        for scan_id in self._queue:
-            self._set_state(scan_id, Outcome(ScanState.INTERRUPTED))
-        if self._matcher is not None:
-            await asyncio.to_thread(self._matcher[1].close)
+        await self._close_matcher()
 
     async def _run_scan(self, scan_id: int) -> None:
         self._stop_state = ScanState.STOPPED
@@ -153,11 +152,15 @@ class Controller:
         if self._matcher is not None:
             if self._matcher[0] == key:
                 return self._matcher[1]
-            old, self._matcher = self._matcher[1], None
-            await asyncio.to_thread(old.close)
+            await self._close_matcher()
         matcher = await asyncio.to_thread(self._components.matcher, source, config)
         self._matcher = (key, matcher)
         return matcher
+
+    async def _close_matcher(self) -> None:
+        if self._matcher is not None:
+            old, self._matcher = self._matcher[1], None
+            await asyncio.to_thread(old.close)
 
     def _set_state(self, scan_id: int, outcome: Outcome) -> None:
         self._store.update_scan(
@@ -181,16 +184,22 @@ class Controller:
 
     # ----------------------------------------------------------------- commands
 
-    def start(self, inputs: Sequence[str], *, demo: bool = False) -> list[int]:
+    def start(
+        self,
+        inputs: Sequence[str],
+        *,
+        demo: bool = False,
+        mode: SearchMode = SearchMode.CASCADE,
+    ) -> list[int]:
         texts = [text.strip().strip('"') for text in inputs]
         if not texts or not all(texts):
-            raise ValueError("Enter an eBay store URL or seller name.")
+            raise ValueError("Enter an eBay store address or seller name.")
         scan_ids = []
         for text in texts:
             is_file = text.lower().endswith(".csv")
             source = Source.DEMO if demo else Source.CSV if is_file else Source.EBAY
             label = Path(text).name if is_file else text
-            scan_ids.append(self._store.create_scan(source, text, label))
+            scan_ids.append(self._store.create_scan(source, text, label, mode))
         self._post(lambda: self._enqueue(scan_ids))
         return scan_ids
 
@@ -234,7 +243,7 @@ class Controller:
             self._run_task.cancel()
 
     def retry_failed(self, scan_id: int) -> int:
-        count = self._store.requeue_errors(scan_id)
+        count = self._store.requeue(scan_id)
         if count:
             self.resume([scan_id])
         return count
@@ -275,6 +284,7 @@ class Controller:
                 input_text=scan.input_text,
                 label=scan.label,
                 demo=scan.demo,
+                mode=scan.mode,
                 created_at=scan.created_at,
                 updated_at=scan.updated_at,
                 progress=self._stored_progress([scan.id], scan.id),
@@ -304,6 +314,7 @@ class Controller:
             matches=counts.links,
             review=counts.review,
             errors=counts.errors,
+            unsearched=counts.unsearched,
             unique_links=counts.unique_links,
             discovery_done=scan.discovery_done,
             coverage_complete=scan.coverage_complete,

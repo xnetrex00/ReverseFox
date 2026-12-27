@@ -1,4 +1,4 @@
-"""User settings, stored as JSON. Credentials never go in here (see ``credentials.py``)."""
+"""User settings, stored as JSON."""
 
 from __future__ import annotations
 
@@ -7,10 +7,13 @@ import json
 import logging
 import os
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 from platformdirs import user_data_path
+
+from .models import SearchMode
 
 log = logging.getLogger(__name__)
 
@@ -18,34 +21,24 @@ APP_NAME = "SourceFinder"
 
 
 @dataclass(frozen=True, slots=True)
-class EbayConfig:
-    marketplace: str = "EBAY_DE"
-    #: "production" or "sandbox"
-    environment: str = "production"
-    #: Own cap below eBay's limit, per day. 0 means no own cap.
-    daily_request_limit: int = 5000
-    requests_per_second: float = 5.0
-    #: Read every variation of a listing (one extra call per variation listing).
-    expand_variations: bool = True
-    concurrency: int = 4
+class SearchConfig:
+    #: What the start screen offers first. The mode of a scan is chosen when it starts.
+    mode: SearchMode = SearchMode.CASCADE
+    #: Read each listing's page for EAN, brand and part number. Slower, but more exact.
+    read_item_pages: bool = True
+    #: Look up the picture when codes and keywords led nowhere.
+    use_lens: bool = True
+    #: Own cap on searches per provider and scan. 0 means no own cap.
+    searches_per_scan_limit: int = 0
 
 
 @dataclass(frozen=True, slots=True)
-class KeepaConfig:
-    #: Amazon.de
-    domain: int = 3
-    #: Own cap per scan. 0 means no own cap.
-    tokens_per_scan_limit: int = 0
-    concurrency: int = 4
+class BrowserConfig:
+    """Seconds between two page loads on the same site."""
 
-
-@dataclass(frozen=True, slots=True)
-class VisualConfig:
-    """Paid external image search. Off until the user turns it on."""
-
-    enabled: bool = False
-    provider: str = "serpapi"
-    searches_per_scan_limit: int = 100
+    ebay_delay: float = 5.0
+    amazon_delay: float = 6.0
+    google_delay: float = 15.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,7 +61,8 @@ class EngineConfig:
     listing_concurrency: int = 48
     #: Parallel downloads of product images.
     network_concurrency: int = 16
-    max_keyword_queries: int = 2
+    #: Every query loads a page, which takes seconds.
+    max_keyword_queries: int = 1
     max_candidates: int = 10
     max_attempts: int = 3
     #: Finished results are reused for this long if the listing is unchanged.
@@ -78,9 +72,8 @@ class EngineConfig:
 
 @dataclass(frozen=True, slots=True)
 class AppConfig:
-    ebay: EbayConfig = field(default_factory=EbayConfig)
-    keepa: KeepaConfig = field(default_factory=KeepaConfig)
-    visual: VisualConfig = field(default_factory=VisualConfig)
+    search: SearchConfig = field(default_factory=SearchConfig)
+    browser: BrowserConfig = field(default_factory=BrowserConfig)
     matching: MatchingConfig = field(default_factory=MatchingConfig)
     engine: EngineConfig = field(default_factory=EngineConfig)
     export_header: bool = False
@@ -110,6 +103,9 @@ def _build[T](cls: type[T], raw: Any) -> T:
         value, default = raw[f.name], getattr(defaults, f.name)
         if dataclasses.is_dataclass(default):
             values[f.name] = _build(type(default), value)
+        elif isinstance(default, StrEnum):
+            if value in list(type(default)):
+                values[f.name] = type(default)(value)
         elif isinstance(default, bool) or isinstance(value, bool):
             if isinstance(value, bool) and isinstance(default, bool):
                 values[f.name] = value

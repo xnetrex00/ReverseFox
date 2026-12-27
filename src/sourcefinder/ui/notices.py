@@ -1,0 +1,182 @@
+"""Messages above the results that need attention, and the rules for when they appear."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from enum import Enum
+
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+
+from sourcefinder.models import Issue, ScanProgress, ScanState, ScanSummary
+from sourcefinder.ui import theme
+from sourcefinder.ui.text import moment, number, plural
+from sourcefinder.ui.widgets import button, icon_button, label
+
+ISSUE_TEXT = {
+    Issue.QUOTA: "A usage limit is reached.",
+    Issue.RATE_LIMITED: "A website allows only a limited number of searches at a time.",
+    Issue.BLOCKED: "A website stopped the search. Look at the open browser window, then resume.",
+    Issue.OFFLINE: "No connection. The scan continues by itself once it is back.",
+    Issue.INVALID_STORE: "This eBay store or seller was not found. Check the link.",
+    Issue.UNKNOWN: "The scan ran into a problem.",
+}
+
+
+class Action(Enum):
+    RESUME = "Resume Scan"
+    TRY_NOW = "Try Now"
+    SEARCH_AGAIN = "Search Again"
+    COVERAGE = "Show Details"
+
+
+@dataclass(frozen=True)
+class Notice:
+    key: str
+    text: str
+    tone: str = "warn"
+    actions: tuple[Action, ...] = ()
+    #: The scans that the actions apply to. Also tells one event from the next, so that a
+    #: dismissed notice stays gone but a new event shows up again.
+    scan_ids: tuple[int, ...] = ()
+    dismissable: bool = True
+
+
+def scan_notices(
+    scans: Sequence[ScanSummary], scope: Sequence[int], progress: ScanProgress | None
+) -> list[Notice]:
+    """What the user should know about the scans, most urgent first."""
+    result = []
+    shown = [scan for scan in scans if scan.scan_id in scope]
+    if progress is not None and progress.issue is not None:
+        stopped = progress.state.is_resumable
+        actions = []
+        if progress.state is ScanState.WAITING:
+            actions.append(Action.TRY_NOW)
+        elif stopped and progress.issue is not Issue.INVALID_STORE:
+            actions.append(Action.RESUME)
+        text = progress.message or ISSUE_TEXT.get(progress.issue, ISSUE_TEXT[Issue.UNKNOWN])
+        if progress.resumes_at is not None and not stopped:
+            text = f"{text.rstrip('. ')}. The next try is {moment(progress.resumes_at)}."
+        result.append(
+            Notice(
+                "issue",
+                text,
+                "bad" if stopped else "warn",
+                tuple(actions),
+                (progress.scan_id,),
+                dismissable=False,
+            )
+        )
+    lost = [scan for scan in scans if scan.progress.state is ScanState.INTERRUPTED]
+    if lost:
+        text = f"The scans of {plural(len(lost), 'store')} were interrupted."
+        if len(lost) == 1:
+            done = lost[0].progress
+            text = (
+                f"The scan of {lost[0].label} was interrupted after {number(done.scanned)} of"
+                f" {number(done.discovered)} products."
+            )
+        result.append(
+            Notice(
+                "interrupted",
+                f"{text} Everything scanned so far is saved.",
+                actions=(Action.RESUME,),
+                scan_ids=tuple(scan.scan_id for scan in lost),
+            )
+        )
+    left = [s for s in shown if s.progress.unsearched and not s.progress.state.is_active]
+    if left:
+        count = plural(sum(scan.progress.unsearched for scan in left), "product")
+        result.append(
+            Notice(
+                "unsearched",
+                f"{count} could not be searched because a website was out of reach.",
+                actions=(Action.SEARCH_AGAIN,),
+                scan_ids=tuple(scan.scan_id for scan in left),
+            )
+        )
+    partial = [scan for scan in shown if scan.progress.coverage_complete is False]
+    if partial:
+        names = ", ".join(scan.label for scan in partial[:3])
+        more = " and others" if len(partial) > 3 else ""
+        result.append(
+            Notice(
+                "coverage",
+                f"Not every product of {names}{more} was read, so some links are missing.",
+                actions=(Action.COVERAGE,),
+                scan_ids=tuple(scan.scan_id for scan in partial),
+            )
+        )
+    if any(scan.demo for scan in shown):
+        result.append(
+            Notice(
+                "demo",
+                "Demo mode. These products and links are invented and do not exist.",
+                dismissable=False,
+            )
+        )
+    return result
+
+
+class NoticeArea(QWidget):
+    def __init__(self, act: Callable[[Action, tuple[int, ...]], None]) -> None:
+        super().__init__()
+        self._act = act
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(8)
+        self._shown: list[tuple[Notice, QFrame]] = []
+        self._dismissed: set[tuple[str, tuple[int, ...]]] = set()
+        self.setVisible(False)
+
+    @property
+    def notices(self) -> dict[str, Notice]:
+        return {notice.key: notice for notice, _ in self._shown}
+
+    def show_notices(self, notices: Sequence[Notice]) -> None:
+        wanted = [n for n in notices if (n.key, n.scan_ids) not in self._dismissed]
+        if wanted == [notice for notice, _ in self._shown]:
+            return
+        for _, frame in self._shown:
+            self._layout.removeWidget(frame)
+            frame.hide()
+            frame.deleteLater()
+        self._shown = [(notice, self._frame(notice)) for notice in wanted]
+        for _, frame in self._shown:
+            self._layout.addWidget(frame)
+        self.setVisible(bool(wanted))
+
+    def dismiss(self, notice: Notice) -> None:
+        self._dismissed.add((notice.key, notice.scan_ids))
+        self.show_notices([shown for shown, _ in self._shown])
+
+    def _frame(self, notice: Notice) -> QFrame:
+        frame = QFrame()
+        frame.setProperty("role", "notice")
+        row = QHBoxLayout(frame)
+        row.setContentsMargins(14, 6, 6, 6)
+        row.setSpacing(8)
+        mark = QLabel()
+        mark.setFixedSize(8, 8)
+        color = theme.BAD if notice.tone == "bad" else theme.WARN
+        mark.setStyleSheet(f"background: {color}; border-radius: 4px;")
+        row.addWidget(mark)
+        row.addSpacing(4)
+        row.addWidget(label(notice.text, wrap=True), 1)
+        for action in notice.actions:
+            row.addWidget(button(action.value, self._runner(action, notice.scan_ids)))
+        if notice.dismissable:
+            close = icon_button("close", "Dismiss")
+            close.clicked.connect(lambda _checked=False: self.dismiss(notice))
+            row.addWidget(close)
+        else:
+            frame.setMinimumHeight(48)
+            row.addSpacing(8)
+        return frame
+
+    def _runner(self, action: Action, scan_ids: tuple[int, ...]) -> Callable[[], None]:
+        def run() -> None:
+            self._act(action, scan_ids)
+
+        return run

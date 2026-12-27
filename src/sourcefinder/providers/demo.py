@@ -10,6 +10,10 @@ memory, a rerun gives the same data, and the correct answer is known (``demo_tru
 Each block of 20 listings contains the same cases (see ``CASES``): 15 have a counterpart on the
 demo Amazon and 5 do not. Two listings per block belong to one variation listing, and one is a
 second offer for a product already in the block.
+
+By default the data looks like that of a real scan: listings as on a saved shop page (title,
+price, picture) and search results with a title and a text snippet. ``rich=True`` adds what CSV
+files and other sources can deliver: EANs, attributes and pictures of the Amazon products.
 """
 
 from __future__ import annotations
@@ -473,6 +477,18 @@ def _candidate(product: int, variant: int, source: str) -> Candidate:
     )
 
 
+def _as_search_result(c: Candidate) -> Candidate:
+    """What a web search shows of a product: its page title and some text of the page."""
+    title = c.title
+    if len(title) > 60 and int(c.asin[-4:], 36) % 5 == 0:
+        title = title[:57].rsplit(" ", 1)[0] + " ..."
+    facts = {"Marke": c.brand, "Modellnummer": c.mpn, "Farbe": c.color, "Größe": c.size}
+    if c.quantity:
+        facts["Anzahl der Artikel"] = str(c.quantity)
+    content = ". ".join(f"{name}: {value}" for name, value in facts.items() if value)
+    return Candidate(asin=c.asin, title=title, attributes={"content": content}, source=c.source)
+
+
 def _lookalikes(template: _Template, near: int, count: int) -> list[tuple[int, int]]:
     """Other products of the same kind, all of them on the demo Amazon."""
     kinds = len(_TEMPLATES)
@@ -507,9 +523,11 @@ class DemoListingProvider:
 
     name = "demo_listings"
     enrich_batch_size = 20
+    concurrency = 4
 
-    def __init__(self, delay: float | None = None) -> None:
+    def __init__(self, delay: float | None = None, *, rich: bool = False) -> None:
         self._delay = _delay() if delay is None else delay
+        self._rich = rich
         self._requests = 0
 
     async def _request(self) -> None:
@@ -562,6 +580,8 @@ class DemoListingProvider:
                 yield [_listing(store, n, details=False) for n in numbers], part
 
     async def enrich(self, listings: Sequence[Listing]) -> list[Listing]:
+        if not self._rich:
+            return list(listings)
         await self._request()
         try:
             return [_with_details(item) for item in listings]
@@ -586,11 +606,15 @@ class DemoCandidateProvider:
     """Synthetic Amazon catalogue that answers codes, keywords and demo pictures."""
 
     name = "demo_amazon"
-    capabilities = frozenset({CAP_IDENTIFIER, CAP_KEYWORD, CAP_IMAGE})
     identifier_batch_size = 100
+    concurrency = 4
 
-    def __init__(self, delay: float | None = None) -> None:
+    def __init__(self, delay: float | None = None, *, rich: bool = False) -> None:
+        self.capabilities = frozenset(
+            {CAP_IDENTIFIER, CAP_KEYWORD, CAP_IMAGE} if rich else {CAP_KEYWORD}
+        )
         self._delay = _delay() if delay is None else delay
+        self._rich = rich
         self._requests = 0
         self._tokens = 0
 
@@ -609,7 +633,7 @@ class DemoCandidateProvider:
         return found
 
     async def by_keywords(self, query: str, limit: int = 10) -> list[Candidate]:
-        await self._request(10)
+        await self._request(1)
         tokens = _TOKEN.findall(query)
         near = next((n for t in tokens if (n := self._product_named(t)) is not None), None)
         if near is None:
@@ -627,7 +651,8 @@ class DemoCandidateProvider:
         others = _lookalikes(template, near, 4)
         # The right product is usually, but not always, the first result.
         ranked = others[:1] + own + others[1:] if near % 4 == 0 else own + others
-        return [_candidate(*key, self.name) for key in ranked[: max(0, limit)]]
+        found = [_candidate(*key, self.name) for key in ranked[: max(0, limit)]]
+        return found if self._rich else [_as_search_result(c) for c in found]
 
     @staticmethod
     def _product_named(token: str) -> int | None:

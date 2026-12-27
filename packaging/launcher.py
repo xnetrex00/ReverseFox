@@ -112,20 +112,11 @@ def _onnx() -> dict[str, Any]:
     return result
 
 
-def _credentials() -> dict[str, Any]:
-    """Write, read and delete a value in the system's store, under a name of its own."""
-    if sys.platform != "win32":
-        return {"skipped": "Windows only"}
-    from keyring.backends.Windows import WinVaultKeyring
+def _browser() -> dict[str, Any]:
+    """Start the installed browser through the packaged Playwright driver."""
+    from sourcefinder.providers import browser
 
-    store, service = WinVaultKeyring(), "SourceFinder package check"
-    store.set_password(service, "check", "value")
-    try:
-        if store.get_password(service, "check") != "value":
-            raise RuntimeError("Windows Credential Manager returned another value")
-    finally:
-        store.delete_password(service, "check")
-    return {}
+    return {"browser": browser.check()}
 
 
 def _demo_scan() -> dict[str, Any]:
@@ -164,7 +155,7 @@ CHECKS: dict[str, Callable[[], dict[str, Any]]] = {
     "images": _images,
     "https": _https,
     "onnx": _onnx,
-    "credentials": _credentials,
+    "browser": _browser,
     "demo_scan": _demo_scan,
 }
 

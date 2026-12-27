@@ -15,9 +15,19 @@ from typing import Any
 class Source(StrEnum):
     """Where the listings of a scan come from."""
 
+    #: A store address or seller name. The app reads the store in a local browser.
     EBAY = "ebay"
     CSV = "csv"
     DEMO = "demo"
+
+
+class SearchMode(StrEnum):
+    """How a scan looks for the Amazon product. Every candidate is verified either way."""
+
+    #: Codes first, then keywords, then the picture.
+    CASCADE = "cascade"
+    #: Only a reverse image search with the address of the eBay picture.
+    IMAGE = "image"
 
 
 class MatchStatus(StrEnum):
@@ -67,7 +77,8 @@ class ScanState(StrEnum):
     QUEUED = "queued"
     RUNNING = "running"
     PAUSED = "paused"
-    #: Waiting for a provider limit to reset or a connection to return. Continues by itself.
+    #: Nothing to do until a site or the connection is back. Continues by itself;
+    #: ``resume`` ends the wait early.
     WAITING = "waiting"
     STOPPED = "stopped"
     #: The app closed or crashed during the scan. Can be resumed.
@@ -100,8 +111,8 @@ class ExportFormat(StrEnum):
 class Listing:
     """One purchasable eBay offer.
 
-    ``listing_id`` is unique per variation. For the Browse API it is the RESTful item id
-    (``v1|<legacy id>|<variation id>``), so two variations of one listing are two Listings.
+    ``listing_id`` is unique per variation: if a source tells variations of one listing apart,
+    each of them is a Listing of its own.
     """
 
     listing_id: str
@@ -194,10 +205,9 @@ class Usage:
 
     provider: str
     requests: int = 0
+    #: Credits, for providers that count them.
     tokens: int = 0
     tokens_left: int | None = None
-    #: Tokens the account regains per minute, for the time estimate.
-    refill_per_minute: float | None = None
     limit: int | None = None
     resets_at: datetime | None = None
 
@@ -234,6 +244,8 @@ class Issue(StrEnum):
     NOT_CONFIGURED = "not_configured"
     RATE_LIMITED = "rate_limited"
     OFFLINE = "offline"
+    #: A site shows a CAPTCHA or refuses access. The engine tries again later.
+    BLOCKED = "blocked"
     INVALID_STORE = "invalid_store"
     UNKNOWN = "unknown"
 
@@ -247,10 +259,14 @@ class ScanProgress:
     seller: str = ""
     demo: bool = False
     discovered: int = 0
+    #: Finished listings. Those counted in ``unsearched`` are not part of it.
     scanned: int = 0
     matches: int = 0
     review: int = 0
     errors: int = 0
+    #: Listings put back because a site was not available. The engine searches them later in
+    #: the scan; if some are left at the end, ``retry_failed`` does.
+    unsearched: int = 0
     unique_links: int = 0
     eta_seconds: float | None = None
     #: True once every page of the store has been read, so ``discovered`` is final.
@@ -258,9 +274,12 @@ class ScanProgress:
     #: False when a provider limit kept part of the store out of reach. None while unknown.
     coverage_complete: bool | None = None
     message: str = ""
-    #: None while all is well. In state WAITING the engine continues by itself; in state
-    #: PAUSED or FAILED with an issue the user has to act and press Resume.
+    #: None while all is well. In state RUNNING one site is out of reach and the rest goes on;
+    #: in WAITING the engine continues by itself; in PAUSED or FAILED the user has to act and
+    #: press Resume.
     issue: Issue | None = None
+    #: When the engine tries again by itself. None if it does not have to, or not without help.
+    resumes_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,6 +295,7 @@ class ScanSummary:
     created_at: datetime
     updated_at: datetime
     progress: ScanProgress
+    mode: SearchMode = SearchMode.CASCADE
 
 
 class ResultView(StrEnum):

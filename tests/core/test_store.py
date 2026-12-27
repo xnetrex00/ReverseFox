@@ -328,7 +328,7 @@ def test_settled_listings_lose_their_details(store: Store) -> None:
 def test_retry_queues_errors_only(store: Store) -> None:
     scan_id = new_scan(store, listing(1), listing(2))
     finish(store, scan_id, match(1, A), match(2, None, MatchStatus.ERROR))
-    assert store.requeue_errors(scan_id) == 1
+    assert store.requeue(scan_id) == 1
     assert [p.listing for p in store.pending(scan_id, 0, 10)] == [listing(2)]
     assert store.counts([scan_id]).scanned == 1
 

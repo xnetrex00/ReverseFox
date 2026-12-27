@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 """Common brand names on eBay.de and Amazon.de, folded. Used when a source gives no brand field."""
 
 from __future__ import annotations
@@ -30,10 +31,14 @@ victorinox|viewsonic|vileda|vorwerk|wacom|wago|wahl|wd|weber|weleda|wella|wenko|
 wmf|wolf garten|wolfcraft|worx|wrangler|xiaomi|xbox|yale|yamaha|yeelight|zalman|zanussi|zebra|zotac|zte|zwilling|zyxel
 """
 BRANDS: frozenset[str] = frozenset(
-    " ".join(re.sub(r"[-+']", " ", name).split()) for name in _TEXT.replace("\n", "|").split("|") if name.strip()
+    " ".join(re.sub(r"[-+']", " ", name).split())
+    for name in _TEXT.replace("\n", "|").split("|")
+    if name.strip()
 )
 # Everyday words that are also brands count only at the start of a title.
-AMBIGUOUS = frozenset("ring trust thomas braun champion mustang polar weber wolf sharp stanley fein bic honor sigma wilson ritter".split())
+AMBIGUOUS = frozenset(
+    "ring trust thomas braun champion mustang polar weber wolf sharp stanley fein bic honor sigma wilson ritter".split()
+)
 
 
 def find_brands(words: list[str]) -> frozenset[str]:

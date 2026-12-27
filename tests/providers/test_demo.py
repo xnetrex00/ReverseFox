@@ -64,12 +64,25 @@ async def test_large_store_is_partitioned_and_resumes_where_it_stopped():
     assert seen | rest == everything
 
 
+async def test_default_data_looks_like_a_free_scan():
+    provider, amazon = DemoListingProvider(), DemoCandidateProvider()
+    listings, _ = await collect(provider, "demo:40")
+    items = list(listings.values())
+    assert await provider.enrich(items) == items
+    assert amazon.capabilities == {"keyword"}
+    for item in items:
+        assert not item.gtins and not item.attributes
+        for c in await amazon.by_keywords(item.title):
+            assert c.title and c.attributes["content"]
+            assert not (c.gtins or c.image_urls or c.brand or c.quantity)
+
+
 async def test_demo_data_is_valid_and_deterministic():
     listings, _ = await collect(DemoListingProvider(), "demo:400")
     again, _ = await collect(DemoListingProvider(), "demo:400")
     assert listings == again
-    amazon = DemoCandidateProvider()
-    enriched = await DemoListingProvider().enrich(list(listings.values()))
+    amazon = DemoCandidateProvider(rich=True)
+    enriched = await DemoListingProvider(rich=True).enrich(list(listings.values()))
     for item in enriched:
         assert item.enriched and item.quantity != 0 and len(item.title) <= 80
         truth = demo_truth(item.listing_id)
@@ -88,7 +101,7 @@ async def test_demo_data_is_valid_and_deterministic():
 
 async def test_keyword_search_finds_the_product_but_never_a_wrong_variant_only_product():
     listings, _ = await collect(DemoListingProvider(), "demo:400")
-    amazon = DemoCandidateProvider()
+    amazon = DemoCandidateProvider(rich=True)
     for item in listings.values():
         found = {c.asin: c for c in await amazon.by_keywords(item.title)}
         truth = demo_truth(item.listing_id)
@@ -96,7 +109,7 @@ async def test_keyword_search_finds_the_product_but_never_a_wrong_variant_only_p
         if truth:
             assert truth in found
         if demo_case(item.listing_id).name == "pack_conflict":
-            (own,) = await DemoListingProvider().enrich([item])
+            (own,) = await DemoListingProvider(rich=True).enrich([item])
             same = [c for c in found.values() if c.mpn == own.mpn]
             assert same and all(c.quantity != own.quantity for c in same)
 

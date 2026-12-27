@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 """Everything known about one listing or candidate, in comparable form."""
 
 from __future__ import annotations
@@ -11,7 +12,10 @@ from . import codes, vocab
 from .text import UNIT_WORDS, Dims, Facts, content_tokens, fold, normalize_size, parse
 
 # Attribute names on eBay and Amazon, folded.
-_COLOR_KEYS = re.compile(r"^(farbe|color|colour|hauptfarbe|main colou?r|rahmenfarbe|gehaeusefarbe|farbton)$")
+_COLOR_KEYS = re.compile(
+    r"^(farbe|color|colour|hauptfarbe|main colou?r|rahmenfarbe|gehaeusefarbe|farbton)$"
+)
+_SIZE_KEYS = re.compile(r"^(eu-?|konfektions|eu-schuh|schuh)?(groesse|size)( \(.*\))?$")
 _MATERIAL_KEYS = re.compile(r"material|stoffart|obermaterial")
 _FLAVOR_KEYS = re.compile(r"geschmack|flavou?r|duft|scent|aroma")
 _GENDER_KEYS = re.compile(r"^(abteilung|geschlecht|zielgruppe|department|gender)$")
@@ -24,7 +28,9 @@ _MEASURE_KEYS = re.compile(
     r"laenge|length|gewicht|weight|volumen|volume|fuellmenge|inhalt|kapazitaet|capacity|speicher|storage|"
     r"leistung|wattage|watt|spannung|voltage|bildschirmdiagonale|screen size|displaygroesse"
 )
-_NOT_PRODUCT_MEASURE = re.compile(r"verpackung|package|versand|shipping|paket|arbeitsspeicher|ram|max|min|tragkraft|belast")
+_NOT_PRODUCT_MEASURE = re.compile(
+    r"verpackung|package|versand|shipping|paket|arbeitsspeicher|ram|max|min|tragkraft|belast"
+)
 
 
 @dataclass(frozen=True)
@@ -35,6 +41,7 @@ class Product:
     words: dict[str, float]  # canonical title words -> weight in the text comparison
     squeezed: str  # title letters without separators, to find split compounds
     gtins: frozenset[str] = frozenset()
+    gtins_from_search: bool = False
     brand: str | None = None
     part_numbers: frozenset[str] = frozenset()  # from the MPN and model fields
     counts: frozenset[int] = frozenset()
@@ -48,12 +55,11 @@ class Product:
     axes: dict[str, frozenset[str]] = field(default_factory=dict)
     soft_measures: dict[str, frozenset[float]] = field(default_factory=dict)  # from attributes
     soft_dims: tuple[Dims, ...] = ()
-    snippet: Facts | None = None  # text of the Amazon page as a web search shows it; may mention other variants
     cut: bool = False  # the title ends in "..."
 
 
-#: Attribute under which web search results carry the page text.
-SNIPPET = "content"
+#: Sources whose ``gtins`` hold the code that was searched for, not codes from the product data.
+_CODE_SEARCHES = {"amazon_search"}
 _AMAZON_SUFFIX = re.compile(r"\s*[:|\-–]\s*amazon\.(de|com)\b.*$", re.IGNORECASE)
 _AMAZON_PREFIX = re.compile(r"^\s*amazon\.(de|com)\s*[:|]\s*", re.IGNORECASE)
 
@@ -67,20 +73,23 @@ def describe(item: Listing | Candidate) -> Product:
     text = clean_title(item.title)
     cut = text.endswith(("...", "…"))
     title = parse(text.rstrip(". …"))
-    attributes = {fold(k): str(v) for k, v in (item.attributes or {}).items() if not codes.is_placeholder(v)}
-    snippet = parse(attributes.pop(SNIPPET)) if SNIPPET in attributes else None
-    brand = codes.normalize_brand(item.brand) or codes.normalize_brand(attributes.get("marke") or attributes.get("brand"))
+    attributes = {
+        fold(k): str(v) for k, v in (item.attributes or {}).items() if not codes.is_placeholder(v)
+    }
+    brand = codes.normalize_brand(item.brand) or codes.normalize_brand(
+        attributes.get("marke") or attributes.get("brand")
+    )
     brand_words = set(fold(brand).split()) if brand else set()
 
     counts, weak = _counts(item, title, attributes)
     colors, color_text, options = _colors(item, title, attributes, brand_words)
-    size_text = item.size or ""
+    size_text = item.size or next((v for k, v in attributes.items() if _SIZE_KEYS.match(k)), "")
     size_facts = parse(size_text)
     axes = dict(title.axes)
     for key, value in attributes.items():
         if _GENDER_KEYS.match(key) or _SIDE_KEYS.match(key):
-            for axis, values in parse(value).axes.items():
-                axes.setdefault(axis, values)
+            for axis, sides in parse(value).axes.items():
+                axes.setdefault(axis, sides)
 
     soft: dict[str, set[float]] = {}
     soft_dims = list(size_facts.dims) + list(parse(item.dimensions or "").dims)
@@ -96,10 +105,19 @@ def describe(item: Listing | Candidate) -> Product:
         words=_weighted_words(title.folded),
         squeezed=re.sub(r"[^a-z]", "", title.folded),
         gtins=codes.collect_gtins(item.gtins, attributes),
+        gtins_from_search=getattr(item, "source", "") in _CODE_SEARCHES,
         brand=fold(brand) if brand else None,
         part_numbers=frozenset(
-            c for v in (item.mpn, item.model, attributes.get("herstellernummer"), attributes.get("modell"),
-                        attributes.get("mpn"), attributes.get("model number"), attributes.get("modellnummer"))
+            c
+            for v in (
+                item.mpn,
+                item.model,
+                attributes.get("herstellernummer"),
+                attributes.get("modell"),
+                attributes.get("mpn"),
+                attributes.get("model number"),
+                attributes.get("modellnummer"),
+            )
             if (c := codes.normalize_part_number(v))
         ),
         counts=counts,
@@ -113,12 +131,13 @@ def describe(item: Listing | Candidate) -> Product:
         axes=axes,
         soft_measures={k: frozenset(v) for k, v in soft.items()},
         soft_dims=tuple(soft_dims),
-        snippet=snippet,
         cut=cut,
     )
 
 
-def _counts(item: Listing | Candidate, title: Facts, attributes: Mapping[str, str]) -> tuple[frozenset[int], bool]:
+def _counts(
+    item: Listing | Candidate, title: Facts, attributes: Mapping[str, str]
+) -> tuple[frozenset[int], bool]:
     stated = {item.quantity} if item.quantity and item.quantity > 0 else set()
     for key, value in attributes.items():
         if _QUANTITY_KEYS.match(key) and (number := re.match(r"\s*(\d{1,4})\b(?![.,]\d)", value)):

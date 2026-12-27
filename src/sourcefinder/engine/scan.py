@@ -11,12 +11,11 @@ import asyncio
 import logging
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
-from pathlib import PurePath
 from typing import Any
 
 from ..config import AppConfig
@@ -46,12 +45,11 @@ from ..models import (
     PartitionStatus,
     ScanProgress,
     ScanState,
-    Source,
+    SearchMode,
     Usage,
-    Verdict,
 )
 from .batcher import Batcher
-from .gate import Limit, ProviderGate, Suspend
+from .gate import ProviderGate, Suspend
 
 log = logging.getLogger(__name__)
 
@@ -62,10 +60,19 @@ _FLUSH_SIZE = 200
 _PUBLISH_EVERY = 0.25
 #: The time estimate looks back this far.
 _RATE_WINDOW = 120.0
+_POLL = 0.5
+#: A page can take half a minute, plus its place in the provider's queue. After this it hangs.
+_CALL_TIMEOUT = 300.0
+#: With the growing pauses after a block, this spans more than half a day.
+_MAX_FRUITLESS = 6
+
+_CAPABILITIES = {
+    SearchMode.CASCADE: {CAP_IDENTIFIER, CAP_KEYWORD, CAP_IMAGE},
+    SearchMode.IMAGE: {CAP_IMAGE},
+}
 
 
 type _Request = Callable[[], Awaitable[list[Candidate]]]
-type _Consider = Callable[[Sequence[Candidate]], Awaitable[bool]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,16 +98,23 @@ class ScanRun:
         self._config = config
         self._matcher = matcher
         #: "Not found" says something only about the providers that were asked.
-        self._version = "+".join([matcher.version, *sorted(p.name for p in candidate_providers)])
+        self._version = "+".join(
+            [matcher.version, self._scan.mode, *sorted(p.name for p in candidate_providers)]
+        )
         self._publish = publish
 
         self._running = asyncio.Event()
         self._running.set()
         self._source_gate = self._gate(listing_provider)
         self._listings = listing_provider
-        self._gates = [self._gate(p) for p in candidate_providers]
+        limit = 0 if self._scan.demo else config.search.searches_per_scan_limit
+        used = _CAPABILITIES[self._scan.mode]
+        if self._scan.mode is SearchMode.CASCADE and not config.search.use_lens:
+            used = used - {CAP_IMAGE}
+        #: Providers this scan's mode has no use for are closed with the others, never called.
+        self._idle_providers = [p for p in candidate_providers if not p.capabilities & used]
+        self._gates = [self._gate(p, limit) for p in candidate_providers if p.capabilities & used]
         self._all_gates: list[ProviderGate[Any]] = [self._source_gate, *self._gates]
-        self._disabled: dict[str, str] = {}
 
         #: SQLite and GPU work each get one thread; reads for progress must not wait for writes.
         self._writer = ThreadPoolExecutor(1, "db-writer")
@@ -111,14 +125,14 @@ class ScanRun:
             self._enrich_batch,
             listing_provider.enrich_batch_size,
             delay=0.1,
-            parallel=config.ebay.concurrency,
+            parallel=listing_provider.concurrency,
         )
         self._code_lookups = {
             gate.name: Batcher(
                 partial(self._identifier_batch, gate),
                 gate.provider.identifier_batch_size,
                 delay=0.15,
-                parallel=config.keepa.concurrency,
+                parallel=gate.provider.concurrency,
             )
             for gate in self._with(CAP_IDENTIFIER)
         }
@@ -128,44 +142,35 @@ class ScanRun:
 
         self._discovery_done = self._scan.discovery_done
         self._discovery_error: ProviderError | None = None
+        #: Why the store could not be read further, if the user has to act.
+        self._discovery_suspended: Suspend | None = None
         self._new_listings = asyncio.Event()
         self._pages = 0
         self._finished: list[FinishedListing] = []
-        self._finished_total = 0
-        self._processed_total = 0
         self._samples: deque[tuple[float, int]] = deque()
         self._expected: int | None = None
+        self._active: set[asyncio.Task[None]] = set()
+        #: Whether listings were put back because of trouble that passes.
+        self._deferred = False
+        #: Rounds in a row that got nowhere.
+        self._fruitless = 0
+        self._searched_before = -1
+        self._searched_total = 0
 
     # ----------------------------------------------------------------- setup
 
-    def _gate[P: ListingProvider | CandidateProvider](self, provider: P) -> ProviderGate[P]:
-        config, scan = self._config, self._scan
-        limit: Limit | None = None
-        concurrency = config.keepa.concurrency
-        if scan.source is not Source.DEMO:
-            if provider.name == "ebay":
-                concurrency = config.ebay.concurrency
-                used = self._store.usage_today().get(provider.name)
-                limit = Limit(
-                    "requests",
-                    "day",
-                    config.ebay.daily_request_limit,
-                    used.requests if used else 0,
-                )
-            elif provider.name == "keepa":
-                used = self._store.usage_of_scan(scan.id, provider.name)
-                limit = Limit("tokens", "scan", config.keepa.tokens_per_scan_limit, used.tokens)
-            elif CAP_IMAGE in getattr(provider, "capabilities", ()):
-                used = self._store.usage_of_scan(scan.id, provider.name)
-                limit = Limit(
-                    "requests", "scan", config.visual.searches_per_scan_limit, used.requests
-                )
+    def _gate[P: ListingProvider | CandidateProvider](
+        self, provider: P, limit: int = 0
+    ) -> ProviderGate[P]:
+        left = None
+        if limit > 0:
+            used = self._store.usage_of_scan(self._scan.id, provider.name).requests
+            left = max(0, limit - used)
         return ProviderGate(
             provider,
             self._running,
-            concurrency=concurrency,
-            max_attempts=config.engine.max_attempts,
-            limit=limit,
+            max_attempts=self._config.engine.max_attempts,
+            requests_left=left,
         )
 
     def _with(self, capability: str) -> list[ProviderGate[CandidateProvider]]:
@@ -185,6 +190,9 @@ class ScanRun:
         self._samples.clear()
 
     def resume(self) -> None:
+        """Continue after a pause, and end every wait for a provider."""
+        for gate in self._all_gates:
+            gate.retry_now()
         self._running.set()
 
     def live_usage(self) -> list[Usage]:
@@ -214,6 +222,8 @@ class ScanRun:
 
     async def _conclude(self) -> Outcome:
         await self._flush()
+        if (suspended := self._discovery_suspended) is not None:
+            return Outcome(ScanState.PAUSED, str(suspended), suspended.issue)
         if self._discovery_error is not None:
             issue = (
                 Issue.INVALID_STORE
@@ -222,14 +232,26 @@ class ScanRun:
             )
             return Outcome(ScanState.FAILED, str(self._discovery_error), issue)
         counts = await self._in(self._reader, self._store.counts, [self.scan_id])
-        notes = list(self._disabled.values())
+        scan = await self._in(self._reader, self._store.scan, self.scan_id)
+        notes: list[str] = []
+        reason: Suspend | None = None
         if not counts.discovered:
-            notes.append("No active fixed-price listings were found in this store.")
-        if not self._store.scan(self.scan_id).coverage_complete:
-            notes.append("A provider limit kept part of the store out of reach.")
+            notes.append("No listings were found.")
+        elif not scan.coverage_complete:
+            notes.append("Part of the store is missing.")
+        if counts.unsearched:
+            reason = self._search_off()
+            notes.append(f"{counts.unsearched:,} products were not searched. {reason}")
         if counts.errors:
-            notes.append(f"{counts.errors:,} products failed. Use Retry Failed to try them again.")
-        return Outcome(ScanState.COMPLETED, " ".join(notes))
+            notes.append(f"{counts.errors:,} products failed and can be tried again.")
+        return Outcome(ScanState.COMPLETED, " ".join(notes), reason.issue if reason else None)
+
+    def _search_off(self) -> Suspend:
+        """Why listings were left unsearched."""
+        for gate in self._gates:
+            if gate.suspended is not None:
+                return gate.suspended
+        return Suspend(Issue.NOT_CONFIGURED, "No search is turned on for this mode.", None)
 
     async def _close(self) -> None:
         batchers: list[Batcher[Any, Any]] = [
@@ -239,11 +261,16 @@ class ScanRun:
         ]
         await asyncio.gather(*(b.aclose() for b in batchers))
         await self._flush()
-        for gate in self._all_gates:
+        providers: list[ListingProvider | CandidateProvider] = [
+            self._listings,
+            *(g.provider for g in self._gates),
+            *self._idle_providers,
+        ]
+        for provider in providers:
             try:
-                await gate.provider.aclose()
+                await provider.aclose()
             except Exception:
-                log.exception("Closing %s failed", gate.name)
+                log.exception("Closing %s failed", provider.name)
         for executor in (self._match_thread, self._reader, self._writer):
             await asyncio.to_thread(executor.shutdown)
 
@@ -252,37 +279,47 @@ class ScanRun:
     async def _discover(self) -> None:
         if self._discovery_done:
             return
-        try:
-            seller = self._scan.seller_ref
-            if seller is None:
-                seller = await self._source_gate.call(
-                    partial(self._listings.resolve_seller, self._scan.input_text)
-                )
-                label = PurePath(seller).name if self._scan.source is Source.CSV else seller
-                await self._in(
-                    self._writer,
-                    partial(self._store.update_scan, self.scan_id, seller_ref=seller, label=label),
-                )
-            await self._read_store(seller)
-        except ProviderError as exc:
-            log.warning("Discovery ended early: %s", exc)
-            self._discovery_error = exc
+        while True:
+            try:
+                await self._read_store(await self._seller())
+            except Suspend as exc:
+                if exc.until is not None:
+                    # What has been found so far is being searched in the meantime.
+                    await self._back([self._source_gate])
+                    continue
+                self._discovery_suspended = exc
+            except ProviderError as exc:
+                log.warning("Discovery ended early: %s", exc)
+                self._discovery_error = exc
+            break
         partitions = await self._in(self._reader, self._store.partitions, self.scan_id)
-        complete = bool(partitions) and all(
-            p.status in (PartitionStatus.COMPLETE, PartitionStatus.SPLIT) for p in partitions
-        )
-        done = self._discovery_error is None
         await self._in(
             self._writer,
             partial(
                 self._store.update_scan,
                 self.scan_id,
-                discovery_done=done,
-                coverage_complete=complete,
+                discovery_done=not (self._discovery_suspended or self._discovery_error),
+                coverage_complete=bool(partitions)
+                and all(
+                    p.status in (PartitionStatus.COMPLETE, PartitionStatus.SPLIT)
+                    for p in partitions
+                ),
             ),
         )
         self._discovery_done = True
         self._new_listings.set()
+
+    async def _seller(self) -> str:
+        if (seller := self._scan.seller_ref) is None:
+            text = self._scan.input_text
+            seller = await self._source_gate.call(
+                partial(self._listings.resolve_seller, text), _CALL_TIMEOUT
+            )
+            self._scan = replace(self._scan, seller_ref=seller)
+            await self._in(
+                self._writer, partial(self._store.update_scan, self.scan_id, seller_ref=seller)
+            )
+        return seller
 
     async def _read_store(self, seller: str) -> None:
         """Read every page. Give up only when an error repeats without any page in between."""
@@ -307,6 +344,11 @@ class ScanRun:
                 await self._in(
                     self._writer, self._store.save_page, self.scan_id, listings, partition, max_age
                 )
+                if not known.keys() - {partition.key} and listings and listings[0].seller:
+                    label = listings[0].seller
+                    await self._in(
+                        self._writer, partial(self._store.update_scan, self.scan_id, label=label)
+                    )
                 known[partition.key] = partition
                 self._expected = _expected_total(known.values())
                 self._pages += 1
@@ -321,7 +363,6 @@ class ScanRun:
         slots = asyncio.Semaphore(self._config.engine.listing_concurrency)
         last_row = 0
         async with asyncio.TaskGroup() as workers:
-            active: set[asyncio.Task[None]] = set()
             while True:
                 discovery_done = self._discovery_done
                 self._new_listings.clear()
@@ -331,27 +372,56 @@ class ScanRun:
                 if not items:
                     if not discovery_done:
                         await self._new_listings.wait()
-                        continue
-                    if active:
-                        await asyncio.wait(active)
-                    await self._flush()
-                    # Listings queued again during the scan lie behind ``last_row``.
-                    if not await self._in(self._reader, self._store.pending, self.scan_id, 0, 1):
+                    elif self._active:
+                        await asyncio.wait(self._active)
+                    elif not await self._another_round():
                         return
-                    last_row = 0
+                    else:
+                        last_row = 0
                     continue
                 last_row = items[-1].row
                 reused = await self._reusable(items)
                 for item in items:
                     await self._running.wait()
                     if (earlier := reused.get(item.row)) is not None:
-                        self._finish(earlier, processed=False)
+                        self._finish(earlier)
                         continue
+                    await self._search_possible(item.listing)
                     await slots.acquire()
                     task = workers.create_task(self._process(item))
-                    active.add(task)
-                    task.add_done_callback(active.discard)
+                    self._active.add(task)
+                    task.add_done_callback(self._active.discard)
                     task.add_done_callback(lambda _: slots.release())
+
+    async def _another_round(self) -> bool:
+        """At the end of the queue: whether listings that were put back can be tried again."""
+        await self._flush()
+        if self._deferred:
+            self._fruitless = (
+                0 if self._searched_total > self._searched_before else (self._fruitless + 1)
+            )
+            self._searched_before = self._searched_total
+            if self._fruitless < _MAX_FRUITLESS:
+                await self._back([g for g in self._all_gates if g.suspended_for_now])
+                self._deferred = False
+                await self._in(self._writer, self._store.requeue, self.scan_id, False)
+        # ``retry_failed`` may have queued listings during the scan as well.
+        return bool(await self._in(self._reader, self._store.pending, self.scan_id, 0, 1))
+
+    async def _search_possible(self, listing: Listing) -> None:
+        """Hold a listing back while every way to search for it is out of reach."""
+        while (self._needs_details(listing) and self._source_gate.suspended_for_now) or (
+            self._gates and all(g.suspended_for_now for g in self._gates)
+        ):
+            await asyncio.sleep(_POLL)
+
+    async def _back(self, gates: Sequence[ProviderGate[Any]]) -> None:
+        """Wait until one of the suspended ``gates`` may be tried again."""
+        while gates and all(g.suspended_for_now for g in gates):
+            await asyncio.sleep(_POLL)
+
+    def _needs_details(self, listing: Listing) -> bool:
+        return not listing.enriched and self._scan.mode is SearchMode.CASCADE
 
     async def _reusable(self, items: list[PendingListing]) -> dict[int, FinishedListing]:
         engine, now = self._config.engine, time.time()
@@ -366,15 +436,18 @@ class ScanRun:
         )
 
     async def _process(self, item: PendingListing) -> None:
-        listing = item.listing
+        listing, searched = item.listing, True
         try:
-            if not listing.enriched:
+            if self._needs_details(listing):
                 listing = await self._enricher.submit(listing)
-            result = await self._find(listing)
+            result, searched = await self._find(listing)
         except ProviderError as exc:
             result = _error(item.listing.listing_id, str(exc))
-        except Suspend:
-            raise
+        except Suspend as exc:
+            if exc.until is None:
+                raise
+            self._deferred, searched = True, False
+            result = _not_found(item.listing.listing_id, str(exc))
         except Exception as exc:
             log.exception("Listing %s failed", item.listing.listing_id)
             result = _error(item.listing.listing_id, f"Unexpected error: {type(exc).__name__}")
@@ -385,85 +458,81 @@ class ScanRun:
                 fingerprint=item.fingerprint,
                 result=result,
                 listing=listing if listing is not item.listing else None,
+                searched=searched,
             )
         )
 
-    async def _find(self, listing: Listing) -> MatchResult:
-        """The search cascade, cheapest step first. Stops at the first exact match."""
+    async def _find(self, listing: Listing) -> tuple[MatchResult, bool]:
+        """The search cascade, cheapest step first. Stops at the first exact match.
+
+        Also says whether the search took place. A search service that is out of quota does not
+        end the scan: the listing stays open for the user, or for a later retry.
+        """
         candidates: dict[str, Candidate] = {}
         result: MatchResult | None = None
+        searched = bool(self._gates)
 
-        async def consider(found: Sequence[Candidate]) -> bool:
-            nonlocal result
-            new = {c.asin: c for c in found if c.asin not in candidates}
-            if new:
+        async def finds_exact(request: _Request) -> bool:
+            nonlocal result, searched
+            try:
+                found = await request()
+            except Suspend as exc:
+                searched = False
+                self._deferred |= exc.until is not None
+                return False
+            if new := {c.asin: c for c in found if c.asin not in candidates}:
                 candidates.update(new)
                 result = await self._decide(listing, list(candidates.values()))
             return result is not None and result.status is MatchStatus.EXACT
 
+        for request in self._text_requests(listing):
+            if await finds_exact(request):
+                break
+        if result is None or result.status is MatchStatus.NOT_FOUND:
+            for request in self._image_requests(listing):
+                if await finds_exact(request):
+                    break
+
+        if result is None:
+            reason = "No Amazon.de product was found." if searched else str(self._search_off())
+            result = _not_found(listing.listing_id, reason)
+        return result, searched
+
+    def _text_requests(self, listing: Listing) -> Iterator[_Request]:
+        if self._scan.mode is SearchMode.IMAGE:
+            return
         if codes := self._matcher.identifiers(listing):
             for gate in self._with(CAP_IDENTIFIER):
-                lookup = self._code_lookups[gate.name]
-                found = await asyncio.gather(*(lookup.submit(code) for code in codes))
-                if await consider([c for part in found for c in part]):
-                    break
-        if result is None or result.status is not MatchStatus.EXACT:
-            await self._search_keywords(listing, consider)
-        if result is None or result.status is MatchStatus.NOT_FOUND:
-            await self._search_image(listing, consider)
-        return result or MatchResult(
-            listing.listing_id,
-            MatchStatus.NOT_FOUND,
-            evidence=(Evidence("Search", detail="No Amazon.de product was found."),),
-        )
-
-    async def _search_keywords(self, listing: Listing, consider: _Consider) -> None:
-        limit = self._config.engine.max_candidates
-        queries = self._matcher.queries(listing)[: self._config.engine.max_keyword_queries]
-        for query in queries:
+                yield partial(self._by_codes, gate, codes)
+        engine = self._config.engine
+        limit = engine.max_candidates
+        for query in self._matcher.queries(listing)[: engine.max_keyword_queries]:
             for gate in self._with(CAP_KEYWORD):
                 request = partial(gate.provider.by_keywords, query, limit)
-                found = await self._cached(gate, "keyword", f"{limit}:{query}", request)
-                if await consider(found):
-                    return
+                yield partial(self._cached, gate, "keyword", f"{limit}:{query}", request)
 
-    async def _search_image(self, listing: Listing, consider: _Consider) -> None:
-        if not listing.image_urls or not self._config.visual.enabled:
-            return
-        url = listing.image_urls[0]
-        for gate in self._with(CAP_IMAGE):
-            if gate.name in self._disabled:
-                continue
-            try:
-                found = await self._cached(gate, "image", url, partial(gate.provider.by_image, url))
-            except Suspend as exc:
-                # The scan is complete without this optional step, so it goes on.
-                self._disabled[gate.name] = f"Visual search was turned off: {exc}"
-                continue
-            if await consider(found):
-                return
+    def _image_requests(self, listing: Listing) -> Iterator[_Request]:
+        for url in listing.image_urls[:1]:
+            for gate in self._with(CAP_IMAGE):
+                yield partial(
+                    self._cached, gate, "image", url, partial(gate.provider.by_image, url)
+                )
+
+    async def _by_codes(
+        self, gate: ProviderGate[CandidateProvider], codes: list[str]
+    ) -> list[Candidate]:
+        lookup = self._code_lookups[gate.name]
+        found = await asyncio.gather(*(lookup.submit(code) for code in codes))
+        return [candidate for part in found for candidate in part]
 
     async def _decide(self, listing: Listing, candidates: list[Candidate]) -> MatchResult:
-        plausible = self._matcher.prefilter(listing, candidates)
-        if not plausible:
-            return MatchResult(
-                listing.listing_id,
-                MatchStatus.NOT_FOUND,
-                evidence=(
-                    Evidence(
-                        "Search",
-                        verdict=Verdict.CONFLICT,
-                        detail=f"None of {len(candidates)} products found fits this listing.",
-                    ),
-                ),
-            )
-        prepared = await self._matcher.prepare(listing, plausible)
-        return await self._decider.submit(MatchJob(listing, tuple(plausible), prepared))
+        prepared = await self._matcher.prepare(listing, candidates)
+        return await self._decider.submit(MatchJob(listing, tuple(candidates), prepared))
 
     # ----------------------------------------------------------------- batched steps
 
     async def _enrich_batch(self, listings: list[Listing]) -> list[Listing]:
-        return await self._source_gate.call(partial(self._listings.enrich, listings))
+        return await self._source_gate.call(partial(self._listings.enrich, listings), _CALL_TIMEOUT)
 
     async def _identifier_batch(
         self, gate: ProviderGate[CandidateProvider], codes: list[str]
@@ -473,7 +542,7 @@ class ScanRun:
             self._reader, self._store.cached_candidates, gate.name, "code", unique
         )
         if missing := [c for c in unique if c not in found]:
-            answer = await gate.call(partial(gate.provider.by_identifiers, missing))
+            answer = await gate.call(partial(gate.provider.by_identifiers, missing), _CALL_TIMEOUT)
             by_code: dict[str, list[Candidate]] = {code: [] for code in missing}
             for candidate in answer:
                 for code in {normalize_gtin(g) for g in candidate.gtins}:
@@ -488,7 +557,7 @@ class ScanRun:
     ) -> list[Candidate]:
         found = await self._in(self._reader, self._store.cached_candidates, gate.name, kind, [key])
         if key not in found:
-            found = {key: await gate.call(request)}
+            found = {key: await gate.call(request, _CALL_TIMEOUT)}
             await self._remember(gate, kind, found)
         return found[key]
 
@@ -526,10 +595,9 @@ class ScanRun:
 
     # ----------------------------------------------------------------- results and progress
 
-    def _finish(self, item: FinishedListing, processed: bool = True) -> None:
+    def _finish(self, item: FinishedListing) -> None:
         self._finished.append(item)
-        self._finished_total += 1
-        self._processed_total += processed
+        self._searched_total += item.searched
 
     async def _flush(self) -> None:
         while self._finished:
@@ -559,14 +627,14 @@ class ScanRun:
     async def progress(self) -> ScanProgress:
         counts = await self._in(self._reader, self._store.counts, [self.scan_id])
         scan = await self._in(self._reader, self._store.scan, self.scan_id)
-        state, issue, message = ScanState.RUNNING, None, ""
+        state, trouble = ScanState.RUNNING, None
         if not self._running.is_set():
             state = ScanState.PAUSED
         else:
-            for gate in self._all_gates:
-                if (wait := gate.waiting()) is not None:
-                    state, (issue, message) = ScanState.WAITING, wait
-                    break
+            search = [gate.trouble() for gate in self._gates]
+            trouble = next(filter(None, [self._source_gate.trouble(), *search]), None)
+            if trouble and (not self._active or (search and all(search))):
+                state = ScanState.WAITING
         return ScanProgress(
             scan_id=self.scan_id,
             state=state,
@@ -577,24 +645,24 @@ class ScanRun:
             matches=counts.links,
             review=counts.review,
             errors=counts.errors,
+            unsearched=counts.unsearched,
             unique_links=counts.unique_links,
-            eta_seconds=self._eta(counts),
+            eta_seconds=self._eta(counts) if state is ScanState.RUNNING else None,
             discovery_done=scan.discovery_done,
             coverage_complete=scan.coverage_complete,
-            message=message,
-            issue=issue,
+            message=trouble.message if trouble else "",
+            issue=trouble.issue if trouble else None,
+            resumes_at=trouble.resumes_at if trouble else None,
         )
 
     def _eta(self, counts: Counts) -> float | None:
-        """Remaining time from the measured pace, or from the token refill if that is slower."""
+        """Remaining time at the pace measured over the last two minutes."""
         now = time.monotonic()
-        if not self._running.is_set():
-            return None
-        self._samples.append((now, self._finished_total))
+        self._samples.append((now, self._searched_total))
         while now - self._samples[0][0] > _RATE_WINDOW:
             self._samples.popleft()
         since, finished_then = self._samples[0]
-        finished = self._finished_total - finished_then
+        finished = self._searched_total - finished_then
         total = counts.discovered
         if not self._discovery_done:
             if self._expected is None:
@@ -603,9 +671,7 @@ class ScanRun:
         remaining = max(0, total - counts.scanned)
         if finished < 10 or now - since < 3:
             return None
-        eta = remaining * (now - since) / finished
-        limits = [g.seconds_needed(remaining, self._processed_total) for g in self._gates]
-        return max([eta, *(x for x in limits if x is not None)])
+        return remaining * (now - since) / finished
 
 
 def _first(errors: ExceptionGroup) -> Exception:
@@ -615,6 +681,11 @@ def _first(errors: ExceptionGroup) -> Exception:
     while isinstance(found, ExceptionGroup):
         found = found.exceptions[0]
     return found
+
+
+def _not_found(listing_id: str, detail: str) -> MatchResult:
+    evidence = (Evidence("Search", detail=detail),)
+    return MatchResult(listing_id, MatchStatus.NOT_FOUND, evidence=evidence)
 
 
 def _error(listing_id: str, message: str) -> MatchResult:

@@ -32,6 +32,7 @@ from ..models import (
     ResultView,
     ReviewItem,
     ScanState,
+    SearchMode,
     Source,
     Usage,
 )
@@ -49,6 +50,7 @@ class ScanRecord:
     id: int
     source: Source
     demo: bool
+    mode: SearchMode
     input_text: str
     seller_ref: str | None
     label: str
@@ -64,10 +66,12 @@ class ScanRecord:
 @dataclass(frozen=True, slots=True)
 class Counts:
     discovered: int = 0
+    #: Without the unsearched ones.
     scanned: int = 0
     exact: int = 0
     review: int = 0
     errors: int = 0
+    unsearched: int = 0
     #: Rows that go into the export, before deduplication.
     links: int = 0
     unique_links: int = 0
@@ -89,6 +93,8 @@ class FinishedListing:
     fingerprint: str
     result: MatchResult
     listing: Listing | None = None
+    #: False if the automatic search was not available, so the result says nothing yet.
+    searched: bool = True
     #: When the match was made. Reused results keep their original time.
     matched_at: float | None = None
 
@@ -158,13 +164,29 @@ class Store:
 
     # ----------------------------------------------------------------- scans
 
-    def create_scan(self, source: Source, input_text: str, label: str) -> int:
+    def create_scan(
+        self,
+        source: Source,
+        input_text: str,
+        label: str,
+        mode: SearchMode = SearchMode.CASCADE,
+    ) -> int:
         now = time.time()
         with self._write() as db:
             cursor = db.execute(
-                "INSERT INTO scans (source, demo, input_text, label, state, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?)",
-                (source, source is Source.DEMO, input_text, label, ScanState.QUEUED, now, now),
+                "INSERT INTO scans"
+                " (source, demo, mode, input_text, label, state, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    source,
+                    source is Source.DEMO,
+                    mode,
+                    input_text,
+                    label,
+                    ScanState.QUEUED,
+                    now,
+                    now,
+                ),
             )
         assert cursor.lastrowid is not None
         return cursor.lastrowid
@@ -195,6 +217,7 @@ class Store:
             id=r["id"],
             source=Source(r["source"]),
             demo=bool(r["demo"]),
+            mode=SearchMode(r["mode"]),
             input_text=r["input_text"],
             seller_ref=r["seller_ref"],
             label=r["label"],
@@ -324,7 +347,7 @@ class Store:
                 "SELECT m.* FROM matches m"
                 " JOIN listings l ON l.id = m.listing_row JOIN scans s ON s.id = m.scan_id"
                 " WHERE m.listing_id = ? AND l.fingerprint = ? AND m.matcher_version = ?"
-                " AND s.source = ? AND m.status != 'error'"
+                " AND s.source = ? AND m.status != 'error' AND m.searched"
                 " AND m.matched_at > CASE m.status WHEN 'not_found' THEN ? ELSE ? END"
                 " ORDER BY m.matched_at DESC LIMIT 1",
                 (
@@ -360,12 +383,13 @@ class Store:
                 )
                 db.execute(
                     "INSERT INTO matches (listing_row, scan_id, listing_id, status, confidence,"
-                    " asin, amazon_title, result, error, decision, link_asin, matcher_version,"
-                    " matched_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                    " asin, amazon_title, result, error, searched, decision, link_asin,"
+                    " matcher_version, matched_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
                     " ON CONFLICT (listing_row) DO UPDATE SET status = excluded.status,"
                     " confidence = excluded.confidence, asin = excluded.asin,"
                     " amazon_title = excluded.amazon_title, result = excluded.result,"
-                    " error = excluded.error, decision = excluded.decision,"
+                    " error = excluded.error, searched = excluded.searched,"
+                    " decision = excluded.decision,"
                     " link_asin = excluded.link_asin, matcher_version = excluded.matcher_version,"
                     " matched_at = excluded.matched_at",
                     (
@@ -378,6 +402,7 @@ class Store:
                         title,
                         codec.dump_result(f.result),
                         f.result.error,
+                        f.searched,
                         decision,
                         link,
                         matcher_version,
@@ -398,14 +423,19 @@ class Store:
                         (f.row,),
                     )
 
-    def requeue_errors(self, scan_id: int) -> int:
+    def requeue(self, scan_id: int, errors: bool = True) -> int:
+        """Queue unsearched and failed listings again, unless the user has settled them."""
+        unfinished = "(searched = 0 AND link_asin IS NULL)"
+        if errors:
+            unfinished = f"({unfinished} OR status = 'error')"
+        which = f"scan_id = ? AND decision = 'none' AND {unfinished}"
         with self._write() as db:
             count = db.execute(
                 "UPDATE listings SET done = 0 WHERE id IN"
-                " (SELECT listing_row FROM matches WHERE scan_id = ? AND status = 'error')",
+                f" (SELECT listing_row FROM matches WHERE {which})",
                 (scan_id,),
             ).rowcount
-            db.execute("DELETE FROM matches WHERE scan_id = ? AND status = 'error'", (scan_id,))
+            db.execute(f"DELETE FROM matches WHERE {which}", (scan_id,))
         return count
 
     # ----------------------------------------------------------------- candidate cache
@@ -671,15 +701,19 @@ class Store:
         where, values = self._scope(scan_ids)
         db = self._read
         by_status: dict[str, int] = {}
-        review = 0
+        review = unsearched = 0
         for r in db.execute(
-            f"SELECT m.status, m.decision, COUNT(*) AS n FROM matches m WHERE {where}"
-            " GROUP BY m.status, m.decision",
+            "SELECT m.status, m.decision, m.searched, COUNT(*) AS n FROM matches m"
+            f" WHERE {where} GROUP BY m.status, m.decision, m.searched",
             values,
         ):
             by_status[r["status"]] = by_status.get(r["status"], 0) + r["n"]
-            if r["status"] == MatchStatus.REVIEW and r["decision"] == Decision.NONE:
-                review = r["n"]
+            if r["decision"] != Decision.NONE:
+                continue
+            if r["status"] == MatchStatus.REVIEW:
+                review += r["n"]
+            if r["status"] in (MatchStatus.REVIEW, MatchStatus.NOT_FOUND) and not r["searched"]:
+                unsearched += r["n"]
         links = db.execute(
             f"SELECT COUNT(m.link_asin), COUNT(DISTINCT m.link_asin) FROM matches m"
             f" WHERE {where} AND m.link_asin IS NOT NULL",
@@ -690,10 +724,11 @@ class Store:
         ).fetchone()[0]
         return Counts(
             discovered=discovered,
-            scanned=sum(by_status.values()),
+            scanned=sum(by_status.values()) - unsearched,
             exact=by_status.get(MatchStatus.EXACT, 0),
             review=review,
             errors=by_status.get(MatchStatus.ERROR, 0),
+            unsearched=unsearched,
             links=links[0],
             unique_links=links[1],
         )

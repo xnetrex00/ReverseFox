@@ -1,3 +1,4 @@
+# ruff: noqa: E501  (word tables)
 """German and English vocabulary used to normalise titles and to recognise product variants.
 
 Everything here is matched against folded tokens: lower case, ä->ae, ö->oe, ü->ue, ß->ss.
@@ -37,7 +38,8 @@ GENERIC = frozenset(
 
 # --- synonyms: German / English / spelling variants -> one canonical token --------------------------
 SYNONYMS: dict[str, str] = {}
-for _group in """
+for _group in (
+    """
 kabel cable cord|kopfhoerer headphones headphone headset|ohrhoerer earbuds earphones earphone inear
 lautsprecher speaker speakers boxen|tastatur keyboard|maus mouse|bildschirm monitor display
 ladegeraet charger ladeadapter|netzteil adapter powersupply|akku battery batterie batterien batteries akkus
@@ -66,14 +68,17 @@ elektrisch electric elektrische elektrischer|automatisch automatic|digital digit
 ersatz replacement ersatzteil spare|filter filters|buerste brush|reiniger cleaner|korb basket|kasten box kiste
 behaelter container dose|eimer bucket|kinder kids children|baby babys|garten garden|kueche kitchen|bad bathroom badezimmer
 auto car kfz pkw|motorrad motorcycle|reifen tire tyre
-""".strip().replace("\n", "|").split("|"):
+""".strip()
+    .replace("\n", "|")
+    .split("|")
+):
     _words = _group.split()
     for _word in _words:
         SYNONYMS.setdefault(_word, _words[0])
 
 # --- facets: values that separate variants of one product -------------------------------------------
 COLORS: dict[str, str] = {}
-for _canonical, _words in {
+for _canonical, _listed in {
     "black": "schwarz schwarze schwarzer schwarzes black noir tiefschwarz mattschwarz",
     "white": "weiss weisse weisser weisses white blanc reinweiss",
     "grey": "grau graue grauer graues grey gray hellgrau dunkelgrau lichtgrau",
@@ -101,20 +106,36 @@ for _canonical, _words in {
     "transparent": "transparent durchsichtig klar clear",
     "multicolor": "bunt bunte mehrfarbig multicolor multicolour multicolored rainbow regenbogen",
 }.items():
-    for _word in _words.split():
+    for _word in _listed.split():
         COLORS[_word] = _canonical
 
 # Pairs that sellers use for the same product; such a pair neither supports nor contradicts a match.
 CLOSE_COLORS = [
-    {"grey", "anthracite"}, {"grey", "silver"}, {"anthracite", "black"}, {"blue", "navy"},
-    {"navy", "black"}, {"cream", "white"}, {"cream", "beige"}, {"beige", "brown"}, {"red", "burgundy"},
-    {"green", "olive"}, {"green", "mint"}, {"turquoise", "blue"}, {"turquoise", "green"}, {"turquoise", "mint"},
-    {"rosegold", "gold"}, {"rosegold", "pink"}, {"rosegold", "copper"}, {"copper", "bronze"}, {"gold", "bronze"},
-    {"pink", "purple"}, {"olive", "brown"},
+    {"grey", "anthracite"},
+    {"grey", "silver"},
+    {"anthracite", "black"},
+    {"blue", "navy"},
+    {"navy", "black"},
+    {"cream", "white"},
+    {"cream", "beige"},
+    {"beige", "brown"},
+    {"red", "burgundy"},
+    {"green", "olive"},
+    {"green", "mint"},
+    {"turquoise", "blue"},
+    {"turquoise", "green"},
+    {"turquoise", "mint"},
+    {"rosegold", "gold"},
+    {"rosegold", "pink"},
+    {"rosegold", "copper"},
+    {"copper", "bronze"},
+    {"gold", "bronze"},
+    {"pink", "purple"},
+    {"olive", "brown"},
 ]
 
 MATERIALS: dict[str, str] = {}
-for _canonical, _words in {
+for _canonical, _listed in {
     "stainless": "edelstahl stainless inox",
     "steel": "stahl steel metall metal eisen iron stahlblech",
     "aluminium": "aluminium aluminum alu",
@@ -137,16 +158,26 @@ for _canonical, _words in {
     "silicone": "silikon silicone",
     "rubber": "gummi rubber kautschuk",
 }.items():
-    for _word in _words.split():
+    for _word in _listed.split():
         MATERIALS[_word] = _canonical
 CLOSE_MATERIALS = [
-    {"stainless", "steel"}, {"steel", "aluminium"}, {"wood", "oak"}, {"wood", "beech"}, {"wood", "pine"},
-    {"wood", "walnut"}, {"wood", "bamboo"}, {"leather", "fauxleather"}, {"silicone", "rubber"},
-    {"silicone", "plastic"}, {"cotton", "polyester"}, {"cotton", "linen"}, {"plastic", "rubber"},
+    {"stainless", "steel"},
+    {"steel", "aluminium"},
+    {"wood", "oak"},
+    {"wood", "beech"},
+    {"wood", "pine"},
+    {"wood", "walnut"},
+    {"wood", "bamboo"},
+    {"leather", "fauxleather"},
+    {"silicone", "rubber"},
+    {"silicone", "plastic"},
+    {"cotton", "polyester"},
+    {"cotton", "linen"},
+    {"plastic", "rubber"},
 ]
 
 FLAVORS: dict[str, str] = {}
-for _canonical, _words in {
+for _canonical, _listed in {
     "vanilla": "vanille vanilla",
     "chocolate": "schokolade schoko chocolate chocolat",
     "strawberry": "erdbeere erdbeer strawberry",
@@ -172,28 +203,56 @@ for _canonical, _words in {
     "lamb": "lamm lamb",
     "decaf": "entkoffeiniert decaf",
 }.items():
-    for _word in _words.split():
+    for _word in _listed.split():
         FLAVORS[_word] = _canonical
 
 # Terms inside one axis exclude each other.
 AXES: dict[str, dict[str, str]] = {
     "gender": {
-        "herren": "men", "herrn": "men", "men": "men", "mens": "men", "maenner": "men", "damen": "women",
-        "women": "women", "womens": "women", "frauen": "women", "jungen": "boys", "boys": "boys",
-        "maedchen": "girls", "girls": "girls",
+        "herren": "men",
+        "herrn": "men",
+        "men": "men",
+        "mens": "men",
+        "maenner": "men",
+        "damen": "women",
+        "women": "women",
+        "womens": "women",
+        "frauen": "women",
+        "jungen": "boys",
+        "boys": "boys",
+        "maedchen": "girls",
+        "girls": "girls",
     },
     "side": {
-        "links": "left", "linke": "left", "linker": "left", "left": "left", "linksseitig": "left",
-        "rechts": "right", "rechte": "right", "rechter": "right", "right": "right", "rechtsseitig": "right",
+        "links": "left",
+        "linke": "left",
+        "linker": "left",
+        "left": "left",
+        "linksseitig": "left",
+        "rechts": "right",
+        "rechte": "right",
+        "rechter": "right",
+        "right": "right",
+        "rechtsseitig": "right",
     },
     "position": {
-        "vorne": "front", "vorn": "front", "vorderachse": "front", "front": "front", "hinten": "rear",
-        "hinterachse": "rear", "rear": "rear",
+        "vorne": "front",
+        "vorn": "front",
+        "vorderachse": "front",
+        "front": "front",
+        "hinten": "rear",
+        "hinterachse": "rear",
+        "rear": "rear",
     },
     "sheen": {"matt": "matt", "glaenzend": "gloss", "glossy": "gloss", "hochglanz": "gloss"},
     "light": {
-        "warmweiss": "warm", "kaltweiss": "cold", "neutralweiss": "neutral", "tageslichtweiss": "cold",
-        "warmwhite": "warm", "coldwhite": "cold", "coolwhite": "cold",
+        "warmweiss": "warm",
+        "kaltweiss": "cold",
+        "neutralweiss": "neutral",
+        "tageslichtweiss": "cold",
+        "warmwhite": "warm",
+        "coldwhite": "cold",
+        "coolwhite": "cold",
     },
     "layout": {"qwertz": "qwertz", "qwerty": "qwerty", "azerty": "azerty"},
 }
@@ -212,9 +271,13 @@ PART_MARKERS = frozenset(
     akku halterung holder staender adapter aufsatz aufsteckbuersten armband strap ersatzarmband dichtung filter
     folie skin sticker aufkleber anleitung handbuch manual tasche bag koffer""".split()
 )
-EMPTY_BOX = frozenset("leerkarton leerverpackung leerbox emptybox karton-leer defekt bastler ersatzteilspender".split())
+EMPTY_BOX = frozenset(
+    "leerkarton leerverpackung leerbox emptybox karton-leer defekt bastler ersatzteilspender".split()
+)
 
 # "Hülle für iPhone 15": the words after these markers name a compatible device, not the product.
 COMPAT_MARKERS = frozenset("fuer for passend kompatibel compatible passt geeignet fits".split())
 
-BUNDLE_MARKERS = frozenset("bundle inkl inklusive incl including samt sparset komplettset plus-zubehoer".split())
+BUNDLE_MARKERS = frozenset(
+    "bundle inkl inklusive incl including samt sparset komplettset plus-zubehoer".split()
+)

@@ -1,9 +1,11 @@
+# ruff: noqa: E501
 """Optional: reads pack counts and sizes printed on the pictures. Needs the ``ocr`` extra."""
 
 from __future__ import annotations
 
 import importlib.util
 import logging
+from typing import Any
 
 from ..models import Verdict
 from .compare import Check, Level
@@ -20,7 +22,7 @@ class TextReader:
         self._engine = RapidOCR()
 
     def read(self, picture: Picture) -> str:
-        output = self._engine(picture.work[..., ::-1])  # expects BGR
+        output: Any = self._engine(picture.work[..., ::-1])  # expects BGR
         texts, scores = output.txts or (), output.scores or ()
         return " | ".join(t for t, s in zip(texts, scores, strict=True) if s >= 0.8)
 
@@ -32,7 +34,9 @@ class TextReader:
         clash = _clash(a, b)
         if not clash:
             return []
-        return [Check("print", "Text on the pictures", clash, Verdict.CONFLICT, Level.BLOCK, 0.0, -2.0)]
+        return [
+            Check("print", "Text on the pictures", clash, Verdict.CONFLICT, Level.BLOCK, 0.0, -2.0)
+        ]
 
 
 def _clash(a: Facts, b: Facts) -> str | None:

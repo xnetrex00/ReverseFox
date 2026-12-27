@@ -23,6 +23,7 @@ from .models import (
     ReviewItem,
     ScanProgress,
     ScanSummary,
+    SearchMode,
     Usage,
 )
 
@@ -34,7 +35,7 @@ class ProviderError(Exception):
 
 
 class RateLimited(ProviderError):
-    """Too many requests, or tokens are refilling. The engine waits and repeats the call."""
+    """Too many requests. The engine waits and repeats the call, or skips a long wait."""
 
     def __init__(self, retry_after: float, message: str = "") -> None:
         super().__init__(message or f"Rate limited, retry in {retry_after:.0f} s")
@@ -46,7 +47,7 @@ class AuthError(ProviderError):
 
 
 class QuotaExceeded(ProviderError):
-    """A daily or paid quota is used up. With ``resets_at`` the engine waits for it."""
+    """The quota is used up. Candidate search ends for this scan; listings stay open."""
 
     def __init__(self, message: str = "Quota used up", resets_at: datetime | None = None) -> None:
         super().__init__(message)
@@ -55,6 +56,19 @@ class QuotaExceeded(ProviderError):
 
 class ProviderUnavailable(ProviderError):
     """Network failure, timeout or 5xx. The engine retries with backoff."""
+
+
+class Blocked(ProviderError):
+    """The site shows a CAPTCHA or refuses access. Never worked around.
+
+    The engine leaves the provider alone for ``retry_after`` seconds, longer each time it
+    happens again, and carries on with work that does not need it.
+    """
+
+    def __init__(self, site: str, message: str = "", retry_after: float = 1800) -> None:
+        super().__init__(message or f"{site} asks for a CAPTCHA or refuses access.")
+        self.site = site
+        self.retry_after = retry_after
 
 
 class InvalidResponse(ProviderError):
@@ -66,7 +80,7 @@ class NotConfigured(ProviderError):
 
 
 class SellerNotFound(ProviderError):
-    """The input does not lead to an existing eBay seller."""
+    """The input does not lead to a store (unknown seller, no such file)."""
 
 
 # --------------------------------------------------------------------------- providers
@@ -86,13 +100,16 @@ class ListingProvider(Protocol):
     """
 
     name: str
+    #: How many calls may run at the same time. A browser with one page has 1.
+    concurrency: int
     #: How many listings ``enrich`` accepts in one call.
     enrich_batch_size: int
 
     async def resolve_seller(self, text: str) -> str:
         """Turn user input into the reference that ``discover`` needs.
 
-        eBay: the user name. CSV: the absolute path. The engine stores it for resuming.
+        Store address: the seller name. CSV: the absolute path. The engine stores the reference
+        for resuming.
         """
         ...
 
@@ -128,6 +145,8 @@ class CandidateProvider(Protocol):
     """Finds Amazon.de products. Only the methods named in ``capabilities`` are called."""
 
     name: str
+    #: How many calls may run at the same time. A browser with one page has 1.
+    concurrency: int
     capabilities: frozenset[str]
     #: How many codes ``by_identifiers`` accepts in one call.
     identifier_batch_size: int
@@ -180,10 +199,6 @@ class Matcher(Protocol):
         """Amazon search queries, best first. The engine stops as soon as one succeeds."""
         ...
 
-    def prefilter(self, listing: Listing, candidates: Sequence[Candidate]) -> list[Candidate]:
-        """Drop clearly incompatible candidates with cheap checks, best first."""
-        ...
-
     async def prepare(self, listing: Listing, candidates: Sequence[Candidate]) -> Any:
         """Download and decode images on the engine's loop. Never raises for a bad image."""
         ...
@@ -191,12 +206,14 @@ class Matcher(Protocol):
     def match_batch(self, jobs: Sequence[MatchJob]) -> list[MatchResult]:
         """Decide a batch, same order as ``jobs``. Called from one worker thread.
 
-        Each job carries every candidate collected so far for its listing, so ambiguous
-        variants can be compared with each other.
+        Each job carries every candidate collected so far for its listing, also the ones that
+        clearly do not fit: ambiguous variants and mistyped codes show only in comparison.
         """
         ...
 
-    def close(self) -> None: ...
+    def close(self) -> None:
+        """Free pictures and the image model. Called when no scan is left to run."""
+        ...
 
 
 # --------------------------------------------------------------------------- app control
@@ -213,18 +230,27 @@ class ScanController(Protocol):
     """
 
     # commands
-    def start(self, inputs: Sequence[str], *, demo: bool = False) -> list[int]:
+    def start(
+        self,
+        inputs: Sequence[str],
+        *,
+        demo: bool = False,
+        mode: SearchMode = SearchMode.CASCADE,
+    ) -> list[int]:
         """Queue one scan per input and return their ids. They run one after another.
 
-        An input is a store URL, a profile URL, a seller name or the path of a .csv file.
-        ValueError if an input is empty.
+        An input is a store address, a profile address, a seller name or the path of a .csv
+        file. ValueError if it is empty.
         """
         ...
 
     def pause(self) -> None: ...
 
     def resume(self, scan_ids: Sequence[int] | None = None) -> None:
-        """Continue the paused run, or queue stopped, interrupted or failed scans again."""
+        """Continue the paused run, or queue stopped, interrupted or failed scans again.
+
+        While the engine waits for a blocked site, this makes it try again right away.
+        """
         ...
 
     def stop(self) -> None:
@@ -232,7 +258,10 @@ class ScanController(Protocol):
         ...
 
     def retry_failed(self, scan_id: int) -> int:
-        """Process listings with status ERROR again. Returns how many."""
+        """Search again for listings with status ERROR and for those not searched so far.
+
+        Listings the user has decided on are left alone. Returns how many are queued.
+        """
         ...
 
     def approve(self, listing_id: str, asin: str) -> None:

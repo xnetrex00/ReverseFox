@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 """OpenCLIP image embeddings on GPU or CPU through ONNX Runtime.
 
 The model file is the image encoder of OpenCLIP ViT-B-32 (LAION-400M). ``packaging/export_clip.py`` makes it.
@@ -45,7 +46,7 @@ class Backend(Protocol):
 
 class OnnxBackend:
     def __init__(self, path: Path, device: str) -> None:
-        import onnxruntime as ort
+        import onnxruntime as ort  # type: ignore[import-untyped]
 
         available = ort.get_available_providers()
         gpu = [p for p in ("CUDAExecutionProvider", "DmlExecutionProvider") if p in available]
@@ -56,9 +57,13 @@ class OnnxBackend:
         if "DmlExecutionProvider" in wanted:  # both are required by DirectML
             options.enable_mem_pattern = False
             options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        self._session = ort.InferenceSession(str(path), options, providers=[*wanted, "CPUExecutionProvider"])
+        self._session = ort.InferenceSession(
+            str(path), options, providers=[*wanted, "CPUExecutionProvider"]
+        )
         used = self._session.get_providers()[0]
-        self.device = {"CUDAExecutionProvider": "cuda", "DmlExecutionProvider": "directml"}.get(used, "cpu")
+        self.device = {"CUDAExecutionProvider": "cuda", "DmlExecutionProvider": "directml"}.get(
+            used, "cpu"
+        )
         spec = self._session.get_inputs()[0]
         self._input = spec.name
         self._fixed_batch = spec.shape[0] if isinstance(spec.shape[0], int) else None
@@ -73,13 +78,27 @@ class OnnxBackend:
 
 def _is_out_of_memory(error: BaseException) -> bool:
     text = f"{type(error).__name__} {error}".lower()
-    return any(s in text for s in ("out of memory", "outofmemory", "not enough memory", "887a0005", "8007000e", "failed to allocate", "bad_alloc", "bad allocation"))
+    return any(
+        s in text
+        for s in (
+            "out of memory",
+            "outofmemory",
+            "not enough memory",
+            "887a0005",
+            "8007000e",
+            "failed to allocate",
+            "bad_alloc",
+            "bad allocation",
+        )
+    )
 
 
 class Embedder:
     """Batched embeddings. Halves the batch when GPU memory runs out and finally moves to the CPU."""
 
-    def __init__(self, make_backend: Callable[[str], Backend], device: str = "auto", batch_size: int = 32) -> None:
+    def __init__(
+        self, make_backend: Callable[[str], Backend], device: str = "auto", batch_size: int = 32
+    ) -> None:
         self._make_backend = make_backend
         self._backend = make_backend(device)
         self._batch_size = max(1, batch_size)
@@ -98,7 +117,9 @@ class Embedder:
         start = 0
         while start < len(images):
             chunk = images[start : start + self._batch_size]
-            batch = ((np.stack(chunk).astype(np.float32) / 255 - _MEAN) / _STD).transpose(0, 3, 1, 2)
+            batch = ((np.stack(chunk).astype(np.float32) / 255 - _MEAN) / _STD).transpose(
+                0, 3, 1, 2
+            )
             try:
                 raw = np.asarray(self._backend.encode(batch), np.float32)
             except Exception as error:

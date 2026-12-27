@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 """Turning product titles into comparable facts: tokens, sizes, pack counts, model numbers, variants."""
 
 from __future__ import annotations
@@ -12,11 +13,33 @@ from . import vocab
 from .brands import find_brands
 from .codes import compact
 
-_UMLAUTS = str.maketrans({
-    "ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss", "æ": "ae", "ø": "oe", "×": "x", "✕": "x", "✖": "x",
-    "″": '"', "”": '"', "“": '"', "„": '"', "’": "'", "‘": "'", "´": "'", "`": "'",
-    "–": "-", "—": "-", "‐": "-", "‑": "-", "−": "-", "⌀": " ",
-})
+_UMLAUTS = str.maketrans(
+    {
+        "ä": "ae",
+        "ö": "oe",
+        "ü": "ue",
+        "ß": "ss",
+        "æ": "ae",
+        "ø": "oe",
+        "×": "x",
+        "✕": "x",
+        "✖": "x",
+        "″": '"',
+        "”": '"',
+        "“": '"',
+        "„": '"',
+        "’": "'",
+        "‘": "'",
+        "´": "'",
+        "`": "'",
+        "–": "-",
+        "—": "-",
+        "‐": "-",
+        "‑": "-",
+        "−": "-",
+        "⌀": " ",
+    }
+)
 
 
 def fold(text: object) -> str:
@@ -29,14 +52,48 @@ def fold(text: object) -> str:
 
 # --- measurements ----------------------------------------------------------------------------------
 _UNITS: dict[str, tuple[str, float]] = {}
-for _kind, _table in {
-    "length": {"mm": 1, "millimeter": 1, "cm": 10, "zentimeter": 10, "centimeter": 10, "dm": 100, "m": 1000,
-               "mtr": 1000, "meter": 1000, "metre": 1000, "meters": 1000, "km": 1e6, "ft": 304.8, "feet": 304.8},
+_UNIT_TABLES: dict[str, dict[str, float]] = {
+    "length": {
+        "mm": 1,
+        "millimeter": 1,
+        "cm": 10,
+        "zentimeter": 10,
+        "centimeter": 10,
+        "dm": 100,
+        "m": 1000,
+        "mtr": 1000,
+        "meter": 1000,
+        "metre": 1000,
+        "meters": 1000,
+        "km": 1e6,
+        "ft": 304.8,
+        "feet": 304.8,
+    },
     "inch": {"zoll": 1, "inch": 1, "inches": 1, '"': 1},
-    "mass": {"mg": 0.001, "g": 1, "gr": 1, "gramm": 1, "gram": 1, "kg": 1000, "kilo": 1000, "kilogramm": 1000,
-             "lb": 453.6, "lbs": 453.6, "oz": 28.35},
-    "volume": {"ml": 1, "milliliter": 1, "cl": 10, "dl": 100, "l": 1000, "ltr": 1000, "liter": 1000, "litre": 1000,
-               "liters": 1000},
+    "mass": {
+        "mg": 0.001,
+        "g": 1,
+        "gr": 1,
+        "gramm": 1,
+        "gram": 1,
+        "kg": 1000,
+        "kilo": 1000,
+        "kilogramm": 1000,
+        "lb": 453.6,
+        "lbs": 453.6,
+        "oz": 28.35,
+    },
+    "volume": {
+        "ml": 1,
+        "milliliter": 1,
+        "cl": 10,
+        "dl": 100,
+        "l": 1000,
+        "ltr": 1000,
+        "liter": 1000,
+        "litre": 1000,
+        "liters": 1000,
+    },
     "storage": {"mb": 0.001, "gb": 1, "tb": 1000},
     "power": {"mw": 0.001, "w": 1, "watt": 1, "watts": 1, "kw": 1000},
     "energy": {"wh": 1, "kwh": 1000},
@@ -54,8 +111,19 @@ for _kind, _table in {
     "grammage": {"g/m2": 1, "gsm": 1},
     "denier": {"den": 1},
     "duration": {"h": 1, "std": 1, "stunden": 1, "hours": 1, "min": 1 / 60, "minuten": 1 / 60},
-    "ignored": {"jahre": 1, "jahren": 1, "years": 1, "year": 1, "grad": 1, "°": 1, "°c": 1, "c": 1, "monate": 1},
-}.items():
+    "ignored": {
+        "jahre": 1,
+        "jahren": 1,
+        "years": 1,
+        "year": 1,
+        "grad": 1,
+        "°": 1,
+        "°c": 1,
+        "c": 1,
+        "monate": 1,
+    },
+}
+for _kind, _table in _UNIT_TABLES.items():
     for _name, _factor in _table.items():
         _UNITS[_name] = (_kind, float(_factor))
 
@@ -78,15 +146,25 @@ _PIECES = (
 )
 _PACKS = "pack|packs|packung|packungen|pk|set|sets|sparpack|vorteilspack|vorratspack|multipack|box|karton|pack\\."
 _NOT_UNIT = rf"(?!\s?(?:{_UNIT_ALT})(?![a-z]))(?!\s?x\s?\d)(?![\d.,]*\d)"
-_Q_PACK_ER = re.compile(rf"(?<![\w.,])(\d{{1,4}})\s?-?er(?:[\s-]*({_PACKS}))?(?![a-z0-9])(?!\s?jahre)")
+_Q_PACK_ER = re.compile(
+    rf"(?<![\w.,])(\d{{1,4}})\s?-?er(?:[\s-]*({_PACKS}))?(?![a-z0-9])(?!\s?jahre)"
+)
 _Q_PACK_N = re.compile(rf"(?<![\w.,])(\d{{1,4}})\s?-?(?:{_PACKS})(?![a-z0-9])")
-_Q_PACK_OF = re.compile(rf"(?<![a-z0-9])(?:{_PACKS})\s?(?:of|mit|von|a|zu|=|:)\s?(\d{{1,5}}){_NOT_UNIT}(?![a-z])")
-_Q_PIECES = re.compile(rf"(?<![\w.,])(\d{{1,3}}(?:[.,]\d{{3}})|\d{{1,5}})\s?-?(?:{_PIECES})(?![a-z0-9])")
-_Q_PARTS = re.compile(r"(?<![\w.,])(\d{1,4})\s?-?(?:teilig(?:e[srnm]?)?|tlg|tlg\.|teile|parts)(?![a-z0-9])")
+_Q_PACK_OF = re.compile(
+    rf"(?<![a-z0-9])(?:{_PACKS})\s?(?:of|mit|von|a|zu|=|:)\s?(\d{{1,5}}){_NOT_UNIT}(?![a-z])"
+)
+_Q_PIECES = re.compile(
+    rf"(?<![\w.,])(\d{{1,3}}(?:[.,]\d{{3}})|\d{{1,5}})\s?-?(?:{_PIECES})(?![a-z0-9])"
+)
+_Q_PARTS = re.compile(
+    r"(?<![\w.,])(\d{1,4})\s?-?(?:teilig(?:e[srnm]?)?|tlg|tlg\.|teile|parts)(?![a-z0-9])"
+)
 _Q_PAIRS = re.compile(r"(?<![\w.,])(\d{1,3})\s?-?(?:paar|pairs|pair)(?![a-z0-9])")
-_Q_LABEL = re.compile(rf"(?<![a-z0-9])(?:ve|vpe|anzahl|stueckzahl|inhalt|menge)\s?[:=]?\s?(\d{{1,5}}){_NOT_UNIT}(?![a-z])")
+_Q_LABEL = re.compile(
+    rf"(?<![a-z0-9])(?:ve|vpe|anzahl|stueckzahl|inhalt|menge)\s?[:=]?\s?(\d{{1,5}}){_NOT_UNIT}(?![a-z])"
+)
 _NOT_COUNTED = (
-    r"(?!usb|hdmi|lan|sata|ddr|typ|type|displayport|dp\b|vga|dvi|aux|pcie|m\.2|zoom|optisch|optical|digital|"
+    r"(?![sl](?![a-z])|usb|hdmi|lan|sata|ddr|typ|type|displayport|dp\b|vga|dvi|aux|pcie|m\.2|zoom|optisch|optical|digital|"
     r"vergroesserung|magnification|speed|geschwindigkeit|port|ports|anschluss|anschluesse)"
 )
 _Q_TIMES = re.compile(rf"(?<![\w.,])(\d{{1,3}})(?:x\s?|\sx\s){_NOT_COUNTED}(?=[a-z(])")
@@ -98,8 +176,20 @@ _Q_TRAILING = re.compile(r"(?:[(\[]\s?x\s?(\d{1,3})\s?[)\]]|\sx\s?(\d{1,3})$)")
 _Q_WORDS = re.compile(
     r"(?<![a-z])(doppel|zweier|duo|twin|dreier|triple|trio|vierer|fuenfer|sechser|achter|zehner)[\s-]?(?:pack|packung|set)(?![a-z])"
 )
-_WORD_COUNT = {"doppel": 2, "zweier": 2, "duo": 2, "twin": 2, "dreier": 3, "triple": 3, "trio": 3, "vierer": 4,
-               "fuenfer": 5, "sechser": 6, "achter": 8, "zehner": 10}
+_WORD_COUNT = {
+    "doppel": 2,
+    "zweier": 2,
+    "duo": 2,
+    "twin": 2,
+    "dreier": 3,
+    "triple": 3,
+    "trio": 3,
+    "vierer": 4,
+    "fuenfer": 5,
+    "sechser": 6,
+    "achter": 8,
+    "zehner": 10,
+}
 
 # --- sizes -----------------------------------------------------------------------------------------
 _LETTER_SIZE = r"(?:[2-6]\s?xl|x{0,4}s|x{1,4}l|m|l)"
@@ -111,7 +201,9 @@ _SIZE_BARE = re.compile(r"(?<![a-z0-9-])([2-6]xl|x{1,4}s|x{1,4}l)(?![a-z0-9-])")
 _SIZE_ENCLOSED = re.compile(rf"[(\[,|/]\s?({_LETTER_SIZE})\s?(?=[)\],|/]|$)")
 _SIZE_EU = re.compile(r"(?<![a-z0-9])(?:eu\s?(\d{2}(?:[.,]5)?)|(\d{2}(?:[.,]5)?)\s?eu)(?![a-z0-9])")
 _SIZE_JEANS = re.compile(r"(?<![a-z0-9])w\s?(\d{2})\s?/?\s?l\s?(\d{2})(?![a-z0-9])")
-_SIZE_CAPITAL = re.compile(r"(?:(?<=\s)|(?<=[(\[,|]))(?<!Typ )(?<!Model )[SML](?![\w&+'-]|\.\w)")  # needs the original spelling
+_SIZE_CAPITAL = re.compile(
+    r"(?:(?<=\s)|(?<=[(\[,|]))(?<!Typ )(?<!Model )[SML](?![\w&+'-]|\.\w)"
+)  # needs the original spelling
 _AMOUNT_BEFORE = re.compile(r"(?:^|[\s(x])[\d.,]+\s$")
 _ONE_SIZE = re.compile(r"^(einheitsgroesse|one ?size|onesize|universal|standard|os)$")
 
@@ -135,15 +227,27 @@ _CODE_CLASSES: list[tuple[str, re.Pattern[str]]] = [
     }.items()
 ]
 _CODE_ALIASES = {
-    "typc": "usbc", "typec": "usbc", "fullhd": "1080p", "fhd": "1080p", "uhd": "4k", "2160p": "4k", "qhd": "1440p",
-    "wqhd": "1440p", "mignon": "aa", "microaaa": "aaa",
+    "typc": "usbc",
+    "typec": "usbc",
+    "fullhd": "1080p",
+    "fhd": "1080p",
+    "uhd": "4k",
+    "2160p": "4k",
+    "qhd": "1440p",
+    "wqhd": "1440p",
+    "mignon": "aa",
+    "microaaa": "aaa",
 }
-_IGNORED_CODES = re.compile(r"^(?:\d{1,2}in\d|3d|2d|mp3|mp4|h26[45]|24h|24/7|360|\d+(?:er|fach|stufig|x|te|ter|st|nd|rd|th))$")
+_IGNORED_CODES = re.compile(
+    r"^(?:\d{1,2}in\d|3d|2d|mp3|mp4|h26[45]|24h|24/7|360|\d+(?:er|fach|stufig|x|te|ter|st|nd|rd|th))$"
+)
 _YEAR = re.compile(r"^(?:19[5-9]\d|20[0-4]\d)$")
 _CODE_TOKEN = re.compile(r"[a-z0-9]+(?:[-/.+][a-z0-9]+)*\+?")
 _TOKEN = re.compile(r"[a-z]+(?:'[a-z]+)?|\d+(?:[.,]\d+)?[a-z]*|[a-z]+\d+")
 _WORD = re.compile(r"[a-z0-9]+(?:[.,]\d+)?")
-_COMPAT = re.compile(r"(?<![a-z])(?:fuer|for|passend|kompatibel mit|compatible with|kompatibel|compatible|geeignet fuer)(?![a-z])")
+_COMPAT = re.compile(
+    r"(?<![a-z])(?:fuer|for|passend|kompatibel mit|compatible with|kompatibel|compatible|geeignet fuer)(?![a-z])"
+)
 
 
 def parse_number(text: str) -> float:
@@ -180,13 +284,19 @@ class Facts:
     tokens: tuple[str, ...] = ()
     measures: dict[str, frozenset[float]] = field(default_factory=dict)
     dims: tuple[Dims, ...] = ()
-    counts: frozenset[int] = frozenset()  # plausible totals of units per sale; empty when not stated
+    counts: frozenset[int] = (
+        frozenset()
+    )  # plausible totals of units per sale; empty when not stated
     pairs: int | None = None
     sizes: frozenset[str] = frozenset()
     codes: dict[str, frozenset[str]] = field(default_factory=dict)
     models: frozenset[str] = frozenset()
-    joined: frozenset[str] = frozenset()  # adjacent tokens glued together, to find split model numbers
-    numbers: dict[str, frozenset[str]] = field(default_factory=dict)  # number -> words in front of it
+    joined: frozenset[str] = (
+        frozenset()
+    )  # adjacent tokens glued together, to find split model numbers
+    numbers: dict[str, frozenset[str]] = field(
+        default_factory=dict
+    )  # number -> words in front of it
     target_models: frozenset[str] = frozenset()  # after "für" / "kompatibel mit"
     target_numbers: dict[str, frozenset[str]] = field(default_factory=dict)
     target_tokens: frozenset[str] = frozenset()
@@ -195,8 +305,12 @@ class Facts:
     flavors: frozenset[str] = frozenset()
     axes: dict[str, frozenset[str]] = field(default_factory=dict)
     editions: frozenset[str] = frozenset()
-    brands: frozenset[str] = frozenset()  # known brands of the product itself, not of its target device
-    opening: str = ""  # first word that is no everyday word: Amazon titles usually start with the brand
+    brands: frozenset[str] = (
+        frozenset()
+    )  # known brands of the product itself, not of its target device
+    opening: str = (
+        ""  # first word that is no everyday word: Amazon titles usually start with the brand
+    )
     is_part: bool = False
     is_empty_box: bool = False
     is_bundle: bool = False
@@ -212,7 +326,9 @@ def tokenize(folded: str) -> tuple[str, ...]:
 
 def content_tokens(folded: str) -> list[str]:
     """Tokens that describe the product, without stop words and sales phrases."""
-    return [t for t in _WORD.findall(folded) if t not in vocab.STOPWORDS and t not in vocab.MARKETING]
+    return [
+        t for t in _WORD.findall(folded) if t not in vocab.STOPWORDS and t not in vocab.MARKETING
+    ]
 
 
 class _Masker:
@@ -234,12 +350,16 @@ def _count_totals(multiplier: int, packs: set[int], pieces: set[int]) -> frozens
     if not packs and not pieces:
         return frozenset({multiplier}) if multiplier > 1 else frozenset()
     if packs and pieces:
-        base = {p if p == q else p * q for p in packs for q in pieces} | {max(max(packs), max(pieces))}
+        base = {p if p == q else p * q for p in packs for q in pieces} | {
+            max(max(packs), max(pieces))
+        }
     else:
         base = packs or pieces
     if multiplier <= 1:
         return frozenset(base)
-    return frozenset({b * multiplier for b in base} | ({multiplier} if multiplier in base else set()))
+    return frozenset(
+        {b * multiplier for b in base} | ({multiplier} if multiplier in base else set())
+    )
 
 
 def _numbers_and_models(segment: str) -> tuple[frozenset[str], dict[str, frozenset[str]]]:
@@ -255,7 +375,9 @@ def _numbers_and_models(segment: str) -> tuple[frozenset[str], dict[str, frozens
         if _IGNORED_CODES.match(raw):
             continue
         has_letter = any(c.isalpha() for c in code)
-        if (has_letter and len(code) >= 4) or (code.isdigit() and len(code) >= 5 and "/" not in raw):
+        if (has_letter and len(code) >= 4) or (
+            code.isdigit() and len(code) >= 5 and "/" not in raw
+        ):
             models.add(code)
         elif has_letter:
             numbers.setdefault(code.lower(), set()).add(previous)  # "s21", "x5", "g7"
@@ -283,10 +405,10 @@ def _split_target(text: str) -> tuple[str, str]:
     match = _COMPAT.search(text)
     if not match:
         return text, ""
-    head, tail = text[: match.start()], text[match.end():]
+    head, tail = text[: match.start()], text[match.end() :]
     end = len(tail)
     for delimiter in re.finditer(r"[,;|(\[]|\s-\s", tail):
-        following = tail[delimiter.end():].split()
+        following = tail[delimiter.end() :].split()
         if not following or not any(c.isdigit() for c in following[0]):
             end = delimiter.start()
             break
@@ -340,9 +462,9 @@ def parse(text: str) -> Facts:
     measures: dict[str, set[float]] = {}
     for match in mask.take(_MEASURE):
         kind, factor = _UNITS[match.group(2)]
-        value = parse_number(match.group(1)) * factor
-        if kind != "ignored" and not (kind == "kelvin" and value < 1000):
-            measures.setdefault(kind, set()).add(round(value, 4))
+        amount = parse_number(match.group(1)) * factor
+        if kind != "ignored" and not (kind == "kelvin" and amount < 1000):
+            measures.setdefault(kind, set()).add(round(amount, 4))
 
     for pattern in (_SIZE_BARE, _SIZE_ENCLOSED):
         for match in mask.take(pattern):
@@ -361,8 +483,14 @@ def parse(text: str) -> Facts:
     main_words = _WORD.findall(main)
     target_words = [t for t in _WORD.findall(target) if t not in vocab.STOPWORDS]
     editions = {
-        w for i, w in enumerate(main_words)
-        if w in vocab.EDITIONS and not (w == "pro" and i + 1 < len(main_words) and main_words[i + 1] in {"stueck", "person", "tag", "set", "packung"})
+        w
+        for i, w in enumerate(main_words)
+        if w in vocab.EDITIONS
+        and not (
+            w == "pro"
+            and i + 1 < len(main_words)
+            and main_words[i + 1] in {"stueck", "person", "tag", "set", "packung"}
+        )
     } | (pairs_of_words & {"digitaledition", "discedition"})
     axes = {}
     for axis, table in vocab.AXES.items():
@@ -396,15 +524,26 @@ def parse(text: str) -> Facts:
         editions=frozenset(editions),
         brands=find_brands(head),
         opening=head[0] if head and _could_be_brand(head[0]) else "",
-        is_part=bool(main_words) and any(w.startswith("ersatz") or w in {"spare", "replacement"} for w in main_words),
-        is_empty_box=bool(words & vocab.EMPTY_BOX) or bool(re.search(r"\b(nur|leere?) (ovp|karton|verpackung|box)\b", folded)),
+        is_part=bool(main_words)
+        and any(w.startswith("ersatz") or w in {"spare", "replacement"} for w in main_words),
+        is_empty_box=bool(words & vocab.EMPTY_BOX)
+        or bool(re.search(r"\b(nur|leere?) (ovp|karton|verpackung|box)\b", folded)),
         is_bundle=bool(words & vocab.BUNDLE_MARKERS) or " + " in folded,
     )
 
 
 def _could_be_brand(word: str) -> bool:
-    known = (vocab.SYNONYMS, vocab.COLORS, vocab.MATERIALS, vocab.FLAVORS, vocab.GENERIC, vocab.MARKETING, vocab.STOPWORDS,
-             vocab.EDITIONS, vocab.PART_MARKERS)
+    known = (
+        vocab.SYNONYMS,
+        vocab.COLORS,
+        vocab.MATERIALS,
+        vocab.FLAVORS,
+        vocab.GENERIC,
+        vocab.MARKETING,
+        vocab.STOPWORDS,
+        vocab.EDITIONS,
+        vocab.PART_MARKERS,
+    )
     return len(word) >= 3 and word.isalpha() and not any(word in table for table in known)
 
 
