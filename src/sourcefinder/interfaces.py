@@ -1,0 +1,298 @@
+"""Interfaces between the parts of the app, and the errors that cross them."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Callable, Sequence
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+from .config import AppConfig
+from .models import (
+    Candidate,
+    DataPolicy,
+    ExportFormat,
+    ExportReport,
+    Listing,
+    MatchJob,
+    MatchResult,
+    Partition,
+    ProviderStatus,
+    ResultQuery,
+    ResultRow,
+    ReviewItem,
+    ScanProgress,
+    ScanSummary,
+    Usage,
+)
+
+# --------------------------------------------------------------------------- errors
+
+
+class ProviderError(Exception):
+    """Base of everything a provider may raise. The message is shown to the user."""
+
+
+class RateLimited(ProviderError):
+    """Too many requests, or tokens are refilling. The engine waits and repeats the call."""
+
+    def __init__(self, retry_after: float, message: str = "") -> None:
+        super().__init__(message or f"Rate limited, retry in {retry_after:.0f} s")
+        self.retry_after = max(0.0, float(retry_after))
+
+
+class AuthError(ProviderError):
+    """Credentials are missing rights, wrong or expired. The user has to act."""
+
+
+class QuotaExceeded(ProviderError):
+    """A daily or paid quota is used up. With ``resets_at`` the engine waits for it."""
+
+    def __init__(self, message: str = "Quota used up", resets_at: datetime | None = None) -> None:
+        super().__init__(message)
+        self.resets_at = resets_at
+
+
+class ProviderUnavailable(ProviderError):
+    """Network failure, timeout or 5xx. The engine retries with backoff."""
+
+
+class InvalidResponse(ProviderError):
+    """The provider answered with something that cannot be read."""
+
+
+class NotConfigured(ProviderError):
+    """Required credentials or settings are absent."""
+
+
+class SellerNotFound(ProviderError):
+    """The input does not lead to an existing eBay seller."""
+
+
+# --------------------------------------------------------------------------- providers
+
+CAP_IDENTIFIER = "identifier"
+CAP_KEYWORD = "keyword"
+CAP_IMAGE = "image"
+
+
+@runtime_checkable
+class ListingProvider(Protocol):
+    """Delivers the active listings of one seller.
+
+    One instance serves one scan. It is created and used on the engine's event loop.
+    Providers pace themselves for short waits and raise ``RateLimited`` for longer ones.
+    They do not retry: the engine owns retry, backoff and user limits.
+    """
+
+    name: str
+    #: How many listings ``enrich`` accepts in one call.
+    enrich_batch_size: int
+
+    async def resolve_seller(self, text: str) -> str:
+        """Turn user input into the reference that ``discover`` needs.
+
+        eBay: the user name. CSV: the absolute path. The engine stores it for resuming.
+        """
+        ...
+
+    def discover(
+        self, seller: str, resume: Sequence[Partition] = ()
+    ) -> AsyncIterator[tuple[list[Listing], Partition]]:
+        """Yield pages of listings with the state of their partition after that page.
+
+        The engine stores a page and its partition in one transaction. After a restart it
+        passes every stored partition as ``resume``; skip COMPLETE, TRUNCATED and SPLIT ones
+        and continue PENDING and FAILED ones from ``cursor``. ``([], partition)`` announces
+        a partition or a status change without listings. If the call raises, the engine
+        calls ``discover`` again with the partitions stored so far.
+        """
+        ...
+
+    async def enrich(self, listings: Sequence[Listing]) -> list[Listing]:
+        """Add identifiers and attributes. Same length and order as the input.
+
+        A listing without details (ended, not found) comes back unchanged.
+        """
+        ...
+
+    def usage(self) -> Usage: ...
+
+    def policy(self) -> DataPolicy: ...
+
+    async def aclose(self) -> None: ...
+
+
+@runtime_checkable
+class CandidateProvider(Protocol):
+    """Finds Amazon.de products. Only the methods named in ``capabilities`` are called."""
+
+    name: str
+    capabilities: frozenset[str]
+    #: How many codes ``by_identifiers`` accepts in one call.
+    identifier_batch_size: int
+
+    async def by_identifiers(self, codes: Sequence[str]) -> list[Candidate]:
+        """Look up GTINs of several listings at once. Codes come as 14 digits.
+
+        The engine assigns candidates to listings through ``Candidate.gtins``.
+        """
+        ...
+
+    async def by_keywords(self, query: str, limit: int = 10) -> list[Candidate]: ...
+
+    async def by_image(self, image_url: str) -> list[Candidate]: ...
+
+    def usage(self) -> Usage: ...
+
+    def policy(self) -> DataPolicy: ...
+
+    async def aclose(self) -> None: ...
+
+
+@runtime_checkable
+class ImageFetcher(Protocol):
+    """Delivers image bytes. Demo mode swaps in one that needs no network."""
+
+    async def fetch(self, url: str) -> bytes | None:
+        """Return the image, or None if it is missing, too large or not an image."""
+        ...
+
+    async def aclose(self) -> None: ...
+
+
+# --------------------------------------------------------------------------- matching
+
+
+@runtime_checkable
+class Matcher(Protocol):
+    #: Changes whenever scoring changes, so the engine does not reuse outdated results.
+    version: str
+
+    def identifiers(self, listing: Listing) -> list[str]:
+        """The listing's trustworthy GTINs as 14 digits (see ``identifiers.normalize_gtin``).
+
+        Only these are looked up, so junk such as "Nicht zutreffend" costs nothing.
+        """
+        ...
+
+    def queries(self, listing: Listing) -> list[str]:
+        """Amazon search queries, best first. The engine stops as soon as one succeeds."""
+        ...
+
+    def prefilter(self, listing: Listing, candidates: Sequence[Candidate]) -> list[Candidate]:
+        """Drop clearly incompatible candidates with cheap checks, best first."""
+        ...
+
+    async def prepare(self, listing: Listing, candidates: Sequence[Candidate]) -> Any:
+        """Download and decode images on the engine's loop. Never raises for a bad image."""
+        ...
+
+    def match_batch(self, jobs: Sequence[MatchJob]) -> list[MatchResult]:
+        """Decide a batch, same order as ``jobs``. Called from one worker thread.
+
+        Each job carries every candidate collected so far for its listing, so ambiguous
+        variants can be compared with each other.
+        """
+        ...
+
+    def close(self) -> None: ...
+
+
+# --------------------------------------------------------------------------- app control
+
+ProgressCallback = Callable[[ScanProgress], None]
+
+
+@runtime_checkable
+class ScanController(Protocol):
+    """What the UI uses. Every method is synchronous and may be called from any thread.
+
+    Commands post to the engine thread, return at once and report through ``subscribe``.
+    Queries read the database. ``scan_ids=None`` means every scan except demo scans.
+    """
+
+    # commands
+    def start(self, inputs: Sequence[str], *, demo: bool = False) -> list[int]:
+        """Queue one scan per input and return their ids. They run one after another.
+
+        An input is a store URL, a profile URL, a seller name or the path of a .csv file.
+        ValueError if an input is empty.
+        """
+        ...
+
+    def pause(self) -> None: ...
+
+    def resume(self, scan_ids: Sequence[int] | None = None) -> None:
+        """Continue the paused run, or queue stopped, interrupted or failed scans again."""
+        ...
+
+    def stop(self) -> None:
+        """End the running scan and drop queued ones. Progress stays; resume works later."""
+        ...
+
+    def retry_failed(self, scan_id: int) -> int:
+        """Process listings with status ERROR again. Returns how many."""
+        ...
+
+    def approve(self, listing_id: str, asin: str) -> None:
+        """Mark one of the result's candidates as correct. ValueError for any other ASIN."""
+        ...
+
+    def reject(self, listing_id: str, asin: str) -> None: ...
+
+    def clear_decision(self, listing_id: str) -> None: ...
+
+    def remove(self, scan_id: int) -> None:
+        """Delete a scan that is not active. ValueError if it is."""
+        ...
+
+    def apply_config(self, config: AppConfig) -> None:
+        """Use new settings from the next scan or resume on."""
+        ...
+
+    # queries
+    def scans(self) -> list[ScanSummary]: ...
+
+    def progress(self, scan_ids: Sequence[int] | None = None) -> ScanProgress | None:
+        """Counts added up over the scans; ``unique_links`` is deduplicated across them."""
+        ...
+
+    def partitions(self, scan_id: int) -> list[Partition]: ...
+
+    def results(self, query: ResultQuery, offset: int = 0, limit: int = 200) -> list[ResultRow]: ...
+
+    def result_count(self, query: ResultQuery) -> int: ...
+
+    def detail(self, scan_id: int, listing_id: str) -> ReviewItem | None: ...
+
+    def links(self, scan_ids: Sequence[int] | None = None) -> list[str]:
+        """Canonical, unique links of exact and approved matches, in the order found."""
+        ...
+
+    def export(
+        self,
+        path: str | Path,
+        fmt: ExportFormat = ExportFormat.CSV,
+        header: bool = False,
+        scan_ids: Sequence[int] | None = None,
+    ) -> ExportReport: ...
+
+    def usage(self) -> list[Usage]:
+        """Consumption per provider: today's requests and tokens, and what is left."""
+        ...
+
+    def provider_status(self) -> list[ProviderStatus]: ...
+
+    # events
+    def subscribe(self, callback: ProgressCallback) -> Callable[[], None]:
+        """Get the active scan's progress, at most 5 times a second plus state changes.
+
+        Returns the unsubscribe function. The callback runs on the engine thread: hand the
+        value to Qt through a signal.
+        """
+        ...
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        """Checkpoint and stop the engine. Call it when the window closes."""
+        ...

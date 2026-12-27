@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sourcefinder"
+version = "0.1.0"
+description = "Find the Amazon.de products behind an eBay.de store and export their links"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "httpx>=0.28",
+    "imagehash>=4.3",
+    "keyring>=25",
+    "numpy>=2",
+    "opencv-python-headless>=4.10",
+    "pillow>=11",
+    "platformdirs>=4",
+    "pyside6-essentials>=6.8",
+    "rapidfuzz>=3.10",
+]
+
+# The app runs without any of the extras, with fewer automatic matches.
+[project.optional-dependencies]
+onnx = [
+    "onnxruntime-directml>=1.20; sys_platform == 'win32'",
+    "onnxruntime>=1.20; sys_platform != 'win32'",
+]
+torch = ["torch>=2.5", "open-clip-torch>=2.30"]
+ocr = ["rapidocr>=2"]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff", "mypy"]
+
+[project.scripts]
+sourcefinder = "sourcefinder.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sourcefinder"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "--import-mode=importlib -m 'not load'"
+markers = ["load: synthetic load tests, run with -m load"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]
