@@ -1,0 +1,771 @@
+"""All reads and writes of the app's database.
+
+Synchronous and thread-safe. Writes share one connection behind a lock; every reading thread
+gets its own connection, so the UI can page through results while the engine writes (WAL).
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+from ..identifiers import amazon_url, normalize_asin
+from ..models import (
+    Candidate,
+    Decision,
+    Issue,
+    Listing,
+    MatchResult,
+    MatchStatus,
+    Partition,
+    PartitionStatus,
+    ResultQuery,
+    ResultRow,
+    ResultView,
+    ReviewItem,
+    ScanState,
+    Source,
+    Usage,
+)
+from . import codec
+from .schema import migrate
+
+#: SQLite allows more, but short statements keep the statement cache useful.
+_CHUNK = 500
+#: Stored in a rejection that means "nothing fits" instead of "not this product".
+_ANY_ASIN = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ScanRecord:
+    id: int
+    source: Source
+    demo: bool
+    input_text: str
+    seller_ref: str | None
+    label: str
+    state: ScanState
+    message: str
+    issue: Issue | None
+    discovery_done: bool
+    coverage_complete: bool | None
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class Counts:
+    discovered: int = 0
+    scanned: int = 0
+    exact: int = 0
+    review: int = 0
+    errors: int = 0
+    #: Rows that go into the export, before deduplication.
+    links: int = 0
+    unique_links: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class PendingListing:
+    row: int
+    listing: Listing
+    fingerprint: str
+
+
+@dataclass(frozen=True, slots=True)
+class FinishedListing:
+    """A result to be stored. ``listing`` is set if enriching changed it."""
+
+    row: int
+    listing_id: str
+    fingerprint: str
+    result: MatchResult
+    listing: Listing | None = None
+    #: When the match was made. Reused results keep their original time.
+    matched_at: float | None = None
+
+
+def _marks(values: Sequence[Any]) -> str:
+    return ",".join("?" * len(values))
+
+
+def _chunks[T](values: Sequence[T], size: int = _CHUNK) -> Iterator[Sequence[T]]:
+    for start in range(0, len(values), size):
+        yield values[start : start + size]
+
+
+class Store:
+    def __init__(self, path: str | Path) -> None:
+        self.path = str(path)
+        self._lock = threading.RLock()
+        self._local = threading.local()
+        self._readers: list[sqlite3.Connection] = []
+        self._closed = False
+        self._db = self._connect()
+        self._db.execute("PRAGMA journal_mode = WAL")
+        self._db.execute("PRAGMA synchronous = NORMAL")
+        self._db.execute("PRAGMA foreign_keys = ON")
+        migrate(self._db)
+
+    def _connect(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=30, isolation_level=None, check_same_thread=False)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA temp_store = MEMORY")
+        db.execute("PRAGMA cache_size = -16000")
+        return db
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        """One transaction: everything inside is stored, or nothing."""
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._db
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+            self._db.execute("COMMIT")
+
+    @property
+    def _read(self) -> sqlite3.Connection:
+        db: sqlite3.Connection | None = getattr(self._local, "db", None)
+        if db is None:
+            db = self._connect()
+            db.execute("PRAGMA query_only = ON")
+            self._local.db = db
+            with self._lock:
+                self._readers.append(db)
+        return db
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for db in self._readers:
+                db.close()
+            self._db.execute("PRAGMA optimize")
+            self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self._db.close()
+
+    # ----------------------------------------------------------------- scans
+
+    def create_scan(self, source: Source, input_text: str, label: str) -> int:
+        now = time.time()
+        with self._write() as db:
+            cursor = db.execute(
+                "INSERT INTO scans (source, demo, input_text, label, state, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (source, source is Source.DEMO, input_text, label, ScanState.QUEUED, now, now),
+            )
+        assert cursor.lastrowid is not None
+        return cursor.lastrowid
+
+    def update_scan(self, scan_id: int, **fields: Any) -> None:
+        """Set columns of a scan, for example ``state=ScanState.PAUSED``."""
+        names = ", ".join(f"{name} = ?" for name in fields)
+        with self._write() as db:
+            db.execute(
+                f"UPDATE scans SET {names}, updated_at = ? WHERE id = ?",
+                (*fields.values(), time.time(), scan_id),
+            )
+
+    def scan(self, scan_id: int) -> ScanRecord:
+        row = self._read.execute("SELECT * FROM scans WHERE id = ?", (scan_id,)).fetchone()
+        if row is None:
+            raise KeyError(scan_id)
+        return self._scan_record(row)
+
+    def scans(self) -> list[ScanRecord]:
+        rows = self._read.execute("SELECT * FROM scans ORDER BY id DESC")
+        return [self._scan_record(r) for r in rows]
+
+    @staticmethod
+    def _scan_record(r: sqlite3.Row) -> ScanRecord:
+        coverage = r["coverage_complete"]
+        return ScanRecord(
+            id=r["id"],
+            source=Source(r["source"]),
+            demo=bool(r["demo"]),
+            input_text=r["input_text"],
+            seller_ref=r["seller_ref"],
+            label=r["label"],
+            state=ScanState(r["state"]),
+            message=r["message"],
+            issue=Issue(r["issue"]) if r["issue"] else None,
+            discovery_done=bool(r["discovery_done"]),
+            coverage_complete=None if coverage is None else bool(coverage),
+            created_at=datetime.fromtimestamp(r["created_at"], UTC),
+            updated_at=datetime.fromtimestamp(r["updated_at"], UTC),
+        )
+
+    def delete_scan(self, scan_id: int) -> None:
+        with self._write() as db:
+            db.execute("DELETE FROM scans WHERE id = ?", (scan_id,))
+
+    def mark_interrupted(self) -> list[int]:
+        """Call once at start: scans that were active when the app died become resumable."""
+        active = [s.value for s in ScanState if s.is_active]
+        with self._write() as db:
+            rows = db.execute(
+                f"SELECT id FROM scans WHERE state IN ({_marks(active)})", active
+            ).fetchall()
+            db.executemany(
+                "UPDATE scans SET state = ?, issue = NULL, message = ? WHERE id = ?",
+                [
+                    (ScanState.INTERRUPTED, "SourceFinder was closed during this scan.", r["id"])
+                    for r in rows
+                ],
+            )
+        return [r["id"] for r in rows]
+
+    # ----------------------------------------------------------------- discovery
+
+    def save_page(
+        self,
+        scan_id: int,
+        listings: Iterable[Listing],
+        partition: Partition,
+        max_age: int | None = None,
+    ) -> int:
+        """Store a page and its partition state together. Returns how many listings are new."""
+        expires = None if max_age is None else time.time() + max_age
+        with self._write() as db:
+            before = db.total_changes
+            db.executemany(
+                "INSERT OR IGNORE INTO listings"
+                " (scan_id, listing_id, title, url, payload, fingerprint, expires_at)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (
+                    (
+                        scan_id,
+                        x.listing_id,
+                        x.title,
+                        x.url,
+                        codec.dump_listing(x),
+                        codec.fingerprint(x),
+                        expires,
+                    )
+                    for x in listings
+                ),
+            )
+            added = db.total_changes - before
+            db.execute(
+                "INSERT INTO partitions"
+                " (scan_id, key, status, expected, retrieved, cursor, parent, detail)"
+                " VALUES (?,?,?,?,?,?,?,?)"
+                " ON CONFLICT (scan_id, key) DO UPDATE SET status = excluded.status,"
+                " expected = excluded.expected, retrieved = excluded.retrieved,"
+                " cursor = excluded.cursor, parent = excluded.parent, detail = excluded.detail",
+                (
+                    scan_id,
+                    partition.key,
+                    partition.status,
+                    partition.expected,
+                    partition.retrieved,
+                    partition.cursor,
+                    partition.parent,
+                    partition.detail,
+                ),
+            )
+        return added
+
+    def partitions(self, scan_id: int) -> list[Partition]:
+        rows = self._read.execute(
+            "SELECT * FROM partitions WHERE scan_id = ? ORDER BY rowid", (scan_id,)
+        )
+        return [
+            Partition(
+                key=r["key"],
+                status=PartitionStatus(r["status"]),
+                expected=r["expected"],
+                retrieved=r["retrieved"],
+                cursor=r["cursor"],
+                parent=r["parent"],
+                detail=r["detail"],
+            )
+            for r in rows
+        ]
+
+    # ----------------------------------------------------------------- work queue
+
+    def pending(self, scan_id: int, after_row: int, limit: int) -> list[PendingListing]:
+        """Next unprocessed listings, in the order they were found."""
+        rows = self._read.execute(
+            "SELECT id, payload, fingerprint FROM listings"
+            " WHERE scan_id = ? AND done = 0 AND id > ? ORDER BY id LIMIT ?",
+            (scan_id, after_row, limit),
+        )
+        return [
+            PendingListing(r["id"], codec.load_listing(r["payload"]), r["fingerprint"])
+            for r in rows
+        ]
+
+    def reusable(
+        self,
+        items: Sequence[PendingListing],
+        source: Source,
+        matcher_version: str,
+        matched_after: float,
+        no_match_after: float,
+    ) -> dict[int, FinishedListing]:
+        """Finished results of earlier scans for unchanged listings, by listing row."""
+        found: dict[int, FinishedListing] = {}
+        for item in items:
+            r = self._read.execute(
+                "SELECT m.* FROM matches m"
+                " JOIN listings l ON l.id = m.listing_row JOIN scans s ON s.id = m.scan_id"
+                " WHERE m.listing_id = ? AND l.fingerprint = ? AND m.matcher_version = ?"
+                " AND s.source = ? AND m.status != 'error'"
+                " AND m.matched_at > CASE m.status WHEN 'not_found' THEN ? ELSE ? END"
+                " ORDER BY m.matched_at DESC LIMIT 1",
+                (
+                    item.listing.listing_id,
+                    item.fingerprint,
+                    matcher_version,
+                    source,
+                    no_match_after,
+                    matched_after,
+                ),
+            ).fetchone()
+            if r is not None:
+                found[item.row] = FinishedListing(
+                    row=item.row,
+                    listing_id=r["listing_id"],
+                    fingerprint=item.fingerprint,
+                    result=codec.load_result(
+                        r["listing_id"], r["status"], r["confidence"], r["error"], r["result"]
+                    ),
+                    matched_at=r["matched_at"],
+                )
+        return found
+
+    def save_results(
+        self, scan_id: int, finished: Sequence[FinishedListing], matcher_version: str
+    ) -> None:
+        now = time.time()
+        with self._write() as db:
+            decisions = self._decisions(db, [f.listing_id for f in finished])
+            for f in finished:
+                asin, title, decision, link = _effective(
+                    f.result, decisions.get(f.listing_id, ()), f.fingerprint
+                )
+                db.execute(
+                    "INSERT INTO matches (listing_row, scan_id, listing_id, status, confidence,"
+                    " asin, amazon_title, result, error, decision, link_asin, matcher_version,"
+                    " matched_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                    " ON CONFLICT (listing_row) DO UPDATE SET status = excluded.status,"
+                    " confidence = excluded.confidence, asin = excluded.asin,"
+                    " amazon_title = excluded.amazon_title, result = excluded.result,"
+                    " error = excluded.error, decision = excluded.decision,"
+                    " link_asin = excluded.link_asin, matcher_version = excluded.matcher_version,"
+                    " matched_at = excluded.matched_at",
+                    (
+                        f.row,
+                        scan_id,
+                        f.listing_id,
+                        f.result.status,
+                        f.result.confidence,
+                        asin,
+                        title,
+                        codec.dump_result(f.result),
+                        f.result.error,
+                        decision,
+                        link,
+                        matcher_version,
+                        f.matched_at or now,
+                    ),
+                )
+                if f.result.status is not MatchStatus.EXACT:
+                    payload = None if f.listing is None else codec.dump_listing(f.listing)
+                    db.execute(
+                        "UPDATE listings SET done = 1, payload = COALESCE(?, payload) WHERE id = ?",
+                        (payload, f.row),
+                    )
+                else:
+                    # Settled: images, description and attributes have served their purpose.
+                    db.execute(
+                        "UPDATE listings SET done = 1, payload = '{}', expires_at = NULL"
+                        " WHERE id = ?",
+                        (f.row,),
+                    )
+
+    def requeue_errors(self, scan_id: int) -> int:
+        with self._write() as db:
+            count = db.execute(
+                "UPDATE listings SET done = 0 WHERE id IN"
+                " (SELECT listing_row FROM matches WHERE scan_id = ? AND status = 'error')",
+                (scan_id,),
+            ).rowcount
+            db.execute("DELETE FROM matches WHERE scan_id = ? AND status = 'error'", (scan_id,))
+        return count
+
+    # ----------------------------------------------------------------- candidate cache
+
+    def save_candidates(
+        self,
+        provider: str,
+        kind: str,
+        found: Mapping[str, Sequence[Candidate]],
+        max_age: float,
+        empty_max_age: float,
+    ) -> None:
+        """Remember what a lookup returned, including that it returned nothing."""
+        now = time.time()
+        with self._write() as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO candidates VALUES (?,?,?,?)",
+                (
+                    (provider, c.asin, codec.dump_candidate(c), now + max_age)
+                    for candidates in found.values()
+                    for c in candidates
+                ),
+            )
+            db.executemany(
+                "INSERT OR REPLACE INTO lookups VALUES (?,?,?,?,?)",
+                (
+                    (
+                        provider,
+                        kind,
+                        key,
+                        json.dumps([c.asin for c in candidates]),
+                        now + (max_age if candidates else min(max_age, empty_max_age)),
+                    )
+                    for key, candidates in found.items()
+                ),
+            )
+
+    def cached_candidates(
+        self, provider: str, kind: str, keys: Sequence[str]
+    ) -> dict[str, list[Candidate]]:
+        """Earlier answers by key. Keys without a valid entry are missing in the result."""
+        now = time.time()
+        lookups: dict[str, list[str]] = {}
+        for chunk in _chunks(keys):
+            for r in self._read.execute(
+                "SELECT key, asins FROM lookups WHERE provider = ? AND kind = ?"
+                f" AND key IN ({_marks(chunk)}) AND expires_at > ?",
+                (provider, kind, *chunk, now),
+            ):
+                lookups[r["key"]] = json.loads(r["asins"])
+        asins = sorted({a for values in lookups.values() for a in values})
+        payloads: dict[str, Candidate] = {}
+        for chunk in _chunks(asins):
+            for r in self._read.execute(
+                "SELECT asin, payload FROM candidates WHERE provider = ?"
+                f" AND asin IN ({_marks(chunk)}) AND expires_at > ?",
+                (provider, *chunk, now),
+            ):
+                payloads[r["asin"]] = codec.load_candidate(r["payload"])
+        return {
+            key: [payloads[a] for a in values]
+            for key, values in lookups.items()
+            if all(a in payloads for a in values)
+        }
+
+    def purge_expired(self) -> None:
+        """Drop provider data that has reached the end of its permitted storage time.
+
+        Listings keep what identifies the result (id, title, link); details go.
+        """
+        now = time.time()
+        with self._write() as db:
+            db.execute("DELETE FROM candidates WHERE expires_at <= ?", (now,))
+            db.execute("DELETE FROM lookups WHERE expires_at <= ?", (now,))
+            db.execute(
+                "UPDATE listings SET payload = '{}', expires_at = NULL"
+                " WHERE done = 1 AND expires_at <= ?",
+                (now,),
+            )
+
+    # ----------------------------------------------------------------- decisions
+
+    @staticmethod
+    def _decisions(
+        db: sqlite3.Connection, listing_ids: Sequence[str]
+    ) -> dict[str, list[sqlite3.Row]]:
+        found: dict[str, list[sqlite3.Row]] = {}
+        for chunk in _chunks(listing_ids):
+            for r in db.execute(
+                f"SELECT * FROM decisions WHERE listing_id IN ({_marks(chunk)})", chunk
+            ):
+                found.setdefault(r["listing_id"], []).append(r)
+        return found
+
+    def decide(self, listing_id: str, asin: str, decision: Decision) -> None:
+        """Record the user's choice and apply it to the listing's results in every scan."""
+        asin = normalize_asin(asin) or ""
+        with self._write() as db:
+            matches = self._matches_of(db, listing_id)
+            known = {
+                c.asin: c.title
+                for m in matches
+                for c in (self._result(m).candidate, *self._result(m).alternatives)
+                if c is not None
+            }
+            if asin not in known:
+                raise ValueError("This product is not one of the candidates of the listing.")
+            self._record(db, matches[-1], asin, decision, known[asin])
+
+    def assign(self, listing_id: str, asin: str) -> None:
+        """Approve a product that the user found without the app's help."""
+        with self._write() as db:
+            self._record(db, self._last_match(db, listing_id), asin, Decision.APPROVED, None)
+
+    def skip(self, listing_id: str) -> None:
+        with self._write() as db:
+            self._record(db, self._last_match(db, listing_id), _ANY_ASIN, Decision.REJECTED, None)
+
+    def _last_match(self, db: sqlite3.Connection, listing_id: str) -> sqlite3.Row:
+        if not (matches := self._matches_of(db, listing_id)):
+            raise ValueError("This listing has no result yet.")
+        return matches[-1]
+
+    def _record(
+        self,
+        db: sqlite3.Connection,
+        match: sqlite3.Row,
+        asin: str,
+        decision: Decision,
+        title: str | None,
+    ) -> None:
+        listing_id = match["listing_id"]
+        # One approval at a time, and a new choice replaces an earlier "nothing fits".
+        db.execute(
+            "DELETE FROM decisions WHERE listing_id = ? AND (asin = ? OR decision = ?)",
+            (listing_id, _ANY_ASIN, Decision.APPROVED),
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO decisions VALUES (?,?,?,?,?,?)",
+            (listing_id, asin, decision, title, match["fingerprint"], time.time()),
+        )
+        self._apply_decisions(db, listing_id)
+
+    def clear_decision(self, listing_id: str) -> None:
+        with self._write() as db:
+            db.execute("DELETE FROM decisions WHERE listing_id = ?", (listing_id,))
+            self._apply_decisions(db, listing_id)
+
+    @staticmethod
+    def _matches_of(db: sqlite3.Connection, listing_id: str) -> list[sqlite3.Row]:
+        return db.execute(
+            "SELECT m.*, l.fingerprint FROM matches m JOIN listings l ON l.id = m.listing_row"
+            " WHERE m.listing_id = ? ORDER BY m.id",
+            (listing_id,),
+        ).fetchall()
+
+    @staticmethod
+    def _result(r: sqlite3.Row) -> MatchResult:
+        return codec.load_result(
+            r["listing_id"], r["status"], r["confidence"], r["error"], r["result"]
+        )
+
+    def _apply_decisions(self, db: sqlite3.Connection, listing_id: str) -> None:
+        decisions = self._decisions(db, [listing_id]).get(listing_id, ())
+        for m in self._matches_of(db, listing_id):
+            asin, title, decision, link = _effective(self._result(m), decisions, m["fingerprint"])
+            db.execute(
+                "UPDATE matches SET asin = ?, amazon_title = ?, decision = ?, link_asin = ?"
+                " WHERE id = ?",
+                (asin, title, decision, link, m["id"]),
+            )
+
+    # ----------------------------------------------------------------- results
+
+    def _scope(self, scan_ids: Sequence[int] | None) -> tuple[str, list[int]]:
+        """SQL condition on ``m.scan_id``. None means every scan except demo scans."""
+        if scan_ids is None:
+            scan_ids = [r["id"] for r in self._read.execute("SELECT id FROM scans WHERE demo = 0")]
+        return f"m.scan_id IN ({_marks(scan_ids)})", list(scan_ids)
+
+    def _where(self, query: ResultQuery) -> tuple[str, list[Any]]:
+        where, params = self._scope(query.scan_ids)
+        values: list[Any] = list(params)
+        match query.view:
+            case ResultView.LINKS:
+                where += " AND m.link_asin IS NOT NULL"
+            case ResultView.REVIEW:
+                where += " AND m.status = 'review' AND m.decision = 'none'"
+            case ResultView.OPEN:
+                where += " AND m.status IN ('review', 'not_found') AND m.decision = 'none'"
+            case ResultView.NOT_FOUND:
+                where += " AND m.status = 'not_found'"
+            case ResultView.ERROR:
+                where += " AND m.status = 'error'"
+        if text := query.text.strip():
+            escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            where += (
+                " AND (l.title LIKE ? ESCAPE '\\' OR m.amazon_title LIKE ? ESCAPE '\\'"
+                " OR m.asin LIKE ? ESCAPE '\\')"
+            )
+            values += [f"%{escaped}%"] * 3
+        return where, values
+
+    def results(self, query: ResultQuery, offset: int, limit: int) -> list[ResultRow]:
+        where, values = self._where(query)
+        direction = "DESC" if query.descending else "ASC"
+        order = (
+            f"m.confidence {direction}, m.id"
+            if query.sort == "confidence"
+            else (f"m.id {direction}")
+        )
+        rows = self._read.execute(
+            "SELECT m.*, l.title, l.url FROM matches m JOIN listings l ON l.id = m.listing_row"
+            f" WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
+            (*values, limit, offset),
+        )
+        return [self._result_row(r) for r in rows]
+
+    def result_count(self, query: ResultQuery) -> int:
+        where, values = self._where(query)
+        join = " JOIN listings l ON l.id = m.listing_row" if query.text.strip() else ""
+        sql = f"SELECT COUNT(*) FROM matches m{join} WHERE {where}"
+        count: int = self._read.execute(sql, values).fetchone()[0]
+        return count
+
+    @staticmethod
+    def _result_row(r: sqlite3.Row) -> ResultRow:
+        return ResultRow(
+            row_id=r["id"],
+            scan_id=r["scan_id"],
+            listing_id=r["listing_id"],
+            ebay_title=r["title"],
+            ebay_url=r["url"],
+            asin=r["asin"],
+            amazon_title=r["amazon_title"],
+            amazon_url=amazon_url(r["asin"]) if r["asin"] else None,
+            confidence=r["confidence"],
+            status=MatchStatus(r["status"]),
+            decision=Decision(r["decision"]),
+            error=r["error"],
+        )
+
+    def detail(self, scan_id: int, listing_id: str) -> ReviewItem | None:
+        r = self._read.execute(
+            "SELECT m.*, l.title, l.url, l.payload FROM listings l"
+            " JOIN matches m ON m.listing_row = l.id WHERE l.scan_id = ? AND l.listing_id = ?",
+            (scan_id, listing_id),
+        ).fetchone()
+        if r is None:
+            return None
+        return ReviewItem(
+            row=self._result_row(r),
+            listing=replace(
+                codec.load_listing(r["payload"]),
+                listing_id=r["listing_id"],
+                title=r["title"],
+                url=r["url"],
+            ),
+            result=self._result(r),
+        )
+
+    def counts(self, scan_ids: Sequence[int] | None) -> Counts:
+        where, values = self._scope(scan_ids)
+        db = self._read
+        by_status: dict[str, int] = {}
+        review = 0
+        for r in db.execute(
+            f"SELECT m.status, m.decision, COUNT(*) AS n FROM matches m WHERE {where}"
+            " GROUP BY m.status, m.decision",
+            values,
+        ):
+            by_status[r["status"]] = by_status.get(r["status"], 0) + r["n"]
+            if r["status"] == MatchStatus.REVIEW and r["decision"] == Decision.NONE:
+                review = r["n"]
+        links = db.execute(
+            f"SELECT COUNT(m.link_asin), COUNT(DISTINCT m.link_asin) FROM matches m"
+            f" WHERE {where} AND m.link_asin IS NOT NULL",
+            values,
+        ).fetchone()
+        discovered = db.execute(
+            f"SELECT COUNT(*) FROM listings m WHERE {where}", values
+        ).fetchone()[0]
+        return Counts(
+            discovered=discovered,
+            scanned=sum(by_status.values()),
+            exact=by_status.get(MatchStatus.EXACT, 0),
+            review=review,
+            errors=by_status.get(MatchStatus.ERROR, 0),
+            links=links[0],
+            unique_links=links[1],
+        )
+
+    def link_asins(self, scan_ids: Sequence[int] | None) -> list[str]:
+        """ASINs to export, each once, in the order they were first found."""
+        where, values = self._scope(scan_ids)
+        rows = self._read.execute(
+            f"SELECT m.link_asin FROM matches m WHERE {where} AND m.link_asin IS NOT NULL"
+            " GROUP BY m.link_asin ORDER BY MIN(m.id)",
+            values,
+        )
+        return [r["link_asin"] for r in rows]
+
+    def mark_exported(self, asins: Sequence[str]) -> None:
+        now = time.time()
+        with self._write() as db:
+            db.executemany(
+                "INSERT INTO exported_asins VALUES (?,?,?)"
+                " ON CONFLICT (asin) DO UPDATE SET last_exported_at = excluded.last_exported_at",
+                ((a, now, now) for a in asins),
+            )
+
+    # ----------------------------------------------------------------- usage
+
+    def add_usage(self, provider: str, scan_id: int, requests: int, tokens: int) -> None:
+        with self._write() as db:
+            db.execute(
+                "INSERT INTO provider_usage VALUES (?,?,?,?,?)"
+                " ON CONFLICT (day, provider, scan_id) DO UPDATE SET"
+                " requests = requests + excluded.requests, tokens = tokens + excluded.tokens",
+                (date.today().isoformat(), provider, scan_id, requests, tokens),
+            )
+
+    def usage_today(self) -> dict[str, Usage]:
+        rows = self._read.execute(
+            "SELECT provider, SUM(requests) AS requests, SUM(tokens) AS tokens"
+            " FROM provider_usage WHERE day = ? GROUP BY provider",
+            (date.today().isoformat(),),
+        )
+        return {r["provider"]: Usage(r["provider"], r["requests"], r["tokens"]) for r in rows}
+
+    def usage_of_scan(self, scan_id: int, provider: str) -> Usage:
+        r = self._read.execute(
+            "SELECT COALESCE(SUM(requests), 0) AS requests, COALESCE(SUM(tokens), 0) AS tokens"
+            " FROM provider_usage WHERE scan_id = ? AND provider = ?",
+            (scan_id, provider),
+        ).fetchone()
+        return Usage(provider, r["requests"], r["tokens"])
+
+
+def _effective(
+    result: MatchResult, decisions: Iterable[sqlite3.Row], fingerprint: str
+) -> tuple[str | None, str | None, Decision, str | None]:
+    """Combine the matcher's result with the user's decisions.
+
+    Returns the ASIN and title to show, the decision that applies, and the ASIN to export.
+    Approving and skipping hold only while the listing is unchanged; rejecting a product
+    holds for good.
+    """
+    rejected = set()
+    for d in decisions:
+        unchanged = d["fingerprint"] == fingerprint
+        if d["decision"] == Decision.APPROVED:
+            if unchanged:
+                return d["asin"], d["amazon_title"], Decision.APPROVED, d["asin"]
+        elif d["asin"] != _ANY_ASIN or unchanged:
+            rejected.add(d["asin"])
+    candidate = result.candidate
+    asin = normalize_asin(candidate.asin) if candidate else None
+    title = candidate.title if candidate else None
+    exact = asin is not None and result.status is MatchStatus.EXACT
+    if asin in rejected or (_ANY_ASIN in rejected and not exact):
+        return asin, title, Decision.REJECTED, None
+    return asin, title, Decision.NONE, asin if exact else None

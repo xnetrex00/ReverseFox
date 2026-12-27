@@ -241,7 +241,21 @@ class ScanController(Protocol):
 
     def reject(self, listing_id: str, asin: str) -> None: ...
 
-    def clear_decision(self, listing_id: str) -> None: ...
+    def assign(self, listing_id: str, link: str) -> None:
+        """Approve a product the user found: an Amazon.de product link or a bare ASIN.
+
+        Survives restarts and rescans like ``approve``. ValueError, with a message for the
+        user, if ``link`` is neither. The row's ``amazon_title`` stays None.
+        """
+        ...
+
+    def skip(self, listing_id: str) -> None:
+        """The user found nothing that fits. The row becomes REJECTED and leaves OPEN."""
+        ...
+
+    def clear_decision(self, listing_id: str) -> None:
+        """Undo approve, reject, assign and skip."""
+        ...
 
     def remove(self, scan_id: int) -> None:
         """Delete a scan that is not active. ValueError if it is."""

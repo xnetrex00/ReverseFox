@@ -25,6 +25,8 @@ class EbayConfig:
     #: Own cap below eBay's limit, per day. 0 means no own cap.
     daily_request_limit: int = 5000
     requests_per_second: float = 5.0
+    #: Read every variation of a listing (one extra call per variation listing).
+    expand_variations: bool = True
     concurrency: int = 4
 
 

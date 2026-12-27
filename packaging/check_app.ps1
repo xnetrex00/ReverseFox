@@ -49,7 +49,7 @@ $code = Wait-Exit $check 180 'Package check'
 Get-Content $report -Raw -Encoding UTF8 | Write-Host
 if ($code -ne 0) { throw 'The package is incomplete, see the report above' }
 
-if (Test-Path src\sourcefinder\__main__.py) {
+if (Test-Path src\sourcefinder\ui\main_window.py) {
     Write-Host '== Start the app'
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $window = Start-Process $exe -PassThru
@@ -71,6 +71,9 @@ if (Test-Path src\sourcefinder\__main__.py) {
     [void]$window.CloseMainWindow()
     $code = Wait-Exit $window 20 'Closing the app'
     if ($code -ne 0) { throw "The app ended with exit code $code" }
+    $log = Join-Path $env:SOURCEFINDER_DATA_DIR 'logs\sourcefinder.log'
+    Copy-Item $log $Output
+    if ($errors = Select-String $log -Pattern ' (ERROR|CRITICAL) ') { throw "The app logged errors:`n$($errors -join "`n")" }
 }
 else {
     Write-Host '== The app itself is not part of the source yet, so no window is checked'

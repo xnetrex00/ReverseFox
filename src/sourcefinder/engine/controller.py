@@ -1,0 +1,388 @@
+"""The engine's thread and the scan queue: the app's implementation of ``ScanController``."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+from collections import deque
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from ..config import AppConfig
+from ..db.store import Store
+from ..export import write_links
+from ..identifiers import amazon_url, asin_from_url, normalize_asin
+from ..interfaces import (
+    AuthError,
+    CandidateProvider,
+    ListingProvider,
+    Matcher,
+    NotConfigured,
+    ProgressCallback,
+    ProviderError,
+)
+from ..models import (
+    Decision,
+    ExportFormat,
+    ExportReport,
+    Issue,
+    Partition,
+    ProviderStatus,
+    ResultQuery,
+    ResultRow,
+    ReviewItem,
+    ScanProgress,
+    ScanState,
+    ScanSummary,
+    Source,
+    Usage,
+)
+from .scan import Outcome, ScanRun
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class Components:
+    """How the engine gets its parts. Called anew for every run, so new settings apply."""
+
+    listing_provider: Callable[[Source, AppConfig], ListingProvider]
+    candidate_providers: Callable[[Source, AppConfig], list[CandidateProvider]]
+    matcher: Callable[[Source, AppConfig], Matcher]
+    provider_status: Callable[[AppConfig], list[ProviderStatus]]
+
+
+class Controller:
+    """Runs queued scans one after another on an event loop in its own thread."""
+
+    def __init__(self, store: Store, config: AppConfig, components: Components) -> None:
+        self._store = store
+        self._config = config
+        self._components = components
+        self._callbacks: list[ProgressCallback] = []
+        self._callback_lock = threading.Lock()
+        self._last_usage: dict[str, Usage] = {}
+
+        # Everything below is touched by the engine thread only.
+        self._queue: deque[int] = deque()
+        self._run: ScanRun | None = None
+        self._run_task: asyncio.Task[Outcome] | None = None
+        self._stop_state = ScanState.STOPPED
+        #: Set while the queue waits for the user after a scan was suspended.
+        self._held = False
+        self._matcher: tuple[object, Matcher] | None = None
+
+        self._closed = False
+        self._store.mark_interrupted()
+        self._store.purge_expired()
+        self._loop = asyncio.new_event_loop()
+        self._wake = asyncio.Event()
+        self._thread = threading.Thread(target=self._main, name="scan-engine", daemon=True)
+        self._thread.start()
+
+    # ----------------------------------------------------------------- engine thread
+
+    def _main(self) -> None:
+        asyncio.set_event_loop(self._loop)
+        try:
+            self._loop.run_until_complete(self._serve())
+        finally:
+            self._loop.run_until_complete(self._loop.shutdown_default_executor())
+            self._loop.close()
+
+    async def _serve(self) -> None:
+        while not self._closed:
+            if self._queue and not self._held:
+                await self._run_scan(self._queue.popleft())
+            else:
+                self._wake.clear()
+                await self._wake.wait()
+        for scan_id in self._queue:
+            self._set_state(scan_id, Outcome(ScanState.INTERRUPTED))
+        if self._matcher is not None:
+            await asyncio.to_thread(self._matcher[1].close)
+
+    async def _run_scan(self, scan_id: int) -> None:
+        self._stop_state = ScanState.STOPPED
+        self._set_state(scan_id, Outcome(ScanState.RUNNING))
+        self._run_task = asyncio.create_task(self._execute(scan_id))
+        try:
+            outcome = await self._run_task
+        except asyncio.CancelledError:
+            outcome = Outcome(self._stop_state)
+        except (AuthError, NotConfigured) as exc:
+            issue = Issue.AUTH if isinstance(exc, AuthError) else Issue.NOT_CONFIGURED
+            outcome = Outcome(ScanState.PAUSED, str(exc), issue)
+        except ProviderError as exc:
+            outcome = Outcome(ScanState.FAILED, str(exc), Issue.UNKNOWN)
+        except Exception as exc:
+            log.exception("Scan %d failed", scan_id)
+            outcome = Outcome(
+                ScanState.FAILED, f"The scan failed: {exc or type(exc).__name__}", Issue.UNKNOWN
+            )
+        finally:
+            self._run = self._run_task = None
+        if outcome.state is ScanState.PAUSED:
+            self._queue.appendleft(scan_id)
+            self._held = True
+        self._set_state(scan_id, outcome)
+
+    async def _execute(self, scan_id: int) -> Outcome:
+        scan, config = self._store.scan(scan_id), self._config
+        listings = self._components.listing_provider(scan.source, config)
+        candidates: list[CandidateProvider] = []
+        try:
+            candidates = self._components.candidate_providers(scan.source, config)
+            matcher = await self._get_matcher(scan.source, config)
+        except BaseException:
+            await listings.aclose()
+            for provider in candidates:
+                await provider.aclose()
+            raise
+        self._run = ScanRun(
+            self._store, scan_id, config, listings, candidates, matcher, self._publish
+        )
+        return await self._run.run()
+
+    async def _get_matcher(self, source: Source, config: AppConfig) -> Matcher:
+        """Reuse the matcher between scans: loading its image model takes seconds."""
+        key = (source is Source.DEMO, config.matching, config.engine.network_concurrency)
+        if self._matcher is not None:
+            if self._matcher[0] == key:
+                return self._matcher[1]
+            old, self._matcher = self._matcher[1], None
+            await asyncio.to_thread(old.close)
+        matcher = await asyncio.to_thread(self._components.matcher, source, config)
+        self._matcher = (key, matcher)
+        return matcher
+
+    def _set_state(self, scan_id: int, outcome: Outcome) -> None:
+        self._store.update_scan(
+            scan_id, state=outcome.state, message=outcome.message, issue=outcome.issue
+        )
+        if (progress := self.progress([scan_id])) is not None:
+            self._publish(progress)
+
+    def _publish(self, progress: ScanProgress) -> None:
+        with self._callback_lock:
+            callbacks = list(self._callbacks)
+        for callback in callbacks:
+            try:
+                callback(progress)
+            except Exception:
+                log.exception("Progress callback failed")
+
+    def _post(self, work: Callable[[], None]) -> None:
+        if not self._closed:
+            self._loop.call_soon_threadsafe(work)
+
+    # ----------------------------------------------------------------- commands
+
+    def start(self, inputs: Sequence[str], *, demo: bool = False) -> list[int]:
+        texts = [text.strip().strip('"') for text in inputs]
+        if not texts or not all(texts):
+            raise ValueError("Enter an eBay store URL or seller name.")
+        scan_ids = []
+        for text in texts:
+            is_file = text.lower().endswith(".csv")
+            source = Source.DEMO if demo else Source.CSV if is_file else Source.EBAY
+            label = Path(text).name if is_file else text
+            scan_ids.append(self._store.create_scan(source, text, label))
+        self._post(lambda: self._enqueue(scan_ids))
+        return scan_ids
+
+    def _enqueue(self, scan_ids: Sequence[int]) -> None:
+        self._queue.extend(i for i in scan_ids if i not in self._queue)
+        self._wake.set()
+
+    def pause(self) -> None:
+        def work() -> None:
+            if self._run is not None:
+                self._run.pause()
+                self._set_state(self._run.scan_id, Outcome(ScanState.PAUSED))
+
+        self._post(work)
+
+    def resume(self, scan_ids: Sequence[int] | None = None) -> None:
+        def work() -> None:
+            if scan_ids is not None:
+                active = {*self._queue, *([self._run.scan_id] if self._run else [])}
+                for scan_id in scan_ids:
+                    if scan_id not in active:
+                        self._set_state(scan_id, Outcome(ScanState.QUEUED))
+                        self._queue.append(scan_id)
+            if self._run is not None:
+                self._run.resume()
+                self._set_state(self._run.scan_id, Outcome(ScanState.RUNNING))
+            self._held = False
+            self._wake.set()
+
+        self._post(work)
+
+    def stop(self) -> None:
+        self._post(self._cancel)
+
+    def _cancel(self, state: ScanState = ScanState.STOPPED) -> None:
+        self._stop_state = state
+        while self._queue:
+            self._set_state(self._queue.popleft(), Outcome(state))
+        self._held = False
+        if self._run_task is not None:
+            self._run_task.cancel()
+
+    def retry_failed(self, scan_id: int) -> int:
+        count = self._store.requeue_errors(scan_id)
+        if count:
+            self.resume([scan_id])
+        return count
+
+    def approve(self, listing_id: str, asin: str) -> None:
+        self._store.decide(listing_id, asin, Decision.APPROVED)
+
+    def reject(self, listing_id: str, asin: str) -> None:
+        self._store.decide(listing_id, asin, Decision.REJECTED)
+
+    def assign(self, listing_id: str, link: str) -> None:
+        asin = asin_from_url(link) or normalize_asin(link)
+        if asin is None:
+            raise ValueError("This is not a link to a product on Amazon.de.")
+        self._store.assign(listing_id, asin)
+
+    def skip(self, listing_id: str) -> None:
+        self._store.skip(listing_id)
+
+    def clear_decision(self, listing_id: str) -> None:
+        self._store.clear_decision(listing_id)
+
+    def remove(self, scan_id: int) -> None:
+        if self._store.scan(scan_id).state.is_active:
+            raise ValueError("Stop the scan before you remove it.")
+        self._store.delete_scan(scan_id)
+
+    def apply_config(self, config: AppConfig) -> None:
+        self._config = config
+
+    # ----------------------------------------------------------------- queries
+
+    def scans(self) -> list[ScanSummary]:
+        return [
+            ScanSummary(
+                scan_id=scan.id,
+                source=scan.source,
+                input_text=scan.input_text,
+                label=scan.label,
+                demo=scan.demo,
+                created_at=scan.created_at,
+                updated_at=scan.updated_at,
+                progress=self._stored_progress([scan.id], scan.id),
+            )
+            for scan in self._store.scans()
+        ]
+
+    def progress(self, scan_ids: Sequence[int] | None = None) -> ScanProgress | None:
+        scans = [
+            s for s in self._store.scans() if (not s.demo if scan_ids is None else s.id in scan_ids)
+        ]
+        if not scans:
+            return None
+        # Newest first, but whatever is going on right now comes before that.
+        lead = next((s for s in scans if s.state.is_active), scans[0])
+        return self._stored_progress([s.id for s in scans], lead.id)
+
+    def _stored_progress(self, scan_ids: Sequence[int], lead_id: int) -> ScanProgress:
+        scan, counts = self._store.scan(lead_id), self._store.counts(scan_ids)
+        return ScanProgress(
+            scan_id=scan.id,
+            state=scan.state,
+            seller=scan.label,
+            demo=scan.demo,
+            discovered=counts.discovered,
+            scanned=counts.scanned,
+            matches=counts.links,
+            review=counts.review,
+            errors=counts.errors,
+            unique_links=counts.unique_links,
+            discovery_done=scan.discovery_done,
+            coverage_complete=scan.coverage_complete,
+            message=scan.message,
+            issue=scan.issue,
+        )
+
+    def partitions(self, scan_id: int) -> list[Partition]:
+        return self._store.partitions(scan_id)
+
+    def results(self, query: ResultQuery, offset: int = 0, limit: int = 200) -> list[ResultRow]:
+        return self._store.results(query, offset, limit)
+
+    def result_count(self, query: ResultQuery) -> int:
+        return self._store.result_count(query)
+
+    def detail(self, scan_id: int, listing_id: str) -> ReviewItem | None:
+        return self._store.detail(scan_id, listing_id)
+
+    def links(self, scan_ids: Sequence[int] | None = None) -> list[str]:
+        return [amazon_url(asin) for asin in self._store.link_asins(scan_ids)]
+
+    def export(
+        self,
+        path: str | Path,
+        fmt: ExportFormat = ExportFormat.CSV,
+        header: bool = False,
+        scan_ids: Sequence[int] | None = None,
+    ) -> ExportReport:
+        written = write_links(path, self._store.link_asins(scan_ids), fmt, header)
+        self._store.mark_exported(written)
+        counts = self._store.counts(scan_ids)
+        return ExportReport(
+            path=str(path),
+            count=len(written),
+            duplicates=counts.links - counts.unique_links,
+            pending_review=counts.review,
+        )
+
+    def usage(self) -> list[Usage]:
+        today = self._store.usage_today()
+        live = {u.provider: u for u in self._run.live_usage()} if self._run else {}
+        self._last_usage.update(live)
+        return [
+            replace(self._last_usage.get(name, Usage(name)), requests=u.requests, tokens=u.tokens)
+            for name, u in sorted(today.items())
+        ]
+
+    def provider_status(self) -> list[ProviderStatus]:
+        return self._components.provider_status(self._config)
+
+    # ----------------------------------------------------------------- events
+
+    def subscribe(self, callback: ProgressCallback) -> Callable[[], None]:
+        with self._callback_lock:
+            self._callbacks.append(callback)
+
+        def unsubscribe() -> None:
+            with self._callback_lock:
+                if callback in self._callbacks:
+                    self._callbacks.remove(callback)
+
+        return unsubscribe
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        if self._closed:
+            return
+        done: Future[None] = Future()
+
+        def work() -> None:
+            self._closed = True
+            self._cancel(ScanState.INTERRUPTED)
+            self._wake.set()
+            done.set_result(None)
+
+        self._loop.call_soon_threadsafe(work)
+        done.result(timeout)
+        self._thread.join(timeout)
+        if self._thread.is_alive():
+            log.warning("The engine did not stop within %.0f s", timeout)
+        else:
+            self._store.close()

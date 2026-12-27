@@ -284,6 +284,8 @@ class ResultView(StrEnum):
     LINKS = "links"
     #: REVIEW without a decision.
     REVIEW = "review"
+    #: REVIEW and NOT_FOUND without a decision: what the user can still settle by hand.
+    OPEN = "open"
     NOT_FOUND = "not_found"
     ERROR = "error"
 
