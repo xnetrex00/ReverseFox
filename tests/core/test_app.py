@@ -102,7 +102,7 @@ def test_a_second_instance_says_so_and_leaves(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_a_failed_start_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
-    def broken(_: object) -> None:
+    def broken(_: object, **options: object) -> None:
         raise RuntimeError("no luck")
 
     messages: list[str] = []

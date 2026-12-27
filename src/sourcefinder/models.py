@@ -373,3 +373,21 @@ class ExportReport:
     duplicates: int = 0
     #: Results left out because they still need a review.
     pending_review: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class QueueReport:
+    """How the current queue stands, or how the last one ended."""
+
+    #: The queue's first scan.
+    queue_id: int
+    #: Every scan of the queue in the order they were entered, demo scans included.
+    scan_ids: tuple[int, ...] = ()
+    #: The CSV file written so far. None if there is none.
+    path: str | None = None
+    #: Links in that file.
+    links: int = 0
+    #: Why the file could not be saved. Empty if all is well.
+    error: str = ""
+    #: None while the queue is still running. A queue the user stops never gets a time.
+    finished_at: datetime | None = None

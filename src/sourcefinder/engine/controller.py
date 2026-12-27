@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import threading
+import time
 from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
@@ -31,6 +33,7 @@ from ..models import (
     Issue,
     Partition,
     ProviderStatus,
+    QueueReport,
     ResultQuery,
     ResultRow,
     ReviewItem,
@@ -41,9 +44,15 @@ from ..models import (
     Source,
     Usage,
 )
+from .awake import Awake
+from .gate import Outage
+from .queue_file import QueueFile
 from .scan import Outcome, ScanRun
 
 log = logging.getLogger(__name__)
+
+#: How often the CSV of a running queue is brought up to date.
+_SAVE_EVERY = 300.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,7 +68,17 @@ class Components:
 class Controller:
     """Runs queued scans one after another on an event loop in its own thread."""
 
-    def __init__(self, store: Store, config: AppConfig, components: Components) -> None:
+    def __init__(
+        self,
+        store: Store,
+        config: AppConfig,
+        components: Components,
+        csv_folder: Path | None = None,
+    ) -> None:
+        """``csv_folder`` is where queues save their links unless the settings name a folder.
+
+        Without it nothing is saved automatically.
+        """
         self._store = store
         self._config = config
         self._components = components
@@ -68,14 +87,27 @@ class Controller:
         self._last_usage: dict[str, Usage] = {}
         #: What only the running scan knows: waits, blocks and the time estimate.
         self._live: ScanProgress | None = None
+        self._csv_folder = csv_folder
+        #: The current queue. Stays after its end, for the report.
+        self._file: QueueFile | None = None
 
         # Everything below is touched by the engine thread only.
         self._queue: deque[int] = deque()
+        #: The scan that is running, until its final state is stored.
+        self._current: int | None = None
         self._run: ScanRun | None = None
         self._run_task: asyncio.Task[Outcome] | None = None
         self._stop_state = ScanState.STOPPED
         #: Set while the queue waits for the user after a scan was suspended.
         self._held = False
+        #: Whether the user has ended the run that is being wound up.
+        self._cancelled = False
+        #: Scans that wait for a blocked site, and when it may be asked again.
+        self._not_before: dict[int, float] = {}
+        #: Scans that failed and have already got their second try.
+        self._tried_again: set[int] = set()
+        self._outages: dict[str, Outage] = {}
+        self._awake = Awake()
         self._matcher: tuple[object, Matcher] | None = None
 
         self._closed = False
@@ -99,16 +131,32 @@ class Controller:
     async def _serve(self) -> None:
         while not self._closed:
             if self._queue and not self._held:
-                await self._run_scan(self._queue.popleft())
+                await self._run_scan(self._next())
             else:
                 self._wake.clear()
+                self._awake.keep(False)
                 await self._close_matcher()
                 await self._wake.wait()
         await self._close_matcher()
 
+    def _next(self) -> int:
+        """The first scan with something to do. If all wait for a site, the first of them."""
+        ready = (i for i in self._queue if self._is_ready(i))
+        scan_id = next(ready, self._queue[0])
+        self._queue.remove(scan_id)
+        self._not_before.pop(scan_id, None)
+        return scan_id
+
+    def _is_ready(self, scan_id: int) -> bool:
+        return self._not_before.get(scan_id, 0.0) <= time.monotonic()
+
     async def _run_scan(self, scan_id: int) -> None:
-        self._stop_state = ScanState.STOPPED
+        self._current = scan_id
+        self._stop_state, self._cancelled = ScanState.STOPPED, False
+        self._awake.keep(self._config.queue.keep_awake)
         self._set_state(scan_id, Outcome(ScanState.RUNNING))
+        ended = asyncio.Event()
+        saver = asyncio.create_task(self._save_regularly(ended))
         self._run_task = asyncio.create_task(self._execute(scan_id))
         try:
             outcome = await self._run_task
@@ -126,10 +174,65 @@ class Controller:
             )
         finally:
             self._run = self._run_task = self._live = None
+            ended.set()
+            await saver
+        if self._cancelled and outcome.state in (ScanState.PAUSED, ScanState.QUEUED):
+            outcome = Outcome(self._stop_state)
         if outcome.state is ScanState.PAUSED:
             self._queue.appendleft(scan_id)
             self._held = True
+        elif outcome.state is ScanState.QUEUED:
+            self._queue.append(scan_id)
+            self._not_before[scan_id] = outcome.again_at
+        elif self._gets_second_try(scan_id, outcome):
+            self._tried_again.add(scan_id)
+            self._queue.append(scan_id)
+            message = f"{outcome.message.rstrip('. ')}. It is tried again after the other stores."
+            outcome = Outcome(ScanState.QUEUED, message)
+        await self._save_queue()
         self._set_state(scan_id, outcome)
+        self._current = None
+
+    def _gets_second_try(self, scan_id: int, outcome: Outcome) -> bool:
+        """Whether a failed store is worth another try once the others are done."""
+        return (
+            outcome.state is ScanState.FAILED
+            and outcome.issue is not Issue.INVALID_STORE
+            and scan_id not in self._tried_again
+            and bool(self._queue)
+        )
+
+    async def _save_regularly(self, ended: asyncio.Event) -> None:
+        """A long wait or a crash then costs a few minutes of links at most."""
+        while not ended.is_set():
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(ended.wait(), _SAVE_EVERY)
+                return
+            await self._write_file(final=False)
+
+    async def _save_queue(self) -> None:
+        """After each store: bring the CSV up to date, and see whether the queue is done.
+
+        Comes before the store's final state is published, so whoever learns of the end finds
+        the report as well.
+        """
+        if self._cancelled:
+            # The user ended it, perhaps after a slip. Only a file that exists is kept current.
+            if self._file is not None and self._file.report.path:
+                await self._write_file(final=False)
+            return
+        await self._write_file(final=not self._queue)
+        # Another store may have come in meanwhile, or the user has pressed Stop.
+        if self._file is not None and not self._queue and not self._cancelled:
+            self._file.finish()
+            self._tried_again.clear()
+
+    async def _write_file(self, *, final: bool) -> None:
+        if self._file is not None:
+            try:
+                await asyncio.to_thread(self._file.save, self._config, final=final)
+            except Exception:
+                log.exception("Saving the links of the queue failed")
 
     async def _execute(self, scan_id: int) -> Outcome:
         scan, config = self._store.scan(scan_id), self._config
@@ -144,7 +247,15 @@ class Controller:
                 await provider.aclose()
             raise
         self._run = ScanRun(
-            self._store, scan_id, config, listings, candidates, matcher, self._publish_live
+            self._store,
+            scan_id,
+            config,
+            listings,
+            candidates,
+            matcher,
+            self._publish_live,
+            outages=self._outages,
+            others_ready=lambda: any(map(self._is_ready, self._queue)),
         )
         return await self._run.run()
 
@@ -200,22 +311,35 @@ class Controller:
         texts = [text.strip().strip('"') for text in inputs]
         if not texts or not all(texts):
             raise ValueError("Enter an eBay store address or seller name.")
-        scan_ids = []
+        scan_ids: list[int] = []
+        queue_id = next((s.queue_id for s in self._store.scans() if s.state.is_active), None)
         for text in texts:
             is_file = text.lower().endswith(".csv")
             source = Source.DEMO if demo else Source.CSV if is_file else Source.EBAY
             label = Path(text).name if is_file else text
-            scan_ids.append(self._store.create_scan(source, text, label, mode))
+            scan_ids.append(self._store.create_scan(source, text, label, mode, queue_id))
+            queue_id = queue_id or scan_ids[0]
         self._post(lambda: self._enqueue(scan_ids))
         return scan_ids
 
     def _enqueue(self, scan_ids: Sequence[int]) -> None:
+        """Add scans to the current queue. If it has ended, theirs becomes the current one."""
+        busy = self._current is not None or bool(self._queue)
+        if self._file is None or not busy:
+            queue_id = max(self._store.scan(i).queue_id for i in scan_ids)
+            self._file = QueueFile(self._store, queue_id, self._csv_folder)
+        current = self._file.report.queue_id
+        for scan_id in scan_ids:
+            if self._store.scan(scan_id).queue_id != current:
+                self._store.update_scan(scan_id, queue_id=current)
+        self._file.refresh()
         self._queue.extend(i for i in scan_ids if i not in self._queue)
         self._wake.set()
 
     def pause(self) -> None:
         def work() -> None:
             if self._run is not None:
+                self._awake.keep(False)
                 self._run.pause()
                 self._set_state(self._run.scan_id, Outcome(ScanState.PAUSED))
 
@@ -223,13 +347,17 @@ class Controller:
 
     def resume(self, scan_ids: Sequence[int] | None = None) -> None:
         def work() -> None:
-            if scan_ids is not None:
-                active = {*self._queue, *([self._run.scan_id] if self._run else [])}
-                for scan_id in scan_ids:
-                    if scan_id not in active:
-                        self._set_state(scan_id, Outcome(ScanState.QUEUED))
-                        self._queue.append(scan_id)
+            # The user wants no more waiting, whatever a blocked site has said so far.
+            self._not_before.clear()
+            for outage in self._outages.values():
+                outage.suspended = None
+            if more := sorted(set(scan_ids or ()) - {*self._queue, self._current}):
+                self._tried_again.difference_update(more)
+                self._enqueue(more)
+                for scan_id in more:
+                    self._set_state(scan_id, Outcome(ScanState.QUEUED))
             if self._run is not None:
+                self._awake.keep(self._config.queue.keep_awake)
                 self._run.resume()
                 self._set_state(self._run.scan_id, Outcome(ScanState.RUNNING))
             self._held = False
@@ -241,12 +369,29 @@ class Controller:
         self._post(self._cancel)
 
     def _cancel(self, state: ScanState = ScanState.STOPPED) -> None:
-        self._stop_state = state
+        self._stop_state, self._cancelled = state, True
+        self._not_before.clear()
+        self._tried_again.clear()
         while self._queue:
             self._set_state(self._queue.popleft(), Outcome(state))
         self._held = False
         if self._run_task is not None:
             self._run_task.cancel()
+
+    def drop(self, scan_id: int) -> None:
+        def work() -> None:
+            if scan_id not in self._queue or self._held:
+                return
+            self._queue.remove(scan_id)
+            self._not_before.pop(scan_id, None)
+            if self._store.counts([scan_id]).discovered:
+                self._set_state(scan_id, Outcome(ScanState.STOPPED))
+            else:
+                self._store.delete_scan(scan_id)
+            if self._file is not None:
+                self._file.refresh()
+
+        self._post(work)
 
     def retry_failed(self, scan_id: int) -> int:
         count = self._store.requeue(scan_id)
@@ -304,8 +449,10 @@ class Controller:
         ]
         if not scans:
             return None
-        # Newest first, but whatever is going on right now comes before that.
-        lead = next((s for s in scans if s.state.is_active), scans[0])
+        # What is going on right now, else what comes next, else the newest.
+        active = [s for s in reversed(scans) if s.state.is_active]
+        at_work = [s for s in active if s.state is not ScanState.QUEUED]
+        lead = (at_work or active or scans)[0]
         progress = self._stored_progress([s.id for s in scans], lead.id)
         live = self._live
         if live is None or live.scan_id != lead.id or lead.state is not ScanState.RUNNING:
@@ -338,6 +485,9 @@ class Controller:
             message=scan.message,
             issue=scan.issue,
         )
+
+    def queue_report(self) -> QueueReport | None:
+        return self._file.report if self._file is not None else None
 
     def partitions(self, scan_id: int) -> list[Partition]:
         return self._store.partitions(scan_id)

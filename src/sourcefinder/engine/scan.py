@@ -49,7 +49,7 @@ from ..models import (
     Usage,
 )
 from .batcher import Batcher
-from .gate import ProviderGate, Suspend
+from .gate import Outage, ProviderGate, Suspend
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +65,9 @@ _POLL = 0.5
 _CALL_TIMEOUT = 300.0
 #: With the growing pauses after a block, this spans more than half a day.
 _MAX_FRUITLESS = 6
+#: So long the browser stays open for the user to answer a site's question, before the next
+#: store gets it.
+_PATIENCE = 300.0
 
 _CAPABILITIES = {
     SearchMode.CASCADE: {CAP_IDENTIFIER, CAP_KEYWORD, CAP_IMAGE},
@@ -80,6 +83,16 @@ class Outcome:
     state: ScanState
     message: str = ""
     issue: Issue | None = None
+    #: For QUEUED: when it is worth going on with this scan (``time.monotonic``).
+    again_at: float = 0.0
+
+
+class _StepAside(Exception):
+    """Only a blocked search site is missing here, and another store has work to do."""
+
+    def __init__(self, block: Suspend) -> None:
+        super().__init__(str(block))
+        self.until = block.until or 0.0
 
 
 class ScanRun:
@@ -92,7 +105,14 @@ class ScanRun:
         candidate_providers: Sequence[CandidateProvider],
         matcher: Matcher,
         publish: Callable[[ScanProgress], None],
+        *,
+        outages: dict[str, Outage] | None = None,
+        others_ready: Callable[[], bool] = lambda: False,
     ) -> None:
+        """``outages`` holds what earlier scans know about blocked sites, by provider name.
+
+        ``others_ready`` says whether another store could run while this one waits.
+        """
         self._store = store
         self._scan = store.scan(scan_id)
         self._config = config
@@ -102,6 +122,8 @@ class ScanRun:
             [matcher.version, self._scan.mode, *sorted(p.name for p in candidate_providers)]
         )
         self._publish = publish
+        self._outages = {} if outages is None else outages
+        self._others_ready = others_ready
 
         self._running = asyncio.Event()
         self._running.set()
@@ -171,6 +193,7 @@ class ScanRun:
             self._running,
             max_attempts=self._config.engine.max_attempts,
             requests_left=left,
+            outage=self._outages.setdefault(provider.name, Outage()),
         )
 
     def _with(self, capability: str) -> list[ProviderGate[CandidateProvider]]:
@@ -211,6 +234,8 @@ class ScanRun:
             return await self._conclude()
         except ExceptionGroup as errors:
             cause = _first(errors)
+            if isinstance(cause, _StepAside):
+                return Outcome(ScanState.QUEUED, str(cause), Issue.BLOCKED, cause.until)
             if not isinstance(cause, Suspend):
                 raise cause from None
             return Outcome(ScanState.PAUSED, str(cause), cause.issue)
@@ -401,8 +426,11 @@ class ScanRun:
                 0 if self._searched_total > self._searched_before else (self._fruitless + 1)
             )
             self._searched_before = self._searched_total
-            if self._fruitless < _MAX_FRUITLESS:
-                await self._back([g for g in self._all_gates if g.suspended_for_now])
+            away = [g for g in self._all_gates if g.suspended_for_now]
+            # A site that has refused every store so far does not get as many tries from each.
+            hopeless = bool(away) and all(g.blocks > _MAX_FRUITLESS for g in away)
+            if self._fruitless < _MAX_FRUITLESS and not hopeless:
+                await self._back(away)
                 self._deferred = False
                 await self._in(self._writer, self._store.requeue, self.scan_id, False)
         # ``retry_failed`` may have queued listings during the scan as well.
@@ -410,15 +438,43 @@ class ScanRun:
 
     async def _search_possible(self, listing: Listing) -> None:
         """Hold a listing back while every way to search for it is out of reach."""
+        since = time.monotonic()
         while (self._needs_details(listing) and self._source_gate.suspended_for_now) or (
             self._gates and all(g.suspended_for_now for g in self._gates)
         ):
+            await self._step_aside(self._gates, since)
             await asyncio.sleep(_POLL)
 
     async def _back(self, gates: Sequence[ProviderGate[Any]]) -> None:
         """Wait until one of the suspended ``gates`` may be tried again."""
+        since = time.monotonic()
         while gates and all(g.suspended_for_now for g in gates):
+            await self._step_aside(gates, since)
             await asyncio.sleep(_POLL)
+
+    async def _step_aside(self, gates: Sequence[ProviderGate[Any]], since: float) -> None:
+        """Leave the run to another store if all that is missing here are blocked search sites.
+
+        While the listing source itself is out of reach, no other store would get any further.
+        """
+        away = [s for g in gates if (s := g.suspended) is not None]
+        if (
+            time.monotonic() - since < _PATIENCE
+            or not self._running.is_set()
+            or self._active
+            or not self._discovery_done
+            or self._discovery_error is not None
+            or self._discovery_suspended is not None
+            or self._source_gate.suspended is not None
+            or len(away) < len(gates)
+            or any(s.issue is not Issue.BLOCKED or s.until is None for s in away)
+            or not self._others_ready()
+        ):
+            return
+        await self._flush()
+        if self._deferred:
+            await self._in(self._writer, self._store.requeue, self.scan_id, False)
+        raise _StepAside(min(away, key=lambda s: s.until or 0.0))
 
     def _needs_details(self, listing: Listing) -> bool:
         return not listing.enriched and self._scan.mode is SearchMode.CASCADE
@@ -631,9 +687,11 @@ class ScanRun:
         if not self._running.is_set():
             state = ScanState.PAUSED
         else:
+            source = self._source_gate.trouble()
             search = [gate.trouble() for gate in self._gates]
-            trouble = next(filter(None, [self._source_gate.trouble(), *search]), None)
-            if trouble and (not self._active or (search and all(search))):
+            trouble = next(filter(None, [source, *search]), None)
+            reading = not self._discovery_done and source is None
+            if trouble and not reading and (not self._active or (search and all(search))):
                 state = ScanState.WAITING
         return ScanProgress(
             scan_id=self.scan_id,

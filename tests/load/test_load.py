@@ -79,8 +79,8 @@ def test_large_store(tmp_path: Path, count: int) -> None:
         store,
         AppConfig(),
         Components(
-            lambda source, config: DemoListingProvider(rich=True),
-            lambda source, config: [DemoCandidateProvider(rich=True)],
+            lambda source, config: DemoListingProvider(delay=0),
+            lambda source, config: [DemoCandidateProvider(delay=0)],
             lambda source, config: KnowsTheAnswer(),
             lambda config: [],
         ),

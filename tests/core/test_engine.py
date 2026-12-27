@@ -61,6 +61,7 @@ def make_rig(store: Store) -> Iterator[MakeRig]:
 def fast_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("sourcefinder.engine.gate._MAX_BACKOFF", 0.02)
     monkeypatch.setattr("sourcefinder.engine.gate._OUTAGE_PAUSE", 0.05)
+    monkeypatch.setattr("sourcefinder.engine.gate._START_PAUSES", ())
     monkeypatch.setattr("sourcefinder.engine.scan._POLL", 0.02)
 
 

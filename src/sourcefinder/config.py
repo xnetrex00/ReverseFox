@@ -11,7 +11,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from platformdirs import user_data_path
+from platformdirs import user_data_path, user_documents_path
 
 from .models import SearchMode
 
@@ -71,11 +71,24 @@ class EngineConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class QueueConfig:
+    """What the app does by itself while several stores run, for example overnight."""
+
+    #: Write the links of a queue to a CSV file without being asked.
+    save_csv: bool = True
+    #: Where these files go. Empty means ``default_csv_folder``.
+    folder: str = ""
+    #: Keep the computer from going to sleep during a scan.
+    keep_awake: bool = True
+
+
+@dataclass(frozen=True, slots=True)
 class AppConfig:
     search: SearchConfig = field(default_factory=SearchConfig)
     browser: BrowserConfig = field(default_factory=BrowserConfig)
     matching: MatchingConfig = field(default_factory=MatchingConfig)
     engine: EngineConfig = field(default_factory=EngineConfig)
+    queue: QueueConfig = field(default_factory=QueueConfig)
     export_header: bool = False
 
 
@@ -85,6 +98,13 @@ def data_dir() -> Path:
     path = Path(override) if override else user_data_path(APP_NAME, appauthor=False)
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def default_csv_folder() -> Path:
+    """Where automatically saved CSV files go. A moved data folder takes them along."""
+    if os.environ.get("SOURCEFINDER_DATA_DIR"):
+        return data_dir() / "csv"
+    return user_documents_path() / APP_NAME
 
 
 def _config_path() -> Path:

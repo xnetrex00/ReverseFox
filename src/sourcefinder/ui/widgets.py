@@ -107,7 +107,7 @@ class StoreInput(QPlainTextEdit):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setPlaceholderText("Paste an eBay.de store link or seller name")
+        self.setPlaceholderText("Paste one or more eBay.de store links or seller names")
         self.setAccessibleName("eBay Store URL")
         self.setTabChangesFocus(True)
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)

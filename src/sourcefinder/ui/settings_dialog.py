@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QDialog,
+    QFileDialog,
     QFormLayout,
     QHBoxLayout,
+    QLineEdit,
     QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
-from sourcefinder.config import AppConfig
+from sourcefinder.config import AppConfig, default_csv_folder
 from sourcefinder.ui.widgets import (
     CheckBox,
     ComboBox,
@@ -46,6 +49,33 @@ class NumberField(QSpinBox):
 
     def wheelEvent(self, event: Any) -> None:
         event.ignore()
+
+
+class FolderField(QWidget):
+    """Shows a folder and lets the user pick another one."""
+
+    def __init__(self, folder: Path, name: str) -> None:
+        super().__init__()
+        self.field = QLineEdit(str(folder))
+        self.field.setReadOnly(True)
+        self.field.setCursorPosition(0)
+        self.field.setAccessibleName(name)
+        self.setFocusProxy(self.field)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        layout.addWidget(self.field, 1)
+        layout.addWidget(button("Change…", self._choose))
+
+    def path(self) -> Path:
+        return Path(self.field.text())
+
+    def _choose(self) -> None:
+        if chosen := QFileDialog.getExistingDirectory(
+            self, "Folder for CSV Files", str(self.path())
+        ):
+            self.field.setText(str(Path(chosen)))
+            self.field.setCursorPosition(0)
 
 
 def _page(*sections: QWidget) -> QScrollArea:
@@ -155,6 +185,16 @@ class SettingsDialog(QDialog):
                 ("Google", config.browser.google_delay, 15),
             )
         }
+        self.save_csv = CheckBox("Save the links as a CSV file")
+        self.save_csv.setChecked(config.queue.save_csv)
+        self.csv_folder = FolderField(
+            Path(config.queue.folder) if config.queue.folder else default_csv_folder(),
+            "Folder for automatically saved CSV files",
+        )
+        self.csv_folder.setEnabled(config.queue.save_csv)
+        self.save_csv.toggled.connect(self.csv_folder.setEnabled)
+        self.keep_awake = CheckBox("Keep the computer awake during a scan")
+        self.keep_awake.setChecked(config.queue.keep_awake)
         for widget in (self.ocr, self.device, self.batch):
             widget.setEnabled(self.images.isChecked())
             self.images.toggled.connect(widget.setEnabled)
@@ -186,10 +226,18 @@ class SettingsDialog(QDialog):
                 "Raise these if a website keeps stopping the scan.",
                 *((site, field) for site, field in self.pauses.items()),
             ),
+            _section(
+                "Unattended scans",
+                "All stores of a queue go into one file, which is kept up to date while they run."
+                " A laptop has to be plugged in with its lid open to stay awake.",
+                self.save_csv,
+                ("Folder", self.csv_folder),
+                self.keep_awake,
+            ),
         )
 
     def collect(self) -> AppConfig:
-        config = self._config
+        config, folder = self._config, self.csv_folder.path()
         return replace(
             config,
             matching=replace(
@@ -211,6 +259,12 @@ class SettingsDialog(QDialog):
                 ebay_delay=float(self.pauses["eBay"].value()),
                 amazon_delay=float(self.pauses["Amazon"].value()),
                 google_delay=float(self.pauses["Google"].value()),
+            ),
+            queue=replace(
+                config.queue,
+                save_csv=self.save_csv.isChecked(),
+                folder="" if folder == default_csv_folder() else str(folder),
+                keep_awake=self.keep_awake.isChecked(),
             ),
         )
 

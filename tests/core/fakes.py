@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections.abc import AsyncIterator, Callable, Sequence
+from pathlib import Path
 
 from sourcefinder.config import AppConfig
 from sourcefinder.db import Store
@@ -204,6 +205,7 @@ class Rig:
         matcher: FakeMatcher | None = None,
         config: AppConfig | None = None,
         more: Sequence[FakeAmazon] = (),
+        csv_folder: Path | None = None,
     ) -> None:
         self.store, self.shop, self.amazon = store, shop, amazon
         self.matcher = matcher or FakeMatcher()
@@ -219,6 +221,7 @@ class Rig:
                 lambda source, cfg: self.matcher,
                 lambda cfg: [],
             ),
+            csv_folder,
         )
         self.controller.subscribe(self._on_progress)
 

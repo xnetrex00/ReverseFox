@@ -38,6 +38,8 @@ _MAX_FAILURES = 15
 _OUTAGE_PAUSE = 600.0
 #: Repeated blocks double the pause up to this.
 _LONGEST_BLOCK = 21_600.0
+#: A browser may not start while the last one is still closing or an update is being installed.
+_START_PAUSES = (10.0, 60.0, 300.0)
 
 
 class Suspend(Exception):
@@ -55,6 +57,15 @@ class Suspend(Exception):
     def copy(self) -> Suspend:
         """Raising one object thousands of times would grow its traceback each time."""
         return Suspend(self.issue, str(self), self.until)
+
+
+@dataclass(slots=True)
+class Outage:
+    """What must outlive a scan: the next store may not ask a blocked site any sooner."""
+
+    #: Blocks since the last answer. Each one doubles the pause.
+    blocks: int = 0
+    suspended: Suspend | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,17 +97,22 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
         *,
         max_attempts: int,
         requests_left: int | None = None,
+        outage: Outage | None = None,
     ) -> None:
-        """``requests_left`` is what remains of the user's own limit for this scan."""
+        """``requests_left`` is what remains of the user's own limit for this scan.
+
+        ``outage`` is shared by all gates to the same provider, one after another.
+        """
         self.provider = provider
         self._running = running
         self._slots = asyncio.Semaphore(max(1, provider.concurrency))
         self._max_attempts = max_attempts
         self._requests_left = requests_left
         self._hold = _Hold()
-        self._suspended: Suspend | None = None
+        self._outage = outage or Outage()
+        self._suspended = self._outage.suspended
         self._failures = 0
-        self._blocks = 0
+        self._failed_starts = 0
         self._last_success = 0.0
         self._recorded = Usage(provider.name)
 
@@ -116,6 +132,11 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
     def suspended_for_now(self) -> bool:
         """Out of service, but coming back by itself."""
         return (s := self.suspended) is not None and s.until is not None
+
+    @property
+    def blocks(self) -> int:
+        """How often in a row the site has refused access, also in earlier scans."""
+        return self._outage.blocks
 
     # ------------------------------------------------------------- calls
 
@@ -146,8 +167,8 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
                 except Blocked as exc:
                     if (known := self.suspended) is not None:
                         raise known.copy() from exc  # the same block, met by a parallel call
-                    pause = min(_LONGEST_BLOCK, exc.retry_after * 2**self._blocks)
-                    self._blocks += 1
+                    pause = min(_LONGEST_BLOCK, exc.retry_after * 2**self._outage.blocks)
+                    self._outage.blocks += 1
                     self._suspend(Issue.BLOCKED, str(exc), pause)
                 except (ProviderUnavailable, TimeoutError) as exc:
                     # If others got through meanwhile, the request is the problem, not the line.
@@ -167,7 +188,7 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
                 except AuthError as exc:
                     self._suspend(Issue.AUTH, str(exc))
                 except NotConfigured as exc:
-                    self._suspend(Issue.NOT_CONFIGURED, str(exc))
+                    self._start_again(started, str(exc))
                 else:
                     self.succeeded()
                     return result
@@ -187,13 +208,13 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
 
     def succeeded(self) -> None:
         self._last_success = time.monotonic()
-        self._failures = self._blocks = 0
+        self._failures = self._failed_starts = self._outage.blocks = 0
 
     def retry_now(self) -> None:
         """The user wants no more waiting."""
         self._hold = _Hold()
         if self._suspended is not None and self._suspended.until is not None:
-            self._suspended = None
+            self._suspended = self._outage.suspended = None
 
     # ------------------------------------------------------------- trouble
 
@@ -214,6 +235,8 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
         until = None if seconds is None else time.monotonic() + seconds
         log.warning("%s is out of service (%s): %s", self.name, issue, message)
         self._suspended = Suspend(issue, message, until)
+        if until is not None:
+            self._outage.suspended = self._suspended
         raise self._suspended.copy()
 
     def _wait(self, seconds: float, issue: Issue, message: str) -> None:
@@ -235,6 +258,15 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
             self._suspend(Issue.OFFLINE, message, _OUTAGE_PAUSE)
         seconds = min(_MAX_BACKOFF, 2.0 ** min(self._failures, 6)) * random.uniform(0.8, 1.0)
         self._wait(seconds, Issue.OFFLINE, message)
+
+    def _start_again(self, started: float, message: str) -> None:
+        if started < self._hold.since:
+            return  # a parallel request has already reported it
+        if self._failed_starts >= len(_START_PAUSES):
+            self._suspend(Issue.NOT_CONFIGURED, message)
+        log.warning("%s could not start: %s", self.name, message)
+        self._failed_starts += 1
+        self._wait(_START_PAUSES[self._failed_starts - 1], Issue.NOT_CONFIGURED, message)
 
     # ------------------------------------------------------------- status
 

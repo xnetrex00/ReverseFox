@@ -37,7 +37,9 @@ from sourcefinder.interfaces import ScanController
 from sourcefinder.models import (
     ExportFormat,
     ExportReport,
+    Issue,
     Partition,
+    QueueReport,
     ResultQuery,
     ResultRow,
     ResultView,
@@ -54,7 +56,9 @@ from sourcefinder.ui.coverage_dialog import CoverageDialog
 from sourcefinder.ui.export_bar import ExportBar
 from sourcefinder.ui.images import ImageLoader
 from sourcefinder.ui.inspector import Inspector
-from sourcefinder.ui.notices import Action, NoticeArea, scan_notices
+from sourcefinder.ui.notices import Action, NoticeArea, queue_notice, scan_notices
+from sourcefinder.ui.notify import Notifier
+from sourcefinder.ui.queue_dialog import QueueDialog
 from sourcefinder.ui.results_model import ResultsModel
 from sourcefinder.ui.results_view import ResultsView
 from sourcefinder.ui.scope import Scope, available_scopes, pick_scope
@@ -126,6 +130,7 @@ class Snapshot:
     scope: Scope | None
     progress: ScanProgress | None
     counts: dict[ResultView, int]
+    queue: QueueReport | None
     table: tuple[ResultQuery, int, dict[int, list[ResultRow]]]
 
 
@@ -157,6 +162,10 @@ class MainWindow(QMainWindow):
         self._decisions = 0
         self._quiet_pulses = 0
         self._self_test: SelfTestDialog | None = None
+        self._queue: QueueReport | None = None
+        self._queue_dialog: QueueDialog | None = None
+        self.notifier = Notifier(self)
+        self._told: set[tuple[Any, ...]] = set()  # what the user has been notified of
         self._live: ScanProgress | None = None  # last event of the engine
         self._follow_row: int | None = None
         self._undoable: str | None = None
@@ -216,6 +225,9 @@ class MainWindow(QMainWindow):
         self.scope_box.setAccessibleName("Store")
         self.scope_box.activated.connect(self._scope_chosen)
         self.state_label = label("", "muted")
+        self.queue_button = button("Queue", self.show_queue)
+        self.queue_button.setToolTip("Show all stores of this queue")
+        self.queue_button.setVisible(False)
         self.pause_button = button("Pause Scan", self._pause_or_resume)
         self.stop_button = button("Stop Scan", self.stop_scan)
         head = QHBoxLayout()
@@ -223,6 +235,7 @@ class MainWindow(QMainWindow):
         head.addWidget(self.scope_box)
         head.addSpacing(4)
         head.addWidget(self.state_label, 1)
+        head.addWidget(self.queue_button)
         head.addWidget(self.pause_button)
         head.addWidget(self.stop_button)
 
@@ -440,6 +453,7 @@ class MainWindow(QMainWindow):
                 scope,
                 controller.progress(ids) if ids else None,
                 counts,
+                controller.queue_report(),
                 model.reader(query)() if ids else (query, 0, {}),
             )
 
@@ -495,7 +509,11 @@ class MainWindow(QMainWindow):
         self.figures["Estimated Time Remaining"].set(eta(progress, more_queued=queued > 0))
         self.state_label.setText(self._state_text(progress, queued))
         self._show_controls()
-        self.notices.show_notices(scan_notices(self._scans, scope_ids, progress))
+        self._show_queue_state(snapshot.queue)
+        done = queue_notice(self._queue, self._scans)
+        self.notices.show_notices(
+            [*([done] if done else []), *scan_notices(self._scans, scope_ids, progress)]
+        )
         self.model.apply(snapshot.table)
         self._show_empty_state()
         self._sync_inspector()
@@ -504,6 +522,28 @@ class MainWindow(QMainWindow):
         self.retry_button.setVisible(
             self._view is ResultView.ERROR and counts[ResultView.ERROR] > 0
         )
+
+    def _show_queue_state(self, report: QueueReport | None) -> None:
+        self._queue = report
+        self.queue_button.setVisible(report is not None and len(report.scan_ids) > 1)
+        if report is None:
+            return
+        if self._queue_dialog is not None:
+            self._queue_dialog.show_queue(report, self._scans)
+        if (done := queue_notice(report, self._scans)) is not None:
+            self._tell(("done", report.finished_at), "SourceFinder is done", done.text)
+        for scan in self._scans:
+            p = scan.progress
+            stuck = p.state is ScanState.PAUSED and p.issue is not None
+            blocked = p.issue is Issue.BLOCKED and p.state in (ScanState.RUNNING, ScanState.WAITING)
+            if scan.scan_id in report.scan_ids and (stuck or blocked):
+                # Once per queue: a site that stays blocked all night is not news every time.
+                self._tell((report.queue_id, p.message), "SourceFinder needs you", p.message)
+
+    def _tell(self, event: tuple[Any, ...], title: str, text: str) -> None:
+        if event not in self._told:
+            self._told.add(event)
+            self.notifier.tell(title, text)
 
     def _show_scopes(self) -> None:
         scopes = available_scopes(self._scans, self._batch)
@@ -531,6 +571,8 @@ class MainWindow(QMainWindow):
                 parts.append(f"{100 * progress.scanned // progress.discovered}%")
             else:
                 parts.append("still discovering products")
+        elif progress.state is ScanState.QUEUED and progress.discovered:
+            parts[0] = "Continues later"
         elif progress.message and progress.issue is None:
             parts.append(progress.message)
         if progress.unsearched and progress.state.is_active:
@@ -697,10 +739,34 @@ class MainWindow(QMainWindow):
         self.close_inspector()
         self.refresh()
 
+    # queue
+
+    def show_queue(self) -> None:
+        if self._queue is None:
+            return
+        if self._queue_dialog is None:
+            self._queue_dialog = QueueDialog(self._show_file, self)
+            self._queue_dialog.remove_requested.connect(self._drop)
+        self._queue_dialog.show_queue(self._queue, self._scans)
+        self._queue_dialog.show()
+        self._queue_dialog.raise_()
+        self._queue_dialog.activateWindow()
+
+    def _drop(self, scan_id: int) -> None:
+        self._command(lambda: self._controller.drop(scan_id))
+
+    def _show_file(self, path: str) -> None:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent)))
+
     # notices
 
     def _act_on_notice(self, action: Action, scan_ids: tuple[int, ...]) -> None:
-        if action is Action.RESUME:
+        if action is Action.QUEUE:
+            self.show_queue()
+        elif action is Action.FOLDER:
+            if self._queue is not None and self._queue.path:
+                self._show_file(self._queue.path)
+        elif action is Action.RESUME:
             self._command(lambda: self._controller.resume(scan_ids))
         elif action is Action.SEARCH_AGAIN:
             self._retry(scan_ids)

@@ -10,6 +10,8 @@ State: 27 December 2026.
 - **Scan engine**: several stores in a queue, pause, resume, stop, retry, resuming after a crash, batching, retry with
   growing waits, own limit on searches, and an estimate from the measured pace. If one site is blocked, everything
   that does not need it goes on, and the skipped products are searched later in the same scan.
+- **Unattended queue**: a store that waits for a blocked site lets the next one run, failed stores get a second try, the
+  computer stays awake, and the links are saved to a CSV file by themselves.
 - **Search modes**, chosen per scan: *Text First* and *Image Search*.
 - **Sources**: eBay store pages, item pages, Amazon search and Google Lens in a browser the app controls; CSV import;
   an invented demo store.

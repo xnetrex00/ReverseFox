@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
-from sourcefinder.models import Issue, ScanProgress, ScanState, ScanSummary
+from sourcefinder.models import Issue, QueueReport, ScanProgress, ScanState, ScanSummary
 from sourcefinder.ui import theme
 from sourcefinder.ui.text import moment, number, plural, scan_name
 from sourcefinder.ui.widgets import button, icon_button, label
@@ -27,6 +28,8 @@ class Action(Enum):
     RESUME = "Resume Scan"
     SEARCH_AGAIN = "Search Again"
     COVERAGE = "Show Details"
+    FOLDER = "Show in Folder"
+    QUEUE = "Show Queue"
 
 
 @dataclass(frozen=True)
@@ -125,6 +128,43 @@ def scan_notices(
     return result
 
 
+def queue_notice(report: QueueReport | None, scans: Sequence[ScanSummary]) -> Notice | None:
+    """How the queue ended, for someone who comes back in the morning. None while it runs."""
+    if report is None or report.finished_at is None:
+        return None
+    stores = [scan for scan in scans if scan.scan_id in report.scan_ids and not scan.demo]
+    if not stores:
+        return None
+    failed = [scan for scan in stores if scan.progress.state is ScanState.FAILED]
+    if len(stores) == 1:
+        text = f"{scan_name(stores[0])} {'could not be scanned' if failed else 'is done'}."
+    elif failed:
+        names = ", ".join(scan_name(scan) for scan in failed[:3])
+        more = " and others" if len(failed) > 3 else ""
+        done = len(stores) - len(failed)
+        text = (
+            f"{done} of {len(stores)} stores {'is' if done == 1 else 'are'} done."
+            f" {names}{more} could not be scanned."
+        )
+    else:
+        text = f"All {len(stores)} stores are done."
+    actions = []
+    if report.error:
+        text += f" The CSV could not be saved, so please export it. {report.error}"
+    elif report.path is not None:
+        text += f" {plural(report.links, 'link')} saved in {Path(report.path).name}."
+        actions.append(Action.FOLDER)
+    if len(stores) > 1:
+        actions.append(Action.QUEUE)
+    return Notice(
+        f"queue {report.finished_at.isoformat()}",
+        text,
+        "warn" if failed or report.error else "info",
+        tuple(actions),
+        report.scan_ids,
+    )
+
+
 class NoticeArea(QWidget):
     def __init__(self, act: Callable[[Action, tuple[int, ...]], None]) -> None:
         super().__init__()
@@ -165,7 +205,7 @@ class NoticeArea(QWidget):
         row.setSpacing(8)
         mark = QLabel()
         mark.setFixedSize(8, 8)
-        color = theme.BAD if notice.tone == "bad" else theme.WARN
+        color = {"bad": theme.BAD, "info": theme.MUTED}.get(notice.tone, theme.WARN)
         mark.setStyleSheet(f"background: {color}; border-radius: 4px;")
         row.addWidget(mark)
         row.addSpacing(4)

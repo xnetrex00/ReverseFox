@@ -11,7 +11,7 @@ Linux, Python 3.12.13, 4 CPU cores (Xeon, 2.1 GHz), no graphics card.
 
 | Suite | Covers | Result |
 |---|---|---|
-| `tests/core` | ASIN, address and EAN rules, settings, export files, database, scan engine, start of the app | 125 passed |
+| `tests/core` | ASIN, address and EAN rules, settings, export files, database, scan engine, queue of stores, start of the app | 150 passed |
 | `tests/integration` | Whole scans: demo store to CSV, and a real Chromium on local pages imitating eBay, Google Lens and Amazon | 7 passed |
 | `tests/providers` | Page readers, browser control, CSV import, demo store, self-test | 66 passed |
 | `tests/matching` | Text, attributes, codes, pictures, decision rules | 272 passed, 1 skipped (needs the picture model file) |
@@ -50,24 +50,24 @@ the queue, the database and the result queries.
 
 | | 1,000 products | 10,000 products | 100,000 products |
 |---|---|---|---|
-| Time | 3.0 s | 22.6 s | 220.0 s |
-| Products per second | 330 | 442 | 454 |
+| Time | 3.1 s | 22.8 s | 222.7 s |
+| Products per second | 321 | 438 | 449 |
 | Unique links | 700 | 7,000 | 70,000 |
-| Database | 3 MB | 25 MB | 251 MB |
-| Peak memory | 49 MB | 82 MB | 131 MB |
-| Longest gap between two progress updates | 0.26 s | 0.27 s | 1.66 s |
+| Database | 2 MB | 17 MB | 173 MB |
+| Peak memory | 47 MB | 77 MB | 132 MB |
+| Longest gap between two progress updates | 0.76 s | 0.38 s | 0.71 s |
 
 Queries with 100,000 products in the database:
 
 | Query | Time |
 |---|---|
-| One page of results while the scan runs, slowest | 302 ms |
-| Page from the middle of the table | 27 ms |
-| Last page of the links | 38 ms |
-| Text search | 68 ms |
-| Sorting by confidence | 46 ms |
-| Counters | 23 ms |
-| CSV export of 70,000 links | 218 ms |
+| One page of results while the scan runs, slowest | 111 ms |
+| Page from the middle of the table | 34 ms |
+| Last page of the links | 49 ms |
+| Text search | 88 ms |
+| Sorting by confidence | 61 ms |
+| Counters | 39 ms |
+| CSV export of 70,000 links | 369 ms |
 
 **A real scan is far slower**, because the app waits between two pages on purpose. The pauses alone allow at most about
 600 products an hour with Text First and 240 with Image Search. These two figures are calculated from the default
@@ -93,3 +93,5 @@ settings, not measured.
 5. **Import into EZFOX.** The CSV has one link per line and no header. If the import expects something else, the links
    can be pasted.
 6. **Scans that run for days** on a real connection.
+7. **The unattended queue on Windows**: keeping the computer awake, and saving while the CSV is open in another program.
+   The rest of the queue is covered by tests on Linux.

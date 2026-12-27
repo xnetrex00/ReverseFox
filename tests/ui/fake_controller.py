@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
@@ -28,6 +28,7 @@ from sourcefinder.models import (
     Partition,
     PartitionStatus,
     ProviderStatus,
+    QueueReport,
     ResultQuery,
     ResultRow,
     ResultView,
@@ -95,6 +96,7 @@ class FakeController:
         self.rate, self.configured, self.latency = rate, configured, latency
         self.calls: list[tuple[object, ...]] = []
         self.config: AppConfig | None = None
+        self.report: QueueReport | None = None
         self.decisions: dict[str, tuple[Decision, str]] = {}
         self._scans: dict[int, FakeScan] = {}
         self._subscribers: list[Callable[[ScanProgress], None]] = []
@@ -133,7 +135,7 @@ class FakeController:
                     for s in self._scans.values()
                     if s.state in (ScanState.QUEUED, ScanState.RUNNING)
                 ]
-                if not active:
+                if not active or not self.rate:  # rate 0: everything stays as it was set
                     continue
                 scan = active[0]
                 scan.state = ScanState.RUNNING
@@ -196,6 +198,16 @@ class FakeController:
             ScanState.STOPPED,
         )
 
+    def drop(self, scan_id: int) -> None:
+        self.calls.append(("drop", scan_id))
+        with self._lock:
+            assert self._scans[scan_id].state is ScanState.QUEUED
+            del self._scans[scan_id]
+            if self.report is not None:
+                left = tuple(i for i in self.report.scan_ids if i != scan_id)
+                self.report = replace(self.report, scan_ids=left)
+        self._notify()
+
     def retry_failed(self, scan_id: int) -> int:
         self.calls.append(("retry_failed", scan_id))
         with self._lock:
@@ -253,6 +265,9 @@ class FakeController:
 
     # queries
 
+    def queue_report(self) -> QueueReport | None:
+        return self.report
+
     def _selected(self, scan_ids: Sequence[int] | None) -> list[FakeScan]:
         if scan_ids is None:
             return [scan for scan in self._scans.values() if not scan.demo]
@@ -291,7 +306,7 @@ class FakeController:
             review=sum(self._count(s, ResultView.REVIEW) for s in scans),
             errors=sum(self._count(s, ResultView.ERROR) for s in scans),
             unique_links=len(links),
-            eta_seconds=left / self.rate if lead.scanned > 40 else None,
+            eta_seconds=left / self.rate if self.rate and lead.scanned > 40 else None,
             discovery_done=all(s.discovered >= s.total for s in scans),
             coverage_complete=not any(s.truncated for s in scans),
             message=lead.message,

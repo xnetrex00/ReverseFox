@@ -50,6 +50,7 @@ pytestmark = pytest.mark.skipif(
 
 COUNT = 12
 ON_AMAZON = range(10)  # the last two products are not there
+SECOND = 50  # first product number of the other store, whose last two are missing as well
 
 
 def title(n: int) -> str:
@@ -65,7 +66,11 @@ def gtin(n: int) -> str:
     return body + str(-sum(int(d) * (3 if i % 2 else 1) for i, d in enumerate(body)) % 10)
 
 
-def shop_page() -> str:
+def is_on_amazon(n: int) -> bool:
+    return n % SECOND in ON_AMAZON
+
+
+def shop_page(first: int = 0) -> str:
     cards = "".join(
         f"""<li data-listingid="{110000000000 + n}" class="s-card"><div>
         <a class="su-link" href="https://www.ebay.de/itm/{110000000000 + n}">
@@ -73,7 +78,7 @@ def shop_page() -> str:
         <a class="su-link" href="https://www.ebay.de/itm/{110000000000 + n}">
         <div role="heading" class="s-card__title"><span>{title(n)}</span></div></a>
         <span class="s-card__price">EUR 19,99</span></div></li>"""
-        for n in range(COUNT)
+        for n in range(first, first + COUNT)
     )
     return f"""<h1 class="srp-controls__count-heading"><span class="BOLD">{COUNT}</span>
         Ergebnisse</h1><div id="srp-river-results"><ul class="srp-results">{cards}</ul></div>
@@ -103,7 +108,7 @@ def amazon_page(numbers: list[int]) -> str:
 
 
 def lens_page(n: int) -> str:
-    link = f"https://www.amazon.de/x/dp/{asin(n)}?th=1" if n in ON_AMAZON else "https://obi.de/1"
+    link = f"https://www.amazon.de/x/dp/{asin(n)}?th=1" if is_on_amazon(n) else "https://obi.de/1"
     return f'<div id="search"><a href="{link}"><div role="heading">{title(n)}</div></a></div>'
 
 
@@ -139,11 +144,14 @@ class Sites:
             if self.block("Amazon"):
                 return 200, "<h4>Geben Sie die angezeigten Zeichen im Bild ein:</h4>"
             text = query["k"]
+            known = [*ON_AMAZON, *(SECOND + n for n in ON_AMAZON)]
             return 200, amazon_page(
-                [n for n in ON_AMAZON if normalize_gtin(text) == normalize_gtin(gtin(n))]
+                [n for n in known if normalize_gtin(text) == normalize_gtin(gtin(n))]
             )
         if parts.path == "/uploadbyurl":
             self.loads["Google"] += 1
+            if self.block("Google"):
+                return 429, "Unser System hat ungewöhnlichen Datenverkehr festgestellt."
             number = int(query["url"].split("/Pic")[1].split("/")[0])
             return 200, lens_page(number)
         if parts.path.startswith("/itm/"):
@@ -151,7 +159,7 @@ class Sites:
             return 200, item_page(int(parts.path.split("/")[2]) - 110000000000)
         if "_ssn" in query:
             self.loads["shop"] += 1
-            return 200, shop_page()
+            return 200, shop_page(SECOND if query["_ssn"] == "second_shop" else 0)
         return 404, ""
 
 
@@ -270,3 +278,61 @@ def test_captcha_in_the_middle(controller: Controller, sites: Sites) -> None:
     end = wait(controller, finished)
     assert (end.scanned, end.unsearched) == (COUNT, 0)
     assert set(controller.links()) == expected_links()
+
+
+def test_two_stores_overnight(
+    sites: Sites, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each store starts and closes the browser, with one profile, while Google is blocked."""
+    started: list[Browser] = []
+
+    def start(delays: dict[str, float]) -> Browser:
+        started.append(
+            LocalBrowser(
+                dict.fromkeys(delays, 0.0),
+                profile=tmp_path / "profile",
+                executable=browser_path(),
+                headless=True,
+            )
+        )
+        return started[-1]
+
+    monkeypatch.setattr("sourcefinder.providers.browser.Browser", start)
+    monkeypatch.setattr("sourcefinder.engine.scan._PATIENCE", 0.0)
+    controller = Controller(
+        Store(tmp_path / "scan.db"),
+        AppConfig(),
+        Components(
+            lambda source, config: EbayShopProvider(config, base=sites.base),
+            lambda source, config: [
+                AmazonSearchProvider(config, base=sites.base),
+                GoogleLensProvider(config, base=sites.base),
+            ],
+            lambda source, config: create_matcher(config, NoPictures()),
+            lambda config: [],
+        ),
+        tmp_path / "csv",
+    )
+    try:
+        sites.block = lambda site: site == "Google"
+        ids = controller.start(["nordwick_shop", "second_shop"])
+        wait(controller, lambda p: p.state is ScanState.WAITING and p.scanned == 20)
+        assert sites.loads == {"shop": 2, "item": 2 * COUNT, "Amazon": 2 * (COUNT + 2), "Google": 1}
+        assert len(started) >= 2
+
+        sites.block = lambda site: False
+        controller.resume()
+        end = wait(controller, finished)
+        assert (end.scanned, end.matches, end.unsearched) == (2 * COUNT, 20, 0)
+        assert sites.loads["Google"] == 5
+        report = controller.queue_report()
+        assert report is not None and report.finished_at is not None and report.path is not None
+        assert report.scan_ids == tuple(ids)
+        links = Path(report.path).read_text("utf-8").split()
+        assert sorted(links) == sorted(
+            f"https://www.amazon.de/dp/{asin(n + first)}"
+            for first in (0, SECOND)
+            for n in range(10)
+        )
+    finally:
+        controller.shutdown()

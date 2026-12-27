@@ -18,6 +18,7 @@ from .models import (
     MatchResult,
     Partition,
     ProviderStatus,
+    QueueReport,
     ResultQuery,
     ResultRow,
     ReviewItem,
@@ -239,8 +240,9 @@ class ScanController(Protocol):
     ) -> list[int]:
         """Queue one scan per input and return their ids. They run one after another.
 
-        An input is a store address, a profile address, a seller name or the path of a .csv
-        file. ValueError if it is empty.
+        A scan started while others are running or waiting joins their queue. An input is a
+        store address, a profile address, a seller name or the path of a .csv file. ValueError
+        if it is empty.
         """
         ...
 
@@ -249,12 +251,17 @@ class ScanController(Protocol):
     def resume(self, scan_ids: Sequence[int] | None = None) -> None:
         """Continue the paused run, or queue stopped, interrupted or failed scans again.
 
+        Queued scans run in the order in which they were created, whatever the order here.
         While the engine waits for a blocked site, this makes it try again right away.
         """
         ...
 
     def stop(self) -> None:
         """End the running scan and drop queued ones. Progress stays; resume works later."""
+        ...
+
+    def drop(self, scan_id: int) -> None:
+        """Take a queued scan out of the queue. It is deleted unless it has products already."""
         ...
 
     def retry_failed(self, scan_id: int) -> int:
@@ -299,6 +306,10 @@ class ScanController(Protocol):
 
     def progress(self, scan_ids: Sequence[int] | None = None) -> ScanProgress | None:
         """Counts added up over the scans; ``unique_links`` is deduplicated across them."""
+        ...
+
+    def queue_report(self) -> QueueReport | None:
+        """The current or last queue. None if nothing has run since the app was started."""
         ...
 
     def partitions(self, scan_id: int) -> list[Partition]: ...

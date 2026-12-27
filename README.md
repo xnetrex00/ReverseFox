@@ -30,6 +30,23 @@ exist, and they are never part of the export over all stores.
 A missing product is better than a wrong link: a contradiction in EAN, model, size, colour, capacity or pack quantity
 always prevents an exact match.
 
+### Several stores, for example overnight
+
+Enter several stores, one per line, and press **Start Scan** once. They run one after another in one queue, and more
+can be added while it runs. **Queue** shows how each store is doing and takes out stores that have not started.
+
+- **Saved by itself.** All links of the queue go into one CSV file in `Documents\SourceFinder`. It is brought up to
+  date every five minutes and after each store. Products that need a review are not in it: approve them and use
+  *Export CSV*.
+- **Awake.** Windows does not go to sleep by itself during a scan. Closing the lid or running on battery can still do
+  that.
+- **Trouble.** A store that does not exist is skipped. One that fails for another reason gets a second try at the end.
+  If a store only waits for a blocked search site, the next one runs meanwhile. If eBay itself blocks, all of them wait.
+- **The end.** A Windows notification and a message in the window say how many stores are done and where the file is.
+
+After a restart of the computer, *Resume Scan* continues the queue and its file. Folder, saving and staying awake are in
+Settings under *Unattended scans*.
+
 ### Export
 
 CSV has one column and no header; the header `amazon_url` can be turned on in Settings. TXT (one link per line) and a
@@ -61,9 +78,10 @@ conditions is your decision. Details are in [docs/providers.md](docs/providers.m
 
 ## Data on your computer
 
-Everything stays in `%LOCALAPPDATA%\SourceFinder`: the database, settings, logs, and the app's own browser profile.
-Pictures are compared in memory and never saved. Uninstalling the app keeps this folder, so that an update or a new
-installation still has your scans. Delete the folder to remove everything.
+Everything stays on your computer: the CSV files in `Documents\SourceFinder`, and the database, settings, logs and the
+app's own browser profile in `%LOCALAPPDATA%\SourceFinder`.
+Pictures are compared in memory and never saved. Uninstalling the app keeps both folders, so that an update or a new
+installation still has your scans. Delete them to remove everything.
 
 ## Development
 

@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import IO
 
-from .config import AppConfig, data_dir, load_config
+from .config import AppConfig, data_dir, default_csv_folder, load_config
 from .db import Store
 from .engine import Components, Controller
 from .interfaces import Matcher
@@ -22,8 +22,15 @@ log = logging.getLogger(__name__)
 DATABASE = "sourcefinder.db"
 
 
-def create_controller(config: AppConfig | None = None, database: Path | None = None) -> Controller:
-    """The complete engine without a window. Call ``shutdown()`` when done."""
+def create_controller(
+    config: AppConfig | None = None,
+    database: Path | None = None,
+    csv_folder: Path | None = None,
+) -> Controller:
+    """The complete engine without a window. Call ``shutdown()`` when done.
+
+    It saves the links of its queues by itself only if it gets a ``csv_folder``.
+    """
     from . import providers
 
     config = config or load_config()
@@ -36,6 +43,7 @@ def create_controller(config: AppConfig | None = None, database: Path | None = N
             matcher=_create_matcher,
             provider_status=providers.provider_status,
         ),
+        csv_folder,
     )
 
 
@@ -115,7 +123,7 @@ def main() -> int:
         return 0
     try:
         config = load_config()
-        controller = create_controller(config)
+        controller = create_controller(config, csv_folder=default_csv_folder())
     except Exception as exc:
         log.exception("Start failed")
         _show_error(f"SourceFinder could not start: {exc}")
