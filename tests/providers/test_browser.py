@@ -348,11 +348,14 @@ async def test_error_pages_are_not_a_block_until_they_pile_up(pages, monkeypatch
 
 
 async def test_pages_that_fail_together_count_once(pages):
-    async def answer(*_):
+    async def answer(path, _):
+        if path == "/good":
+            return "<h1>x</h1>"
         await asyncio.sleep(0.3)
         return 503, "Service Unavailable"
 
     async with Site(answer) as site:
+        await pages.load("Amazon", f"{site.base}/good", "h1")  # the first page goes alone
         loads = (pages.load("Amazon", f"{site.base}/{n}", "h1") for n in range(3))
         results = await asyncio.gather(*loads, return_exceptions=True)
     assert [type(r) for r in results] == [PageFailed] * 3
@@ -401,7 +404,6 @@ async def test_pace_and_failures(tmp_path):
     browser = Browser({"eBay": 0.6}, profile=tmp_path, executable=_executable(), headless=True)
     try:
         async with Site(lambda path, _: "<h1>x</h1>") as site:
-            await browser.load("eBay", f"{site.base}/first", "h1")
             await asyncio.gather(
                 *(browser.load("eBay", f"{site.base}/{n}", "h1") for n in range(3))
             )
@@ -437,6 +439,28 @@ async def test_opening_a_tab_is_not_part_of_the_pause(tmp_path, monkeypatch):
     finally:
         await browser.close()
     assert second - first >= 0.5, (starts, site.requests)
+
+
+async def test_the_first_page_goes_alone(tmp_path):
+    """Edge held the first pages back for 2.7 s after its start and then requested them at once."""
+    browser = Browser({"eBay": 0.6}, profile=tmp_path, executable=_executable(), headless=True)
+    try:
+        await browser.version()
+        ready = time.monotonic() + 1.5
+
+        async def hold(route):
+            await asyncio.sleep(max(0.0, ready - time.monotonic()))
+            await route.continue_()
+
+        await browser._context.route("**/*", hold)
+        async with Site(lambda path, _: "<h1>x</h1>") as site:
+            await asyncio.gather(
+                *(browser.load("eBay", f"{site.base}/{n}", "h1") for n in range(3))
+            )
+            times = [t for _, _, t in site.requests]
+    finally:
+        await browser.close()
+    assert all(b - a >= 0.5 for a, b in itertools.pairwise(times)), times
 
 
 async def test_pages_of_one_site_load_side_by_side(pages):

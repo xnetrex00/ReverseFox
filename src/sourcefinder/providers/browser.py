@@ -216,6 +216,11 @@ class _Site:
         self.lanes = asyncio.Semaphore(LANES.get(name, 1))
         self.turn = asyncio.Lock()
         self.next_start = 0.0
+        #: No page since the browser was started.
+        self.fresh = True
+        #: Not set while the first page is on its way.
+        self.first_answered = asyncio.Event()
+        self.first_answered.set()
         self.idle: list[Page] = []
         self.question: _Question | None = None
         #: One for each time the site was given a long rest.
@@ -315,6 +320,9 @@ class Browser:
 
         async with at.lanes:
             async with at.turn:
+                # A browser that has just started may hold its first pages back for seconds and then
+                # request them all at once. So the first page goes alone.
+                await at.first_answered.wait()
                 stop_if_blocked()
                 # Trouble on another tab may put the start off while this one waits.
                 while (wait := at.next_start - time.monotonic()) > 0:
@@ -323,6 +331,9 @@ class Browser:
                 # Opening a tab takes time, which must not count as part of the pause.
                 tab = await self._tab_or_raise(at)
                 at.next_start = time.monotonic() + at.pace.seconds
+                if at.fresh:
+                    at.fresh = False
+                    at.first_answered.clear()
             return await self._load(at, tab, url, ready, grows)
 
     async def _tab_or_raise(self, site: _Site) -> Page:
@@ -341,10 +352,15 @@ class Browser:
         name, started = site.name, time.monotonic()
         try:
             self.loads[name] = self.loads.get(name, 0) + 1
-            response = await tab.goto(
-                url, wait_until="domcontentloaded", timeout=LOAD_TIMEOUT * 1000
-            )
-            loaded = time.monotonic()
+            try:
+                response = await tab.goto(
+                    url, wait_until="domcontentloaded", timeout=LOAD_TIMEOUT * 1000
+                )
+            finally:
+                loaded = time.monotonic()
+                if not site.first_answered.is_set():
+                    site.next_start = max(site.next_start, loaded + site.pace.seconds)
+                    site.first_answered.set()
             visit = _Visit(url, started, ready, response)
             await self._check(site, tab, visit)
             try:
@@ -625,6 +641,7 @@ class Browser:
         for site in self._sites.values():
             site.idle.clear()
             site.question = None
+            site.fresh = True
 
     async def _window_closed(self, tab: Page | None) -> None:
         """After a tab has gone: whether only the tab was closed or the whole window."""
