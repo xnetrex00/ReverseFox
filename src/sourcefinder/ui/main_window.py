@@ -603,7 +603,11 @@ class MainWindow(QMainWindow):
     def _resumable(self) -> list[int]:
         ids = self._scope.scan_ids if self._scope else ()
         return [
-            s.scan_id for s in self._scans if s.scan_id in ids and s.progress.state.is_resumable
+            s.scan_id
+            for s in self._scans
+            if s.scan_id in ids
+            and s.progress.state.is_resumable
+            and s.progress.issue is not Issue.INVALID_STORE  # a wrong link stays wrong
         ]
 
     def _show_controls(self) -> None:

@@ -122,6 +122,34 @@ MIGRATIONS = [
     ALTER TABLE scans ADD COLUMN queue_id INTEGER;
     UPDATE scans SET queue_id = id;
     """,
+    # Scanning a store again: what is known already, and what was exported before.
+    """
+    ALTER TABLE scans ADD COLUMN full_scan INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE listings ADD COLUMN known INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE listings ADD COLUMN due INTEGER NOT NULL DEFAULT 0;
+    DROP INDEX listings_pending;
+    CREATE INDEX listings_pending ON listings (scan_id, due, id) WHERE done = 0;
+    ALTER TABLE matches ADD COLUMN reused INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX matches_reused ON matches (scan_id) WHERE reused;
+    ALTER TABLE lookups ADD COLUMN stored_at REAL NOT NULL DEFAULT 0;
+    ALTER TABLE exported_asins ADD COLUMN scan_id INTEGER;
+    """,
+    # Every search answer is kept as it was given. Products used to be shared between answers,
+    # so what a product was judged by depended on which search had returned it last.
+    """
+    DROP TABLE lookups;
+    DROP TABLE candidates;
+    CREATE TABLE answers (
+        provider TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        key TEXT NOT NULL,
+        candidates BLOB NOT NULL,
+        stored_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        PRIMARY KEY (provider, kind, key)
+    );
+    CREATE INDEX answers_expiry ON answers (expires_at);
+    """,
 ]
 
 

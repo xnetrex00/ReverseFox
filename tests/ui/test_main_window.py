@@ -170,6 +170,18 @@ def test_block_names_the_site_and_offers_a_way_on(harness: Harness, state: ScanS
     wait_until(lambda: calls(controller, "resume") == [("resume", (1,))])
 
 
+def test_a_store_that_does_not_exist_cannot_be_resumed(harness: Harness) -> None:
+    controller = FakeController()
+    controller.add("gone", 0, state=ScanState.FAILED, issue=Issue.INVALID_STORE)
+    window = harness.open(controller)
+    assert not window.pause_button.isEnabled()
+    assert window.pause_button.text() == "Pause Scan"
+    controller.set(1, issue=Issue.UNKNOWN)
+    harness.settle(window)
+    assert window.pause_button.isEnabled()
+    assert window.pause_button.text() == "Resume Scan"
+
+
 def test_engine_events_add_what_the_store_does_not_know(harness: Harness) -> None:
     controller = FakeController()
     controller.add("shop", 1000, 200, state=ScanState.WAITING)

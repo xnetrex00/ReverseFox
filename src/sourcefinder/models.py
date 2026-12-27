@@ -280,6 +280,10 @@ class ScanProgress:
     issue: Issue | None = None
     #: When the engine tries again by itself. None if it does not have to, or not without help.
     resumes_at: datetime | None = None
+    #: Listings that are unchanged since an earlier scan, whose results were taken over.
+    reused: int = 0
+    #: Unique links that no export of an earlier scan contained.
+    new_links: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,6 +300,8 @@ class ScanSummary:
     updated_at: datetime
     progress: ScanProgress
     mode: SearchMode = SearchMode.CASCADE
+    #: True once a newer scan of the same store replaces this one. Not part of "every scan".
+    outdated: bool = False
 
 
 class ResultView(StrEnum):
@@ -313,7 +319,7 @@ class ResultView(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class ResultQuery:
-    #: None means every scan except demo scans.
+    #: None means the latest scan of every store, without demo scans.
     scan_ids: tuple[int, ...] | None = None
     view: ResultView = ResultView.ALL
     text: str = ""
@@ -373,6 +379,8 @@ class ExportReport:
     duplicates: int = 0
     #: Results left out because they still need a review.
     pending_review: int = 0
+    #: Links left out because an earlier scan's export contained them.
+    exported_before: int = 0
 
 
 @dataclass(frozen=True, slots=True)

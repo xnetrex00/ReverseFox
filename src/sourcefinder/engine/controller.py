@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..config import AppConfig
-from ..db.store import Store
+from ..db.store import ScanRecord, Store
 from ..export import write_links
 from ..identifiers import amazon_url, asin_from_url, normalize_asin
 from ..interfaces import (
@@ -87,6 +87,8 @@ class Controller:
         self._last_usage: dict[str, Usage] = {}
         #: What only the running scan knows: waits, blocks and the time estimate.
         self._live: ScanProgress | None = None
+        #: Counts of scans at rest, so that a long history does not slow the window down.
+        self._at_rest: dict[int, tuple[object, ScanProgress]] = {}
         self._csv_folder = csv_folder
         #: The current queue. Stays after its end, for the report.
         self._file: QueueFile | None = None
@@ -307,6 +309,7 @@ class Controller:
         *,
         demo: bool = False,
         mode: SearchMode = SearchMode.CASCADE,
+        full: bool = False,
     ) -> list[int]:
         texts = [text.strip().strip('"') for text in inputs]
         if not texts or not all(texts):
@@ -317,7 +320,7 @@ class Controller:
             is_file = text.lower().endswith(".csv")
             source = Source.DEMO if demo else Source.CSV if is_file else Source.EBAY
             label = Path(text).name if is_file else text
-            scan_ids.append(self._store.create_scan(source, text, label, mode, queue_id))
+            scan_ids.append(self._store.create_scan(source, text, label, mode, queue_id, full=full))
             queue_id = queue_id or scan_ids[0]
         self._post(lambda: self._enqueue(scan_ids))
         return scan_ids
@@ -428,6 +431,7 @@ class Controller:
     # ----------------------------------------------------------------- queries
 
     def scans(self) -> list[ScanSummary]:
+        outdated = self._store.outdated_scans()
         return [
             ScanSummary(
                 scan_id=scan.id,
@@ -436,17 +440,23 @@ class Controller:
                 label=scan.label,
                 demo=scan.demo,
                 mode=scan.mode,
+                outdated=scan.id in outdated,
                 created_at=scan.created_at,
                 updated_at=scan.updated_at,
-                progress=self._stored_progress([scan.id], scan.id),
+                progress=self._progress_at_rest(scan)
+                if not scan.state.is_active
+                else self._stored_progress([scan.id], scan.id),
             )
             for scan in self._store.scans()
         ]
 
     def progress(self, scan_ids: Sequence[int] | None = None) -> ScanProgress | None:
-        scans = [
-            s for s in self._store.scans() if (not s.demo if scan_ids is None else s.id in scan_ids)
-        ]
+        scans = self._store.scans()
+        if scan_ids is None:
+            outdated = self._store.outdated_scans()
+            scans = [s for s in scans if not s.demo and s.id not in outdated]
+        else:
+            scans = [s for s in scans if s.id in scan_ids]
         if not scans:
             return None
         # What is going on right now, else what comes next, else the newest.
@@ -466,6 +476,14 @@ class Controller:
             eta_seconds=live.eta_seconds,
         )
 
+    def _progress_at_rest(self, scan: ScanRecord) -> ScanProgress:
+        """Counted once until the scan, a decision or an export changes something."""
+        stamp = (scan.updated_at, self._store.edits)
+        known = self._at_rest.get(scan.id)
+        if known is None or known[0] != stamp:
+            known = self._at_rest[scan.id] = stamp, self._stored_progress([scan.id], scan.id)
+        return known[1]
+
     def _stored_progress(self, scan_ids: Sequence[int], lead_id: int) -> ScanProgress:
         scan, counts = self._store.scan(lead_id), self._store.counts(scan_ids)
         return ScanProgress(
@@ -484,6 +502,8 @@ class Controller:
             coverage_complete=scan.coverage_complete,
             message=scan.message,
             issue=scan.issue,
+            reused=counts.reused,
+            new_links=counts.new_links,
         )
 
     def queue_report(self) -> QueueReport | None:
@@ -510,13 +530,18 @@ class Controller:
         fmt: ExportFormat = ExportFormat.CSV,
         header: bool = False,
         scan_ids: Sequence[int] | None = None,
+        only_new: bool = False,
     ) -> ExportReport:
-        written = write_links(path, self._store.link_asins(scan_ids), fmt, header)
-        self._store.mark_exported(written)
+        asins = self._store.link_asins(scan_ids, only_new)
+        if only_new and not asins:
+            raise ValueError("There are no new links since the last export.")
+        written = write_links(path, asins, fmt, header)
+        self._store.mark_exported(written, scan_ids)
         counts = self._store.counts(scan_ids)
         return ExportReport(
             path=str(path),
             count=len(written),
+            exported_before=counts.unique_links - len(written),
             duplicates=counts.links - counts.unique_links,
             pending_review=counts.review,
         )

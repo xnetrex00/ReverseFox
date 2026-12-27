@@ -22,7 +22,6 @@ from sourcefinder.models import Issue, QueueReport, ScanState, ScanSummary
 from sourcefinder.ui.text import STATE_LABELS, moment, number, plural, scan_name
 from sourcefinder.ui.widgets import button, icon_button, label, resize_on_screen, set_tone
 
-
 #: Sellers can have long names. The button at the end of the row must stay in sight.
 NAME_WIDTH = 220
 

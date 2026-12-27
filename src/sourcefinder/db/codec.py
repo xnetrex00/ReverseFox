@@ -5,9 +5,15 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import re
+import zlib
+from collections.abc import Sequence
 from typing import Any
 
 from ..models import Candidate, Evidence, Listing, MatchResult, MatchStatus, Verdict
+
+#: eBay delivers one picture in several sizes and formats, under addresses that share its id.
+_EBAY_PICTURE = re.compile(r"ebayimg\.com/(?:.+/)?[gz]/([^/?#]+)/")
 
 
 def _pack(obj: Any) -> dict[str, Any]:
@@ -37,12 +43,13 @@ def load_listing(text: str) -> Listing:
     return _unpack(Listing, {"listing_id": "", "seller": "", "title": "", **json.loads(text)})
 
 
-def dump_candidate(candidate: Candidate) -> str:
-    return _dumps(_pack(candidate))
+def dump_candidates(candidates: Sequence[Candidate]) -> bytes:
+    """Compressed, because a large store leaves a million of them."""
+    return zlib.compress(_dumps([_pack(c) for c in candidates]).encode())
 
 
-def load_candidate(text: str) -> Candidate:
-    return _unpack(Candidate, json.loads(text))
+def load_candidates(data: bytes) -> list[Candidate]:
+    return [_unpack(Candidate, raw) for raw in json.loads(zlib.decompress(data))]
 
 
 def dump_result(result: MatchResult) -> str:
@@ -71,11 +78,31 @@ def load_result(
     )
 
 
+def with_details(listing: Listing, earlier: Listing) -> Listing:
+    """``listing`` as the store lists it now, with what its own page said in an earlier scan."""
+    if listing.enriched or not earlier.enriched:
+        return listing
+    return dataclasses.replace(
+        earlier,
+        seller=listing.seller,
+        title=listing.title,
+        url=listing.url,
+        price=listing.price,
+        currency=listing.currency,
+    )
+
+
+def picture_key(url: str) -> str:
+    """The same for every address of one picture, as far as the address tells."""
+    found = _EBAY_PICTURE.search(url)
+    return found[1] if found else url
+
+
 def fingerprint(listing: Listing) -> str:
     """Changes when the seller changes what is being sold. Price does not count."""
     parts = (
         listing.title,
-        sorted(listing.image_urls),
+        sorted(map(picture_key, listing.image_urls)),
         sorted(listing.gtins),
         listing.brand,
         listing.mpn,
@@ -87,3 +114,12 @@ def fingerprint(listing: Listing) -> str:
         listing.variation_id,
     )
     return hashlib.blake2b(_dumps(parts).encode(), digest_size=12).hexdigest()
+
+
+def changed_part(old: Listing, new: Listing) -> str:
+    """What made the fingerprint change, for the log."""
+    if old.title != new.title:
+        return "title"
+    if [picture_key(u) for u in old.image_urls[:1]] != [picture_key(u) for u in new.image_urls[:1]]:
+        return "picture"
+    return "variation" if old.variation_id != new.variation_id else "details"

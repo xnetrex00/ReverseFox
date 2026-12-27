@@ -66,6 +66,10 @@ def peak_memory() -> str:
     return f"peak memory {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e3:.0f} MB"
 
 
+def database_size(folder: Path) -> float:
+    return sum(p.stat().st_size for p in folder.glob("load.db*")) / 1e6
+
+
 def timed(work) -> float:
     started = time.perf_counter()
     work()
@@ -130,12 +134,25 @@ def test_large_store(tmp_path: Path, count: int) -> None:
         "counters": timed(lambda: controller.progress([scan_id])),
         "export": timed(lambda: controller.export(export, scan_ids=[scan_id])),
     }
+    size = database_size(tmp_path)
+
+    started = time.perf_counter()
+    (again,) = controller.start([f"demo:{count}"], demo=True)
+    while (progress := controller.progress([again])) and progress.state.is_active:
+        time.sleep(0.1)
+    seconds_again = time.perf_counter() - started
+    assert progress is not None
+    assert (progress.scanned, progress.reused, progress.errors) == (count, count, 0)
+    assert set(controller.links([again])) == set(links)
     controller.shutdown()
-    size = sum(p.stat().st_size for p in tmp_path.glob("load.db*")) / 1e6
     print(
         f"\n{count:>7,} listings: {seconds:.1f} s, {count / seconds:,.0f}/s, "
         f"{len(links):,} links, database {size:.0f} MB, {peak_memory()}, "
         f"longest gap between updates {max(gaps):.2f} s"
+    )
+    print(
+        f"        the same store again: {seconds_again:.1f} s, "
+        f"database {database_size(tmp_path):.0f} MB"
     )
     for name, value in timings.items():
         print(f"        {name}: {value:.0f} ms")

@@ -66,6 +66,24 @@ def test_demo_store_from_start_to_csv(
     assert controller.links() == []
 
 
+def test_the_same_store_gives_the_same_results(controller: Controller) -> None:
+    """Whatever order the searches happen to finish in."""
+
+    def judged(scan_id: int) -> dict[str, tuple[object, ...]]:
+        found = {}
+        for row in controller.results(ResultQuery((scan_id,)), 0, 1000):
+            item = controller.detail(scan_id, row.listing_id)
+            assert item is not None
+            found[row.listing_id] = (row.status, row.asin, row.confidence, item.result.evidence)
+        return found
+
+    first, _ = run(controller, "demo:400")
+    (second,) = controller.start(["demo:400"], demo=True, full=True)
+    end = wait(controller, second)
+    assert (end.scanned, end.reused) == (400, 0)
+    assert judged(first) == judged(second)
+
+
 def test_stores_that_share_products_share_links(controller: Controller) -> None:
     first, _ = run(controller, "demo:40:north")
     second, _ = run(controller, "demo:140:south")

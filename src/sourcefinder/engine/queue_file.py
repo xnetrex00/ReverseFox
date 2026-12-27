@@ -46,7 +46,8 @@ class QueueFile:
         if self._folder is None or not config.queue.save_csv:
             return
         scans = [s for s in self._store.scans() if s.id in self.report.scan_ids and not s.demo]
-        asins = self._store.link_asins([s.id for s in scans])
+        scan_ids = [s.id for s in scans]
+        asins = self._store.link_asins(scan_ids, only_new=config.export_new_only)
         if not asins:
             return
         if asins != self._saved or not self._path or not self._path.exists():
@@ -64,7 +65,7 @@ class QueueFile:
             self._saved = asins
             self.report = replace(self.report, path=str(self._path), links=len(asins), error="")
         if final:
-            self._store.mark_exported(asins)
+            self._store.mark_exported(asins, scan_ids)
 
     @staticmethod
     def _write(path: Path, asins: list[str], header: bool, final: bool) -> Path:

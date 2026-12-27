@@ -6,10 +6,11 @@ gets its own connection, so the UI can page through results while the engine wri
 
 from __future__ import annotations
 
-import json
+import logging
 import sqlite3
 import threading
 import time
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -37,12 +38,22 @@ from ..models import (
     Usage,
 )
 from . import codec
+from .reuse import Reuse, Step
 from .schema import migrate
+
+log = logging.getLogger(__name__)
 
 #: SQLite allows more, but short statements keep the statement cache useful.
 _CHUNK = 500
 #: Stored in a rejection that means "nothing fits" instead of "not this product".
 _ANY_ASIN = ""
+#: What a match says, apart from the scan it belongs to.
+_RESULT_COLUMNS = (
+    "listing_id, status, confidence, asin, amazon_title, result, error, searched, decision,"
+    " link_asin, matcher_version, matched_at"
+)
+#: Condition on ``e``, the export record of a link: no other scan's export contained it.
+_NEW_LINK = "(e.asin IS NULL OR COALESCE(e.scan_id, 0) IN ({scans}))"
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +74,8 @@ class ScanRecord:
     updated_at: datetime
     #: The first scan of the queue that this one belongs to.
     queue_id: int
+    #: Search everything, whatever earlier scans found.
+    full: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +90,10 @@ class Counts:
     #: Rows that go into the export, before deduplication.
     links: int = 0
     unique_links: int = 0
+    #: Unique links that no export of another scan contained.
+    new_links: int = 0
+    #: Results taken over from an earlier scan.
+    reused: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +101,8 @@ class PendingListing:
     row: int
     listing: Listing
     fingerprint: str
+    #: Unchanged since an earlier scan, so what is stored about it still holds.
+    known: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,8 +116,6 @@ class FinishedListing:
     listing: Listing | None = None
     #: False if the automatic search was not available, so the result says nothing yet.
     searched: bool = True
-    #: When the match was made. Reused results keep their original time.
-    matched_at: float | None = None
 
 
 def _marks(values: Sequence[Any]) -> str:
@@ -117,6 +134,8 @@ class Store:
         self._local = threading.local()
         self._readers: list[sqlite3.Connection] = []
         self._closed = False
+        #: Grows with everything that changes the counts of a scan at rest.
+        self.edits = 0
         self._db = self._connect()
         try:
             self._db.execute("PRAGMA journal_mode = WAL")
@@ -139,7 +158,7 @@ class Store:
         return db
 
     @contextmanager
-    def _write(self) -> Iterator[sqlite3.Connection]:
+    def _write(self, *, edit: bool = False) -> Iterator[sqlite3.Connection]:
         """One transaction: everything inside is stored, or nothing."""
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
@@ -149,6 +168,7 @@ class Store:
                 self._db.execute("ROLLBACK")
                 raise
             self._db.execute("COMMIT")
+            self.edits += edit
 
     @property
     def _read(self) -> sqlite3.Connection:
@@ -181,14 +201,15 @@ class Store:
         label: str,
         mode: SearchMode = SearchMode.CASCADE,
         queue_id: int | None = None,
+        full: bool = False,
     ) -> int:
         """Add a scan to a queue. Without ``queue_id`` it is the first of a new one."""
         now = time.time()
         with self._write() as db:
             cursor = db.execute(
                 "INSERT INTO scans"
-                " (source, demo, mode, input_text, label, state, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?)",
+                " (source, demo, mode, input_text, label, state, full_scan, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
                 (
                     source,
                     source is Source.DEMO,
@@ -196,6 +217,7 @@ class Store:
                     input_text,
                     label,
                     ScanState.QUEUED,
+                    full,
                     now,
                     now,
                 ),
@@ -224,6 +246,20 @@ class Store:
         rows = self._read.execute("SELECT * FROM scans ORDER BY id DESC")
         return [self._scan_record(r) for r in rows]
 
+    def outdated_scans(self) -> set[int]:
+        """Scans that a newer one of the same store has replaced.
+
+        That takes as long as the newer one needs to read the store, because it takes over what
+        is known on the way. A full scan replaces the others only when it is complete.
+        """
+        rows = self._read.execute(
+            "SELECT id FROM scans s WHERE EXISTS (SELECT 1 FROM scans n WHERE n.id > s.id"
+            " AND n.source = s.source AND n.seller_ref = s.seller_ref COLLATE NOCASE"
+            " AND n.discovery_done AND (n.state = ? OR NOT n.full_scan))",
+            (ScanState.COMPLETED,),
+        )
+        return {r["id"] for r in rows}
+
     @staticmethod
     def _scan_record(r: sqlite3.Row) -> ScanRecord:
         coverage = r["coverage_complete"]
@@ -243,6 +279,7 @@ class Store:
             created_at=datetime.fromtimestamp(r["created_at"], UTC),
             updated_at=datetime.fromtimestamp(r["updated_at"], UTC),
             queue_id=r["queue_id"],
+            full=bool(r["full_scan"]),
         )
 
     def delete_scan(self, scan_id: int) -> None:
@@ -273,10 +310,15 @@ class Store:
         listings: Iterable[Listing],
         partition: Partition,
         max_age: int | None = None,
+        reuse: Reuse | None = None,
     ) -> int:
-        """Store a page and its partition state together. Returns how many listings are new."""
+        """Store a page and its partition state together. Returns how many listings are new.
+
+        With ``reuse``, listings that an earlier scan has settled get its result right away.
+        """
         expires = None if max_age is None else time.time() + max_age
         with self._write() as db:
+            last_row = db.execute("SELECT COALESCE(MAX(id), 0) FROM listings").fetchone()[0]
             before = db.total_changes
             db.executemany(
                 "INSERT OR IGNORE INTO listings"
@@ -296,6 +338,8 @@ class Store:
                 ),
             )
             added = db.total_changes - before
+            if reuse is not None:
+                self._take_over(db, scan_id, last_row, reuse)
             db.execute(
                 "INSERT INTO partitions"
                 " (scan_id, key, status, expected, retrieved, cursor, parent, detail)"
@@ -316,6 +360,67 @@ class Store:
             )
         return added
 
+    def _take_over(self, db: sqlite3.Connection, scan_id: int, last_row: int, reuse: Reuse) -> None:
+        """Use what earlier scans know about the listings stored after ``last_row``."""
+        rows = db.execute(
+            "SELECT id, listing_id, fingerprint, payload FROM listings"
+            " WHERE scan_id = ? AND id > ?",
+            (scan_id, last_row),
+        ).fetchall()
+        steps: Counter[str] = Counter()
+        for chunk in _chunks(rows):
+            earlier: dict[str, list[sqlite3.Row]] = {}
+            for r in db.execute(
+                "SELECT m.id, m.listing_row, m.listing_id, m.status, m.searched, m.decision,"
+                " m.matcher_version, m.matched_at, l.fingerprint"
+                " FROM matches m JOIN listings l ON l.id = m.listing_row"
+                " JOIN scans s ON s.id = m.scan_id"
+                f" WHERE m.listing_id IN ({_marks(chunk)}) AND m.scan_id != ? AND s.source = ?"
+                " ORDER BY m.id DESC",
+                (*(row["listing_id"] for row in chunk), scan_id, reuse.source),
+            ):
+                earlier.setdefault(r["listing_id"], []).append(r)
+            for row in chunk:
+                if not (known := earlier.get(row["listing_id"])):
+                    steps["new"] += 1
+                    continue
+                listing = codec.load_listing(row["payload"])
+                same = [r for r in known if r["fingerprint"] == row["fingerprint"]]
+                if not same:
+                    old = self._stored_listing(db, known[0]["listing_row"])
+                    steps[f"changed {codec.changed_part(old, listing)}"] += 1
+                    continue
+                match, step = reuse.choose(same)
+                steps[step.name.lower().replace("_", " ")] += 1
+                listing = codec.with_details(
+                    listing, self._stored_listing(db, match["listing_row"])
+                )
+                db.execute(
+                    "UPDATE listings SET payload = ?, done = ?, due = ?, known = ? WHERE id = ?",
+                    (
+                        codec.dump_listing(listing),
+                        step is Step.TAKE_OVER,
+                        step is Step.SEARCH_AGAIN,
+                        step is Step.DECIDE_AGAIN,
+                        row["id"],
+                    ),
+                )
+                if step is Step.TAKE_OVER:
+                    # The fingerprint is the same, so the user's decision applies as it stands.
+                    db.execute(
+                        f"INSERT INTO matches (listing_row, scan_id, reused, {_RESULT_COLUMNS})"
+                        f" SELECT ?, ?, 1, {_RESULT_COLUMNS} FROM matches WHERE id = ?",
+                        (row["id"], scan_id, match["id"]),
+                    )
+        if steps:
+            summary = ", ".join(f"{n} {step}" for step, n in steps.most_common())
+            log.info("Scan %d, %d listings: %s", scan_id, len(rows), summary)
+
+    @staticmethod
+    def _stored_listing(db: sqlite3.Connection, row: int) -> Listing:
+        payload = db.execute("SELECT payload FROM listings WHERE id = ?", (row,)).fetchone()[0]
+        return codec.load_listing(payload)
+
     def partitions(self, scan_id: int) -> list[Partition]:
         rows = self._read.execute(
             "SELECT * FROM partitions WHERE scan_id = ? ORDER BY rowid", (scan_id,)
@@ -335,56 +440,26 @@ class Store:
 
     # ----------------------------------------------------------------- work queue
 
-    def pending(self, scan_id: int, after_row: int, limit: int) -> list[PendingListing]:
-        """Next unprocessed listings, in the order they were found."""
+    def pending(
+        self, scan_id: int, after_row: int, limit: int, due: bool | None = None
+    ) -> list[PendingListing]:
+        """Next unprocessed listings, in the order they were found.
+
+        ``due`` picks those without a match that get another search only because the last one is
+        long ago, or all but those.
+        """
+        which = "" if due is None else f" AND due = {int(due)}"
         rows = self._read.execute(
-            "SELECT id, payload, fingerprint FROM listings"
-            " WHERE scan_id = ? AND done = 0 AND id > ? ORDER BY id LIMIT ?",
+            "SELECT id, payload, fingerprint, known FROM listings"
+            f" WHERE scan_id = ? AND done = 0{which} AND id > ? ORDER BY id LIMIT ?",
             (scan_id, after_row, limit),
         )
         return [
-            PendingListing(r["id"], codec.load_listing(r["payload"]), r["fingerprint"])
+            PendingListing(
+                r["id"], codec.load_listing(r["payload"]), r["fingerprint"], bool(r["known"])
+            )
             for r in rows
         ]
-
-    def reusable(
-        self,
-        items: Sequence[PendingListing],
-        source: Source,
-        matcher_version: str,
-        matched_after: float,
-        no_match_after: float,
-    ) -> dict[int, FinishedListing]:
-        """Finished results of earlier scans for unchanged listings, by listing row."""
-        found: dict[int, FinishedListing] = {}
-        for item in items:
-            r = self._read.execute(
-                "SELECT m.* FROM matches m"
-                " JOIN listings l ON l.id = m.listing_row JOIN scans s ON s.id = m.scan_id"
-                " WHERE m.listing_id = ? AND l.fingerprint = ? AND m.matcher_version = ?"
-                " AND s.source = ? AND m.status != 'error' AND m.searched"
-                " AND m.matched_at > CASE m.status WHEN 'not_found' THEN ? ELSE ? END"
-                " ORDER BY m.matched_at DESC LIMIT 1",
-                (
-                    item.listing.listing_id,
-                    item.fingerprint,
-                    matcher_version,
-                    source,
-                    no_match_after,
-                    matched_after,
-                ),
-            ).fetchone()
-            if r is not None:
-                found[item.row] = FinishedListing(
-                    row=item.row,
-                    listing_id=r["listing_id"],
-                    fingerprint=item.fingerprint,
-                    result=codec.load_result(
-                        r["listing_id"], r["status"], r["confidence"], r["error"], r["result"]
-                    ),
-                    matched_at=r["matched_at"],
-                )
-        return found
 
     def save_results(
         self, scan_id: int, finished: Sequence[FinishedListing], matcher_version: str
@@ -397,16 +472,15 @@ class Store:
                     f.result, decisions.get(f.listing_id, ()), f.fingerprint
                 )
                 db.execute(
-                    "INSERT INTO matches (listing_row, scan_id, listing_id, status, confidence,"
-                    " asin, amazon_title, result, error, searched, decision, link_asin,"
-                    " matcher_version, matched_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                    f"INSERT INTO matches (listing_row, scan_id, {_RESULT_COLUMNS})"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
                     " ON CONFLICT (listing_row) DO UPDATE SET status = excluded.status,"
                     " confidence = excluded.confidence, asin = excluded.asin,"
                     " amazon_title = excluded.amazon_title, result = excluded.result,"
                     " error = excluded.error, searched = excluded.searched,"
                     " decision = excluded.decision,"
                     " link_asin = excluded.link_asin, matcher_version = excluded.matcher_version,"
-                    " matched_at = excluded.matched_at",
+                    " matched_at = excluded.matched_at, reused = 0",
                     (
                         f.row,
                         scan_id,
@@ -421,22 +495,15 @@ class Store:
                         decision,
                         link,
                         matcher_version,
-                        f.matched_at or now,
+                        now,
                     ),
                 )
-                if f.result.status is not MatchStatus.EXACT:
-                    payload = None if f.listing is None else codec.dump_listing(f.listing)
-                    db.execute(
-                        "UPDATE listings SET done = 1, payload = COALESCE(?, payload) WHERE id = ?",
-                        (payload, f.row),
-                    )
-                else:
-                    # Settled: images, description and attributes have served their purpose.
-                    db.execute(
-                        "UPDATE listings SET done = 1, payload = '{}', expires_at = NULL"
-                        " WHERE id = ?",
-                        (f.row,),
-                    )
+                # The details stay: they spare the next scan of the store the listing's page.
+                payload = None if f.listing is None else codec.dump_listing(f.listing)
+                db.execute(
+                    "UPDATE listings SET done = 1, payload = COALESCE(?, payload) WHERE id = ?",
+                    (payload, f.row),
+                )
 
     def requeue(self, scan_id: int, errors: bool = True) -> int:
         """Queue unsearched and failed listings again, unless the user has settled them."""
@@ -444,7 +511,7 @@ class Store:
         if errors:
             unfinished = f"({unfinished} OR status = 'error')"
         which = f"scan_id = ? AND decision = 'none' AND {unfinished}"
-        with self._write() as db:
+        with self._write(edit=True) as db:
             count = db.execute(
                 "UPDATE listings SET done = 0 WHERE id IN"
                 f" (SELECT listing_row FROM matches WHERE {which})",
@@ -461,60 +528,33 @@ class Store:
         kind: str,
         found: Mapping[str, Sequence[Candidate]],
         max_age: float,
-        empty_max_age: float,
     ) -> None:
         """Remember what a lookup returned, including that it returned nothing."""
         now = time.time()
         with self._write() as db:
             db.executemany(
-                "INSERT OR REPLACE INTO candidates VALUES (?,?,?,?)",
+                "INSERT OR REPLACE INTO answers"
+                " (provider, kind, key, candidates, stored_at, expires_at) VALUES (?,?,?,?,?,?)",
                 (
-                    (provider, c.asin, codec.dump_candidate(c), now + max_age)
-                    for candidates in found.values()
-                    for c in candidates
-                ),
-            )
-            db.executemany(
-                "INSERT OR REPLACE INTO lookups VALUES (?,?,?,?,?)",
-                (
-                    (
-                        provider,
-                        kind,
-                        key,
-                        json.dumps([c.asin for c in candidates]),
-                        now + (max_age if candidates else min(max_age, empty_max_age)),
-                    )
+                    (provider, kind, key, codec.dump_candidates(candidates), now, now + max_age)
                     for key, candidates in found.items()
                 ),
             )
 
     def cached_candidates(
-        self, provider: str, kind: str, keys: Sequence[str]
+        self, provider: str, kind: str, keys: Sequence[str], since: float = 0.0
     ) -> dict[str, list[Candidate]]:
-        """Earlier answers by key. Keys without a valid entry are missing in the result."""
+        """Answers given after ``since``, by key. Keys without one are missing in the result."""
         now = time.time()
-        lookups: dict[str, list[str]] = {}
+        answers: dict[str, list[Candidate]] = {}
         for chunk in _chunks(keys):
             for r in self._read.execute(
-                "SELECT key, asins FROM lookups WHERE provider = ? AND kind = ?"
-                f" AND key IN ({_marks(chunk)}) AND expires_at > ?",
-                (provider, kind, *chunk, now),
+                "SELECT key, candidates FROM answers WHERE provider = ? AND kind = ?"
+                f" AND key IN ({_marks(chunk)}) AND expires_at > ? AND stored_at >= ?",
+                (provider, kind, *chunk, now, since),
             ):
-                lookups[r["key"]] = json.loads(r["asins"])
-        asins = sorted({a for values in lookups.values() for a in values})
-        payloads: dict[str, Candidate] = {}
-        for chunk in _chunks(asins):
-            for r in self._read.execute(
-                "SELECT asin, payload FROM candidates WHERE provider = ?"
-                f" AND asin IN ({_marks(chunk)}) AND expires_at > ?",
-                (provider, *chunk, now),
-            ):
-                payloads[r["asin"]] = codec.load_candidate(r["payload"])
-        return {
-            key: [payloads[a] for a in values]
-            for key, values in lookups.items()
-            if all(a in payloads for a in values)
-        }
+                answers[r["key"]] = codec.load_candidates(r["candidates"])
+        return answers
 
     def purge_expired(self) -> None:
         """Drop provider data that has reached the end of its permitted storage time.
@@ -523,8 +563,7 @@ class Store:
         """
         now = time.time()
         with self._write() as db:
-            db.execute("DELETE FROM candidates WHERE expires_at <= ?", (now,))
-            db.execute("DELETE FROM lookups WHERE expires_at <= ?", (now,))
+            db.execute("DELETE FROM answers WHERE expires_at <= ?", (now,))
             db.execute(
                 "UPDATE listings SET payload = '{}', expires_at = NULL"
                 " WHERE done = 1 AND expires_at <= ?",
@@ -548,7 +587,7 @@ class Store:
     def decide(self, listing_id: str, asin: str, decision: Decision) -> None:
         """Record the user's choice and apply it to the listing's results in every scan."""
         asin = normalize_asin(asin) or ""
-        with self._write() as db:
+        with self._write(edit=True) as db:
             matches = self._matches_of(db, listing_id)
             known = {
                 c.asin: c.title
@@ -562,11 +601,11 @@ class Store:
 
     def assign(self, listing_id: str, asin: str) -> None:
         """Approve a product that the user found without the app's help."""
-        with self._write() as db:
+        with self._write(edit=True) as db:
             self._record(db, self._last_match(db, listing_id), asin, Decision.APPROVED, None)
 
     def skip(self, listing_id: str) -> None:
-        with self._write() as db:
+        with self._write(edit=True) as db:
             self._record(db, self._last_match(db, listing_id), _ANY_ASIN, Decision.REJECTED, None)
 
     def _last_match(self, db: sqlite3.Connection, listing_id: str) -> sqlite3.Row:
@@ -595,7 +634,7 @@ class Store:
         self._apply_decisions(db, listing_id)
 
     def clear_decision(self, listing_id: str) -> None:
-        with self._write() as db:
+        with self._write(edit=True) as db:
             db.execute("DELETE FROM decisions WHERE listing_id = ?", (listing_id,))
             self._apply_decisions(db, listing_id)
 
@@ -626,9 +665,11 @@ class Store:
     # ----------------------------------------------------------------- results
 
     def _scope(self, scan_ids: Sequence[int] | None) -> tuple[str, list[int]]:
-        """SQL condition on ``m.scan_id``. None means every scan except demo scans."""
+        """SQL condition on ``m.scan_id``. None means the latest scan of every real store."""
         if scan_ids is None:
-            scan_ids = [r["id"] for r in self._read.execute("SELECT id FROM scans WHERE demo = 0")]
+            real = [r["id"] for r in self._read.execute("SELECT id FROM scans WHERE demo = 0")]
+            outdated = self.outdated_scans()
+            scan_ids = [scan_id for scan_id in real if scan_id not in outdated]
         return f"m.scan_id IN ({_marks(scan_ids)})", list(scan_ids)
 
     def _where(self, query: ResultQuery) -> tuple[str, list[Any]]:
@@ -735,6 +776,15 @@ class Store:
             f" WHERE {where} AND m.link_asin IS NOT NULL",
             values,
         ).fetchone()
+        old_links = db.execute(
+            "SELECT COUNT(DISTINCT m.link_asin) FROM matches m"
+            " JOIN exported_asins e ON e.asin = m.link_asin"
+            f" WHERE {where} AND NOT {_NEW_LINK.format(scans=_marks(values))}",
+            (*values, *values),
+        ).fetchone()[0]
+        reused = db.execute(
+            f"SELECT COUNT(*) FROM matches m WHERE {where} AND m.reused", values
+        ).fetchone()[0]
         discovered = db.execute(
             f"SELECT COUNT(*) FROM listings m WHERE {where}", values
         ).fetchone()[0]
@@ -747,25 +797,39 @@ class Store:
             unsearched=unsearched,
             links=links[0],
             unique_links=links[1],
+            new_links=links[1] - old_links,
+            reused=reused,
         )
 
-    def link_asins(self, scan_ids: Sequence[int] | None) -> list[str]:
-        """ASINs to export, each once, in the order they were first found."""
+    def link_asins(self, scan_ids: Sequence[int] | None, only_new: bool = False) -> list[str]:
+        """ASINs to export, each once, in the order they were first found.
+
+        ``only_new`` leaves out what an export of another scan contained. Exporting the same
+        scan twice therefore gives the same links.
+        """
         where, values = self._scope(scan_ids)
+        if only_new:
+            where += f" AND {_NEW_LINK.format(scans=_marks(values))}"
+            values = values * 2
         rows = self._read.execute(
-            f"SELECT m.link_asin FROM matches m WHERE {where} AND m.link_asin IS NOT NULL"
+            "SELECT m.link_asin FROM matches m LEFT JOIN exported_asins e ON e.asin = m.link_asin"
+            f" WHERE {where} AND m.link_asin IS NOT NULL"
             " GROUP BY m.link_asin ORDER BY MIN(m.id)",
             values,
         )
         return [r["link_asin"] for r in rows]
 
-    def mark_exported(self, asins: Sequence[str]) -> None:
+    def mark_exported(self, asins: Sequence[str], scan_ids: Sequence[int] | None) -> None:
+        """Remember an export of ``scan_ids``, and for each ASIN the scan it first came from."""
         now = time.time()
-        with self._write() as db:
+        where, values = self._scope(scan_ids)
+        with self._write(edit=True) as db:
             db.executemany(
-                "INSERT INTO exported_asins VALUES (?,?,?)"
+                "INSERT INTO exported_asins (asin, first_exported_at, last_exported_at, scan_id)"
+                " VALUES (?, ?, ?,"
+                f" (SELECT MIN(m.scan_id) FROM matches m WHERE {where} AND m.link_asin = ?))"
                 " ON CONFLICT (asin) DO UPDATE SET last_exported_at = excluded.last_exported_at",
-                ((a, now, now) for a in asins),
+                ((a, now, now, *values, a) for a in asins),
             )
 
     # ----------------------------------------------------------------- usage

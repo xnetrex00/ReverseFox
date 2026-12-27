@@ -14,11 +14,14 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from typing import Any
+from weakref import WeakValueDictionary
 
 from ..config import AppConfig
+from ..db.codec import picture_key
+from ..db.reuse import Reuse
 from ..db.store import Counts, FinishedListing, PendingListing, Store
 from ..identifiers import normalize_gtin
 from ..interfaces import (
@@ -117,10 +120,6 @@ class ScanRun:
         self._scan = store.scan(scan_id)
         self._config = config
         self._matcher = matcher
-        #: "Not found" says something only about the providers that were asked.
-        self._version = "+".join(
-            [matcher.version, self._scan.mode, *sorted(p.name for p in candidate_providers)]
-        )
         self._publish = publish
         self._outages = {} if outages is None else outages
         self._others_ready = others_ready
@@ -137,6 +136,7 @@ class ScanRun:
         self._idle_providers = [p for p in candidate_providers if not p.capabilities & used]
         self._gates = [self._gate(p, limit) for p in candidate_providers if p.capabilities & used]
         self._all_gates: list[ProviderGate[Any]] = [self._source_gate, *self._gates]
+        self._reuse = self._reuse_rules()
 
         #: SQLite and GPU work each get one thread; reads for progress must not wait for writes.
         self._writer = ThreadPoolExecutor(1, "db-writer")
@@ -158,6 +158,10 @@ class ScanRun:
             )
             for gate in self._with(CAP_IDENTIFIER)
         }
+        #: One lock per question that is being asked, so that the next one finds the answer.
+        self._asking: WeakValueDictionary[tuple[str, str, str], asyncio.Lock] = (
+            WeakValueDictionary()
+        )
         self._decider = Batcher(
             self._match_batch, max(16, config.matching.image_batch_size), delay=0.02, parallel=1
         )
@@ -194,6 +198,20 @@ class ScanRun:
             max_attempts=self._config.engine.max_attempts,
             requests_left=left,
             outage=self._outages.setdefault(provider.name, Outage()),
+        )
+
+    def _reuse_rules(self) -> Reuse:
+        settings = asdict(self._config.matching)
+        for name in ("device", "image_batch_size"):  # these change the speed, not the result
+            del settings[name]
+        asked = [self._scan.mode, *sorted(gate.name for gate in self._gates)]
+        if self._scan.mode is SearchMode.CASCADE and self._config.search.read_item_pages:
+            asked.append("item_pages")
+        return Reuse(
+            source=self._scan.source,
+            rules=" ".join([self._matcher.version, *(f"{k}={v}" for k, v in settings.items())]),
+            search="+".join(asked),
+            no_match_after=time.time() - self._config.engine.reuse_no_match_days * _DAY,
         )
 
     def _with(self, capability: str) -> list[ProviderGate[CandidateProvider]]:
@@ -361,13 +379,20 @@ class ScanRun:
             p.key: p for p in await self._in(self._reader, self._store.partitions, self.scan_id)
         }
         max_age = self._listings.policy().max_age_seconds
+        reuse = None if self._scan.full else self._reuse
         pages = self._listings.discover(seller, list(known.values()))
         async with AsyncExitStack() as cleanup:
             if (close := getattr(pages, "aclose", None)) is not None:
                 cleanup.push_async_callback(close)
             async for listings, partition in pages:
                 await self._in(
-                    self._writer, self._store.save_page, self.scan_id, listings, partition, max_age
+                    self._writer,
+                    self._store.save_page,
+                    self.scan_id,
+                    listings,
+                    partition,
+                    max_age,
+                    reuse,
                 )
                 if not known.keys() - {partition.key} and listings and listings[0].seller:
                     label = listings[0].seller
@@ -384,33 +409,35 @@ class ScanRun:
     # ----------------------------------------------------------------- work
 
     async def _work(self) -> None:
-        """Feed unprocessed listings to a bounded number of workers."""
+        """Feed unprocessed listings to a bounded number of workers.
+
+        New and changed ones come first. Those that were searched without success a while ago
+        get their next try once the whole store has been read and nothing else is waiting.
+        """
         slots = asyncio.Semaphore(self._config.engine.listing_concurrency)
-        last_row = 0
+        last_row, due = 0, False
         async with asyncio.TaskGroup() as workers:
             while True:
                 discovery_done = self._discovery_done
                 self._new_listings.clear()
                 items = await self._in(
-                    self._reader, self._store.pending, self.scan_id, last_row, _FEED
+                    self._reader, self._store.pending, self.scan_id, last_row, _FEED, due
                 )
                 if not items:
                     if not discovery_done:
                         await self._new_listings.wait()
+                    elif not due:
+                        last_row, due = 0, True
                     elif self._active:
                         await asyncio.wait(self._active)
                     elif not await self._another_round():
                         return
                     else:
-                        last_row = 0
+                        last_row, due = 0, False
                     continue
                 last_row = items[-1].row
-                reused = await self._reusable(items)
                 for item in items:
                     await self._running.wait()
-                    if (earlier := reused.get(item.row)) is not None:
-                        self._finish(earlier)
-                        continue
                     await self._search_possible(item.listing)
                     await slots.acquire()
                     task = workers.create_task(self._process(item))
@@ -479,24 +506,19 @@ class ScanRun:
     def _needs_details(self, listing: Listing) -> bool:
         return not listing.enriched and self._scan.mode is SearchMode.CASCADE
 
-    async def _reusable(self, items: list[PendingListing]) -> dict[int, FinishedListing]:
-        engine, now = self._config.engine, time.time()
-        return await self._in(
-            self._reader,
-            self._store.reusable,
-            items,
-            self._scan.source,
-            self._version,
-            now - engine.reuse_match_days * _DAY,
-            now - engine.reuse_no_match_days * _DAY,
-        )
+    def _oldest_answer(self, item: PendingListing) -> float:
+        """An answer from the cache counts for this listing if it was given after this time."""
+        if self._scan.full:
+            return self._scan.created_at.timestamp()
+        # A known listing needs another decision, not another search.
+        return 0.0 if item.known else self._reuse.no_match_after
 
     async def _process(self, item: PendingListing) -> None:
         listing, searched = item.listing, True
         try:
             if self._needs_details(listing):
                 listing = await self._enricher.submit(listing)
-            result, searched = await self._find(listing)
+            result, searched = await self._find(listing, self._oldest_answer(item))
         except ProviderError as exc:
             result = _error(item.listing.listing_id, str(exc))
         except Suspend as exc:
@@ -518,7 +540,7 @@ class ScanRun:
             )
         )
 
-    async def _find(self, listing: Listing) -> tuple[MatchResult, bool]:
+    async def _find(self, listing: Listing, since: float) -> tuple[MatchResult, bool]:
         """The search cascade, cheapest step first. Stops at the first exact match.
 
         Also says whether the search took place. A search service that is out of quota does not
@@ -541,11 +563,11 @@ class ScanRun:
                 result = await self._decide(listing, list(candidates.values()))
             return result is not None and result.status is MatchStatus.EXACT
 
-        for request in self._text_requests(listing):
+        for request in self._text_requests(listing, since):
             if await finds_exact(request):
                 break
         if result is None or result.status is MatchStatus.NOT_FOUND:
-            for request in self._image_requests(listing):
+            for request in self._image_requests(listing, since):
                 if await finds_exact(request):
                     break
 
@@ -554,31 +576,32 @@ class ScanRun:
             result = _not_found(listing.listing_id, reason)
         return result, searched
 
-    def _text_requests(self, listing: Listing) -> Iterator[_Request]:
+    def _text_requests(self, listing: Listing, since: float) -> Iterator[_Request]:
         if self._scan.mode is SearchMode.IMAGE:
             return
         if codes := self._matcher.identifiers(listing):
             for gate in self._with(CAP_IDENTIFIER):
-                yield partial(self._by_codes, gate, codes)
+                yield partial(self._by_codes, gate, codes, since)
         engine = self._config.engine
         limit = engine.max_candidates
         for query in self._matcher.queries(listing)[: engine.max_keyword_queries]:
             for gate in self._with(CAP_KEYWORD):
                 request = partial(gate.provider.by_keywords, query, limit)
-                yield partial(self._cached, gate, "keyword", f"{limit}:{query}", request)
+                yield partial(self._cached, gate, "keyword", f"{limit}:{query}", since, request)
 
-    def _image_requests(self, listing: Listing) -> Iterator[_Request]:
+    def _image_requests(self, listing: Listing, since: float) -> Iterator[_Request]:
         for url in listing.image_urls[:1]:
             for gate in self._with(CAP_IMAGE):
-                yield partial(
-                    self._cached, gate, "image", url, partial(gate.provider.by_image, url)
-                )
+                request = partial(gate.provider.by_image, url)
+                yield partial(self._cached, gate, "image", picture_key(url), since, request)
 
     async def _by_codes(
-        self, gate: ProviderGate[CandidateProvider], codes: list[str]
+        self, gate: ProviderGate[CandidateProvider], codes: list[str], since: float
     ) -> list[Candidate]:
         lookup = self._code_lookups[gate.name]
-        found = await asyncio.gather(*(lookup.submit(code) for code in codes))
+        found = await asyncio.gather(
+            *(self._once(gate, "code", c, since, partial(lookup.submit, c)) for c in codes)
+        )
         return [candidate for part in found for candidate in part]
 
     async def _decide(self, listing: Listing, candidates: list[Candidate]) -> MatchResult:
@@ -593,48 +616,60 @@ class ScanRun:
     async def _identifier_batch(
         self, gate: ProviderGate[CandidateProvider], codes: list[str]
     ) -> list[list[Candidate]]:
-        unique = list(dict.fromkeys(codes))
-        found = await self._in(
-            self._reader, self._store.cached_candidates, gate.name, "code", unique
-        )
-        if missing := [c for c in unique if c not in found]:
-            answer = await gate.call(partial(gate.provider.by_identifiers, missing), _CALL_TIMEOUT)
-            by_code: dict[str, list[Candidate]] = {code: [] for code in missing}
-            for candidate in answer:
-                for code in {normalize_gtin(g) for g in candidate.gtins}:
-                    if code in by_code:
-                        by_code[code].append(candidate)
-            await self._remember(gate, "code", by_code)
-            found.update(by_code)
-        return [found[code] for code in codes]
+        found = await gate.call(partial(gate.provider.by_identifiers, codes), _CALL_TIMEOUT)
+        by_code: dict[str, list[Candidate]] = {code: [] for code in codes}
+        for candidate in found:
+            for code in {normalize_gtin(g) for g in candidate.gtins}:
+                if code in by_code:
+                    by_code[code].append(candidate)
+        await self._remember(gate, "code", by_code)
+        return [by_code[code] for code in codes]
 
     async def _cached(
-        self, gate: ProviderGate[CandidateProvider], kind: str, key: str, request: _Request
+        self,
+        gate: ProviderGate[CandidateProvider],
+        kind: str,
+        key: str,
+        since: float,
+        request: _Request,
     ) -> list[Candidate]:
-        found = await self._in(self._reader, self._store.cached_candidates, gate.name, kind, [key])
-        if key not in found:
-            found = {key: await gate.call(request, _CALL_TIMEOUT)}
-            await self._remember(gate, kind, found)
-        return found[key]
+        async def ask() -> list[Candidate]:
+            found = await gate.call(request, _CALL_TIMEOUT)
+            await self._remember(gate, kind, {key: found})
+            return found
+
+        return await self._once(gate, kind, key, since, ask)
+
+    async def _once(
+        self,
+        gate: ProviderGate[CandidateProvider],
+        kind: str,
+        key: str,
+        since: float,
+        ask: _Request,
+    ) -> list[Candidate]:
+        """The stored answer, or a new one.
+
+        Listings with the same question wait for each other: the first one asks, and the rest
+        find its answer. If the site is blocked, the gate turns them away without a page load.
+        """
+        lock = self._asking.setdefault((gate.name, kind, key), asyncio.Lock())
+        async with lock:
+            known = await self._in(
+                self._reader, self._store.cached_candidates, gate.name, kind, [key], since
+            )
+            return known[key] if key in known else await ask()
 
     async def _remember(
         self, gate: ProviderGate[CandidateProvider], kind: str, found: dict[str, list[Candidate]]
     ) -> None:
-        policy, engine = gate.provider.policy(), self._config.engine
+        policy = gate.provider.policy()
         if not policy.may_persist:
             return
-        max_age = engine.reuse_match_days * _DAY
+        max_age = self._config.engine.keep_answers_days * _DAY
         if policy.max_age_seconds is not None:
             max_age = min(max_age, policy.max_age_seconds)
-        await self._in(
-            self._writer,
-            self._store.save_candidates,
-            gate.name,
-            kind,
-            found,
-            max_age,
-            engine.reuse_no_match_days * _DAY,
-        )
+        await self._in(self._writer, self._store.save_candidates, gate.name, kind, found, max_age)
 
     async def _match_batch(self, jobs: list[MatchJob]) -> list[MatchResult]:
         try:
@@ -659,7 +694,7 @@ class ScanRun:
         while self._finished:
             batch, self._finished = self._finished[:_FLUSH_SIZE], self._finished[_FLUSH_SIZE:]
             await self._in(
-                self._writer, self._store.save_results, self.scan_id, batch, self._version
+                self._writer, self._store.save_results, self.scan_id, batch, self._reuse.version
             )
         for gate in self._all_gates:
             requests, tokens = gate.unrecorded_usage()
@@ -711,6 +746,8 @@ class ScanRun:
             message=trouble.message if trouble else "",
             issue=trouble.issue if trouble else None,
             resumes_at=trouble.resumes_at if trouble else None,
+            reused=counts.reused,
+            new_links=counts.new_links,
         )
 
     def _eta(self, counts: Counts) -> float | None:
@@ -721,12 +758,13 @@ class ScanRun:
             self._samples.popleft()
         since, finished_then = self._samples[0]
         finished = self._searched_total - finished_then
-        total = counts.discovered
+        remaining: float = counts.discovered - counts.scanned
         if not self._discovery_done:
-            if self._expected is None:
+            if self._expected is None or not counts.discovered:
                 return None
-            total = max(total, self._expected)
-        remaining = max(0, total - counts.scanned)
+            # The rest of the store probably has as many known listings as the part read so far.
+            to_search = 1 - counts.reused / counts.discovered
+            remaining += max(0, self._expected - counts.discovered) * to_search
         if finished < 10 or now - since < 3:
             return None
         return remaining * (now - since) / finished

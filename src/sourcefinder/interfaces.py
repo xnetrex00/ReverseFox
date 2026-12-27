@@ -227,7 +227,8 @@ class ScanController(Protocol):
     """What the UI uses. Every method is synchronous and may be called from any thread.
 
     Commands post to the engine thread, return at once and report through ``subscribe``.
-    Queries read the database. ``scan_ids=None`` means every scan except demo scans.
+    Queries read the database. ``scan_ids=None`` means the latest scan of every store, without
+    demo scans.
     """
 
     # commands
@@ -237,12 +238,17 @@ class ScanController(Protocol):
         *,
         demo: bool = False,
         mode: SearchMode = SearchMode.CASCADE,
+        full: bool = False,
     ) -> list[int]:
         """Queue one scan per input and return their ids. They run one after another.
 
         A scan started while others are running or waiting joins their queue. An input is a
         store address, a profile address, a seller name or the path of a .csv file. ValueError
         if it is empty.
+
+        If the store was scanned before, only new and changed listings are searched, and the
+        results of the others are taken over. ``full`` searches everything again. The user's
+        decisions hold either way.
         """
         ...
 
@@ -330,7 +336,14 @@ class ScanController(Protocol):
         fmt: ExportFormat = ExportFormat.CSV,
         header: bool = False,
         scan_ids: Sequence[int] | None = None,
-    ) -> ExportReport: ...
+        only_new: bool = False,
+    ) -> ExportReport:
+        """Write the links to a file and remember them as exported.
+
+        ``only_new`` leaves out links that an export of another scan contained. ValueError if
+        none is left; then no file is written.
+        """
+        ...
 
     def usage(self) -> list[Usage]:
         """Consumption per provider: today's requests and tokens, and what is left."""

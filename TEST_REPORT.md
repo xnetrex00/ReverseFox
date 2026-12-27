@@ -11,11 +11,11 @@ Linux, Python 3.12.13, 4 CPU cores (Xeon, 2.1 GHz), no graphics card.
 
 | Suite | Covers | Result |
 |---|---|---|
-| `tests/core` | ASIN, address and EAN rules, settings, export files, database, scan engine, queue of stores, start of the app | 150 passed |
-| `tests/integration` | Whole scans: demo store to CSV, and a real Chromium on local pages imitating eBay, Google Lens and Amazon | 7 passed |
+| `tests/core` | ASIN, address and EAN rules, settings, export files, database, scan engine, queue of stores, start of the app | 150 passed, 2 skipped (run on Windows only) |
+| `tests/integration` | Whole scans: demo store to CSV, and a real Chromium on local pages imitating eBay, Google Lens and Amazon | 8 passed |
 | `tests/providers` | Page readers, browser control, CSV import, demo store, self-test | 66 passed |
 | `tests/matching` | Text, attributes, codes, pictures, decision rules | 272 passed, 1 skipped (needs the picture model file) |
-| `tests/ui` | Window, results table, review, settings, notices | 70 passed |
+| `tests/ui` | Window, results table, review, settings, queue, notices | 83 passed |
 
 `ruff check` reports nothing. `mypy --strict` reports nothing for the database, engine and export, and 13 messages in the
 picture, text recognition and window code, mostly about missing or changed type stubs of libraries.

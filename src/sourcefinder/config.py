@@ -65,9 +65,11 @@ class EngineConfig:
     max_keyword_queries: int = 1
     max_candidates: int = 10
     max_attempts: int = 3
-    #: Finished results are reused for this long if the listing is unchanged.
-    reuse_match_days: int = 30
-    reuse_no_match_days: int = 7
+    #: Scanning a store again searches only new and changed listings. Matches of the others are
+    #: kept, and those without a match are searched again after this time.
+    reuse_no_match_days: int = 30
+    #: How long search answers are stored. After a change of the settings they spare the search.
+    keep_answers_days: int = 365
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +92,8 @@ class AppConfig:
     engine: EngineConfig = field(default_factory=EngineConfig)
     queue: QueueConfig = field(default_factory=QueueConfig)
     export_header: bool = False
+    #: Leave links out of an export that an earlier scan's export contained.
+    export_new_only: bool = True
 
 
 def data_dir() -> Path:

@@ -2,7 +2,6 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
-import time
 from pathlib import Path
 
 import pytest
@@ -241,46 +240,6 @@ def test_decisions_carry_over_to_the_next_scan(store: Store) -> None:
     assert store.link_asins([second]) == [A]
 
 
-def test_results_are_reused_only_when_nothing_changed(store: Store) -> None:
-    first = new_scan(store, listing(1), listing(2), listing(3), listing(4))
-    finish(
-        store,
-        first,
-        match(1, A),
-        match(2, B),
-        match(3, None, MatchStatus.NOT_FOUND),
-        match(4, None, MatchStatus.ERROR),
-    )
-    second = new_scan(store, listing(1), listing(2, "Neuer Titel"), listing(3), listing(4))
-    items = store.pending(second, 0, 10)
-
-    def reused(version: str = "v1", source: Source = Source.EBAY, no_match_after: float = 0):
-        found = store.reusable(items, source, version, 0, no_match_after)
-        return [f.listing_id for f in found.values()]
-
-    assert reused() == ["v1|1|0", "v1|3|0"]
-    assert reused(no_match_after=time.time() + 1) == ["v1|1|0"]
-    assert reused(version="v2") == []
-    assert reused(source=Source.DEMO) == []
-
-
-def test_reuse_does_not_extend_the_age_of_a_match(store: Store) -> None:
-    first = new_scan(store, listing(1))
-    item = store.pending(first, 0, 1)[0]
-    store.save_results(
-        first,
-        [FinishedListing(item.row, "v1|1|0", item.fingerprint, match(1, A), matched_at=1000.0)],
-        "v1",
-    )
-    second = new_scan(store, listing(1))
-    items = store.pending(second, 0, 1)
-    found = store.reusable(items, Source.EBAY, "v1", 0, 0)
-    store.save_results(second, list(found.values()), "v1")
-    third = new_scan(store, listing(1))
-    items = store.pending(third, 0, 1)
-    assert store.reusable(items, Source.EBAY, "v1", 1001, 1001) == {}
-
-
 def test_views_search_and_paging(store: Store) -> None:
     scan_id = new_scan(store, *(listing(i) for i in range(1, 7)), listing(7, "100% Wolle_x"))
     finish(
@@ -315,14 +274,14 @@ def test_views_search_and_paging(store: Store) -> None:
     assert [r.ebay_title for r in store.results(ResultQuery(), 2, 2)] == ["Produkt 3", "Produkt 4"]
 
 
-def test_settled_listings_lose_their_details(store: Store) -> None:
+def test_details_stay_for_the_next_scan(store: Store) -> None:
     scan_id = new_scan(store, listing(1), listing(2))
     finish(store, scan_id, match(1, A), match(2, B, MatchStatus.REVIEW))
     settled, open_ = store.detail(scan_id, "v1|1|0"), store.detail(scan_id, "v1|2|0")
     assert settled is not None and open_ is not None
-    assert (settled.listing.title, settled.listing.image_urls) == ("Produkt 1", ())
+    assert settled.listing == listing(1)
     assert settled.result.evidence == match(1, A).evidence
-    assert open_.listing.image_urls == listing(2).image_urls
+    assert open_.listing == listing(2)
 
 
 def test_unsearched_is_not_the_same_as_not_found(store: Store) -> None:
@@ -354,13 +313,22 @@ def test_retry_queues_errors_only(store: Store) -> None:
 
 def test_candidate_cache(store: Store) -> None:
     red, blue = Candidate(A, "Red", gtins=("1",)), Candidate(B, "Blue")
-    store.save_candidates("p", "code", {"1": [red, blue], "2": []}, 60, 60)
+    store.save_candidates("p", "code", {"1": [red, blue], "2": []}, 60)
     assert store.cached_candidates("p", "code", ["1", "2", "3"]) == {"1": [red, blue], "2": []}
     assert store.cached_candidates("other", "code", ["1"]) == {}
-    store.save_candidates("p", "code", {"1": [red]}, -1, -1)
+    store.save_candidates("p", "code", {"1": [red]}, -1)
     assert store.cached_candidates("p", "code", ["1"]) == {}
     store.purge_expired()
     assert store.cached_candidates("p", "code", ["2"]) == {"2": []}
+
+
+def test_answers_stay_as_they_were_given(store: Store) -> None:
+    """Another search that returns the same product with fewer details changes nothing."""
+    by_code, by_title = Candidate(A, "Red", gtins=("1",)), Candidate(A, "Red")
+    store.save_candidates("p", "code", {"1": [by_code]}, 60)
+    store.save_candidates("p", "keyword", {"red": [by_title]}, 60)
+    assert store.cached_candidates("p", "code", ["1"]) == {"1": [by_code]}
+    assert store.cached_candidates("p", "keyword", ["red"]) == {"red": [by_title]}
 
 
 def test_usage_adds_up(store: Store) -> None:
