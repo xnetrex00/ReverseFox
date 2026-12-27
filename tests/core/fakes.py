@@ -42,13 +42,23 @@ class Script:
         self.hook, self.delay = hook, delay
         self.calls: list[str] = []
         self.running = self.most_running = 0
+        #: Later calls than this one hang until ``release``, so that a test can act in the middle
+        #: of a scan without racing against it. Short delays do not help: timers are due up to
+        #: 16 ms early on Windows.
+        self.hold_after: int | None = None
+
+    def release(self) -> None:
+        self.hold_after = None
 
     async def step(self, what: str) -> None:
         self.calls.append(what)
+        number = len(self.calls)
         self.running += 1
         self.most_running = max(self.most_running, self.running)
         try:
             await asyncio.sleep(self.delay)
+            while self.hold_after is not None and number > self.hold_after:
+                await asyncio.sleep(0.005)
             if self.hook and (error := self.hook(what)):
                 raise error
         finally:
@@ -109,11 +119,12 @@ class FakeAmazon(Script):
         known: int = 10**9,
         capabilities: Sequence[str] = (CAP_KEYWORD,),
         max_age: int | None = None,
+        hold_after: int | None = None,
         **options: object,
     ) -> None:
         super().__init__(**options)  # type: ignore[arg-type]
         self.known, self.capabilities = known, frozenset(capabilities)
-        self.max_age = max_age
+        self.max_age, self.hold_after = max_age, hold_after
 
     def _find(self, number: int) -> list[Candidate]:
         return [Candidate(asin(number), f"Product {number}")] if number < self.known else []

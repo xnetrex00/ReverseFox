@@ -62,7 +62,8 @@ conditions is your decision. Details are in [docs/providers.md](docs/providers.m
 ## Data on your computer
 
 Everything stays in `%LOCALAPPDATA%\SourceFinder`: the database, settings, logs, and the app's own browser profile.
-Pictures are compared in memory and never saved. Uninstalling or deleting the folder removes everything.
+Pictures are compared in memory and never saved. Uninstalling the app keeps this folder, so that an update or a new
+installation still has your scans. Delete the folder to remove everything.
 
 ## Development
 

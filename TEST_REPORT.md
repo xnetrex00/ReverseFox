@@ -15,7 +15,7 @@ Linux, Python 3.12.13, 4 CPU cores (Xeon, 2.1 GHz), no graphics card.
 | `tests/integration` | Whole scans: demo store to CSV, and a real Chromium on local pages imitating eBay, Google Lens and Amazon | 7 passed |
 | `tests/providers` | Page readers, browser control, CSV import, demo store, self-test | 66 passed |
 | `tests/matching` | Text, attributes, codes, pictures, decision rules | 272 passed, 1 skipped (needs the picture model file) |
-| `tests/ui` | Window, results table, review, settings, notices | 63 passed |
+| `tests/ui` | Window, results table, review, settings, notices | 70 passed |
 
 `ruff check` reports nothing. `mypy --strict` reports nothing for the database, engine and export, and 13 messages in the
 picture, text recognition and window code, mostly about missing or changed type stubs of libraries.
@@ -80,8 +80,8 @@ settings, not measured.
 - Killed in the middle of a scan (SIGKILL at 370 of 600 products): the next start showed the scan as interrupted. After
   resuming, all 600 products were there, each once, with no wrong link.
 - Windows (GitHub runner, no graphics card): the build workflow runs the tests, builds the app and the installer,
-  installs it without administrator rights, starts it, opens the window and runs a demo scan. The window opened after
-  3.4 s and the demo scan had no wrong link.
+  installs it without administrator rights, starts it, opens the window and runs a demo scan in both search modes. The
+  window opened after 3.4 s, the demo scans had no wrong link, and the installed app could start Microsoft Edge.
 
 ## Not tested
 

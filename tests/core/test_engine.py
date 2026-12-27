@@ -180,12 +180,13 @@ def test_image_mode_uses_the_picture_and_nothing_else(make_rig: MakeRig) -> None
 
 
 def test_pause_and_resume(make_rig: MakeRig) -> None:
-    amazon = FakeAmazon(delay=0.01)
+    amazon = FakeAmazon(hold_after=100)
     rig = make_rig(300, amazon)
     rig.controller.start(["shop.html"])
     rig.wait(lambda p: p.scanned > 20)
     rig.controller.pause()
     rig.finish(ScanState.PAUSED)
+    amazon.release()
     time.sleep(0.4)  # calls in flight may still land
     before = len(amazon.calls)
     time.sleep(0.4)
@@ -200,7 +201,7 @@ def test_pause_and_resume(make_rig: MakeRig) -> None:
 
 
 def test_stop_keeps_results_and_can_be_resumed(make_rig: MakeRig) -> None:
-    amazon = FakeAmazon(delay=0.01)
+    amazon = FakeAmazon(hold_after=100)
     rig = make_rig(300, amazon)
     scan_id, waiting = rig.controller.start(["a.html", "b.html"])
     rig.wait(lambda p: p.scanned > 20)
@@ -210,6 +211,7 @@ def test_stop_keeps_results_and_can_be_resumed(make_rig: MakeRig) -> None:
     states = {s.scan_id: s.progress.state for s in rig.controller.scans()}
     assert states == {scan_id: ScanState.STOPPED, waiting: ScanState.STOPPED}
 
+    amazon.release()
     rig.controller.resume([scan_id])
     end = rig.finish()
     assert (end.scan_id, end.scanned, end.matches) == (scan_id, 300, 300)
@@ -218,7 +220,7 @@ def test_stop_keeps_results_and_can_be_resumed(make_rig: MakeRig) -> None:
 
 
 def test_stopping_a_paused_scan(make_rig: MakeRig) -> None:
-    rig = make_rig(300, FakeAmazon(delay=0.01))
+    rig = make_rig(300, FakeAmazon(hold_after=100))
     rig.controller.start(["shop.html"])
     rig.wait(lambda p: p.scanned > 5)
     rig.controller.pause()
@@ -230,7 +232,7 @@ def test_stopping_a_paused_scan(make_rig: MakeRig) -> None:
 def test_closing_the_app_makes_the_scan_resumable(tmp_path: Path) -> None:
     path = tmp_path / "app.db"
     shop = FakeStore([make_listing(i) for i in range(300)])
-    rig = Rig(Store(path), shop, FakeAmazon(delay=0.01))
+    rig = Rig(Store(path), shop, FakeAmazon(hold_after=100))
     (scan_id,) = rig.controller.start(["shop.html"])
     rig.wait(lambda p: p.scanned > 20)
     started = time.monotonic()
@@ -287,15 +289,21 @@ def test_rate_limit_holds_every_request_back(make_rig: MakeRig) -> None:
 
 
 def test_lost_connection_recovers(make_rig: MakeRig) -> None:
-    offline = threading.Event()
+    offline, noticed = threading.Event(), threading.Event()
 
     def hook(what: str) -> Exception | None:
-        return ProviderUnavailable("No connection") if offline.is_set() else None
+        if not offline.is_set():
+            return None
+        noticed.set()
+        return ProviderUnavailable("No connection")
 
-    rig = make_rig(400, FakeAmazon(hook=hook, delay=0.01))
+    amazon = FakeAmazon(hook=hook, hold_after=100)
+    rig = make_rig(400, amazon)
     rig.controller.start(["shop.html"])
     rig.wait(lambda p: p.scanned > 20)
     offline.set()
+    amazon.release()
+    assert noticed.wait(5)
     time.sleep(0.1)
     offline.clear()
     end = rig.finish()
@@ -573,7 +581,7 @@ def test_decisions_change_the_links(make_rig: MakeRig) -> None:
 
 
 def test_active_scans_cannot_be_removed(make_rig: MakeRig) -> None:
-    rig = make_rig(300, FakeAmazon(delay=0.01))
+    rig = make_rig(300, FakeAmazon(hold_after=10))
     (scan_id,) = rig.controller.start(["shop.html"])
     rig.wait(lambda p: p.scanned > 0)
     with pytest.raises(ValueError, match="Stop the scan"):
