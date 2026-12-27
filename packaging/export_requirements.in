@@ -1,0 +1,8 @@
+# Tools of export_clip.py. The app itself needs none of them.
+# After a change: uv pip compile packaging/export_requirements.in -o packaging/export_requirements.txt
+#   --python-platform windows --python-version 3.12 --generate-hashes
+torch==2.16.0
+open-clip-torch
+onnx
+onnxscript
+onnxruntime

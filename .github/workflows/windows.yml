@@ -23,6 +23,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - name: Reuse the exported image model
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: models
+          key: model-${{ hashFiles('packaging/export_clip.py', 'packaging/export_requirements.txt') }}
       - name: Test and build
         shell: pwsh
         run: ./packaging/build.ps1

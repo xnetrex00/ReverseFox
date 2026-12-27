@@ -48,10 +48,15 @@ if WINDOWS:
         ],
     )
 
+datas = collect_data_files("sourcefinder")
+# build.ps1 puts both there. Without the model the app works, but finds fewer matches by itself.
+datas += [(str(model), "sourcefinder/models") for model in (ROOT / "models").glob("*.onnx")]
+datas += [(str(notices), ".") for notices in (ROOT / "build").glob("THIRD_PARTY_NOTICES.txt")]
+
 analysis = Analysis(
     [str(HERE / "launcher.py")],
     pathex=[str(ROOT / "src")],
-    datas=collect_data_files("sourcefinder"),
+    datas=datas,
     # Parts of the app are imported only when they are needed.
     hiddenimports=collect_submodules("sourcefinder"),
     # Optional for development. The app works without them, and they add gigabytes.

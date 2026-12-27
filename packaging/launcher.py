@@ -74,12 +74,42 @@ def _https() -> dict[str, Any]:
 
 
 def _onnx() -> dict[str, Any]:
+    """Run the image model on the CPU, and on the GPU if this computer has one."""
+    import numpy as np
     import onnxruntime
 
-    providers = onnxruntime.get_available_providers()
-    if sys.platform == "win32" and "DmlExecutionProvider" not in providers:
-        raise RuntimeError(f"GPU support missing, only {providers}")
-    return {"version": onnxruntime.__version__, "providers": providers}
+    import sourcefinder
+
+    available = onnxruntime.get_available_providers()
+    if sys.platform != "win32":
+        return {"skipped": "Windows only"}
+    if "DmlExecutionProvider" not in available:
+        raise RuntimeError(f"GPU support missing, only {available}")
+    models = list((Path(sourcefinder.__file__).parent / "models").glob("*.onnx"))
+    if len(models) != 1:
+        raise RuntimeError(f"Expected one model in the package, found {models}")
+    images = np.random.default_rng(0).normal(size=(8, 3, 224, 224)).astype(np.float32)
+    outputs, result = {}, {"version": onnxruntime.__version__, "model": models[0].name}
+    for provider in ("CPUExecutionProvider", "DmlExecutionProvider"):
+        try:
+            session = onnxruntime.InferenceSession(str(models[0]), providers=[provider])
+            if session.get_providers()[0] != provider:
+                raise RuntimeError("not usable here")
+            session.run(None, {"image": images})
+            started = time.monotonic()
+            outputs[provider] = session.run(None, {"image": images})[0]
+            milliseconds = (time.monotonic() - started) * 1000 / len(images)
+            result[provider] = f"{milliseconds:.1f} ms per image"
+        except Exception as exc:
+            if provider == "CPUExecutionProvider":
+                raise
+            result[provider] = f"not available: {exc}"
+    if len(outputs) == 2:
+        cpu, gpu = (o / np.linalg.norm(o, axis=1, keepdims=True) for o in outputs.values())
+        if (cosine := float((cpu * gpu).sum(1).min())) < 0.999:
+            raise RuntimeError(f"GPU and CPU results differ (cosine {cosine:.4f})")
+        result["cosine"] = f"{cosine:.5f}"
+    return result
 
 
 def _credentials() -> dict[str, Any]:
