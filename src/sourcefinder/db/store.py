@@ -262,7 +262,9 @@ class Store:
 
     @staticmethod
     def _scan_record(r: sqlite3.Row) -> ScanRecord:
-        coverage = r["coverage_complete"]
+        coverage, label = r["coverage_complete"], r["label"]
+        if "/" in label and r["seller_ref"]:
+            label = r["seller_ref"]  # still the address that was entered
         return ScanRecord(
             id=r["id"],
             source=Source(r["source"]),
@@ -270,7 +272,7 @@ class Store:
             mode=SearchMode(r["mode"]),
             input_text=r["input_text"],
             seller_ref=r["seller_ref"],
-            label=r["label"],
+            label=label,
             state=ScanState(r["state"]),
             message=r["message"],
             issue=Issue(r["issue"]) if r["issue"] else None,
@@ -293,8 +295,11 @@ class Store:
             rows = db.execute(
                 f"SELECT id FROM scans WHERE state IN ({_marks(active)})", active
             ).fetchall()
+            # After a crash, the last result says until when the scan ran.
             db.executemany(
-                "UPDATE scans SET state = ?, issue = NULL, message = ? WHERE id = ?",
+                "UPDATE scans SET state = ?, issue = NULL, message = ?, updated_at ="
+                " MAX(updated_at, COALESCE((SELECT matched_at FROM matches WHERE scan_id = scans.id"
+                " ORDER BY id DESC LIMIT 1), 0)) WHERE id = ?",
                 [
                     (ScanState.INTERRUPTED, "SourceFinder was closed during this scan.", r["id"])
                     for r in rows

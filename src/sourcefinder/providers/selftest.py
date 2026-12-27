@@ -285,6 +285,7 @@ class _SelfTest:
         try:
             result = await request()
         except Blocked as exc:
+            site = exc.site  # a result of Google Lens may have led to Amazon
             if not any(b.site == site for b in self.report.blocks):
                 since = time.monotonic() - self._start
                 block = Block(site, self._mode, self._pages[site], since)

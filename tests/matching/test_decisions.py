@@ -187,7 +187,7 @@ def test_ean_search_never_overrules_a_conflict(ebay, amazon):
 
 def test_cut_title_from_google_lens_goes_to_review():
     ebay = "Tefal Jamie Oliver Bratpfanne 28 cm Edelstahl Induktion"
-    result = decide(ebay, "Tefal Jamie Oliver Cook's Classics Bratpfanne 28 cm ...", None, {"source": "google_lens"})
+    result = decide(ebay, "Tefal Jamie Oliver Cook's Classics Bratpfanne 28 cm ...", None, {"source": "google_lens", "by_picture": True})
     assert result.status is MatchStatus.REVIEW
 
 

@@ -50,11 +50,11 @@ def provider_status(config: AppConfig) -> list[ProviderStatus]:
     """The sites a scan uses. Sends nothing."""
 
     def pace(seconds: float) -> str:
-        return f"One page every {seconds:g} s"
+        return f"At most one page every {seconds:g} s"
 
     delays, lens = config.browser, config.search.use_lens
     return [
-        ProviderStatus("ebay", "ebay", True, pace(delays.ebay_delay)),
-        ProviderStatus("amazon_search", "amazon", True, pace(delays.amazon_delay)),
-        ProviderStatus("google_lens", "visual", lens, pace(delays.google_delay) if lens else "Off"),
+        ProviderStatus("ebay", "ebay", True, pace(delays.ebay_pause)),
+        ProviderStatus("amazon_search", "amazon", True, pace(delays.amazon_pause)),
+        ProviderStatus("google_lens", "visual", lens, pace(delays.google_pause) if lens else "Off"),
     ]

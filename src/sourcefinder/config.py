@@ -24,7 +24,7 @@ APP_NAME = "SourceFinder"
 class SearchConfig:
     #: What the start screen offers first. The mode of a scan is chosen when it starts.
     mode: SearchMode = SearchMode.CASCADE
-    #: Read each listing's page for EAN, brand and part number. Slower, but more exact.
+    #: Read a listing's page for EAN, brand and part number if title and picture do not settle it.
     read_item_pages: bool = True
     #: Look up the picture when codes and keywords led nowhere.
     use_lens: bool = True
@@ -34,11 +34,15 @@ class SearchConfig:
 
 @dataclass(frozen=True, slots=True)
 class BrowserConfig:
-    """Seconds between two page loads on the same site."""
+    """Shortest time in seconds from one page to the next on the same site.
 
-    ebay_delay: float = 5.0
-    amazon_delay: float = 6.0
-    google_delay: float = 15.0
+    A scan starts slower, gets faster while the site answers, and slows down after a block. The
+    names differ from those of version 0.1, whose stored values were fixed pauses.
+    """
+
+    ebay_pause: float = 1.0
+    amazon_pause: float = 1.0
+    google_pause: float = 5.0
 
 
 @dataclass(frozen=True, slots=True)

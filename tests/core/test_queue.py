@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from dataclasses import replace
@@ -14,6 +15,7 @@ from fakes import FakeAmazon, FakeStore, Rig, asin, make_listing
 from sourcefinder.config import AppConfig, QueueConfig
 from sourcefinder.db import Store
 from sourcefinder.engine import awake
+from sourcefinder.engine.queue_file import QueueFile
 from sourcefinder.interfaces import (
     CAP_IMAGE,
     Blocked,
@@ -159,6 +161,37 @@ def test_stop_ends_the_queue_without_a_report(make_rig: MakeRig, tmp_path: Path)
     assert saved(report) == links(range(20))
 
 
+@pytest.mark.parametrize("command", ["stop", "drop"])
+def test_a_store_taken_out_while_the_file_is_saved_stays_out(
+    make_rig: MakeRig, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    saving, go_on, save = threading.Event(), threading.Event(), QueueFile.save
+
+    def slow_save(self: QueueFile, config: AppConfig, *, final: bool = False) -> None:
+        saving.set()
+        go_on.wait(10)
+        save(self, config, final=final)
+
+    monkeypatch.setattr(QueueFile, "save", slow_save)
+    lens = google(hook=lambda what: Blocked("Google", retry_after=3600))
+    amazon = FakeAmazon()
+    amazon._find = lambda n: [] if n < 10 else FakeAmazon._find(amazon, n)  # type: ignore[method-assign]
+    rig = make_rig(amazon, more=[lens])
+    first, _ = rig.controller.start(["a", "b"])
+    assert saving.wait(10)  # "a" waits for Google and has gone to the end of the queue
+    if command == "stop":
+        rig.controller.stop()
+    else:
+        rig.controller.drop(first)
+    rig.wait(lambda p: p.scan_id == first and p.state is ScanState.STOPPED)
+    go_on.set()
+    if command == "stop":
+        time.sleep(0.2)
+    else:
+        finished(rig)
+    assert not any(state.is_active for state in states(rig).values())
+
+
 # --------------------------------------------------------------------------- trouble
 
 
@@ -217,6 +250,41 @@ def test_without_a_browser_the_queue_waits_for_the_user(make_rig: MakeRig, tmp_p
     shop.hook = None
     rig.controller.resume()
     assert saved(finished(rig)) == links(range(30))
+
+
+def test_a_chosen_store_runs_before_a_paused_one(make_rig: MakeRig, tmp_path: Path) -> None:
+    rig = make_rig(csv_folder=tmp_path)
+    rig.shop.hold_after = 0
+    (left,) = rig.controller.start(["b"])
+    rig.wait(lambda p: p.state is ScanState.RUNNING)
+    rig.controller.stop()
+    rig.finish(ScanState.STOPPED)
+    paused, _ = rig.controller.start(["a", "c"])
+    while "a" not in rig.shop.order:
+        time.sleep(0.01)
+    rig.controller.pause()
+    assert rig.finish(ScanState.PAUSED).scan_id == paused
+
+    rig.controller.resume([left])
+    rig.wait(lambda p: p.scan_id == left and p.state is ScanState.RUNNING)
+    assert states(rig) == {
+        "a": ScanState.QUEUED,
+        "b": ScanState.RUNNING,
+        "c": ScanState.QUEUED,
+    }
+    rig.shop.release()
+    assert saved(finished(rig)) == links(range(30))
+    assert set(states(rig).values()) == {ScanState.COMPLETED}
+
+
+def test_a_new_store_does_not_wait_for_one_that_needs_the_user(make_rig: MakeRig) -> None:
+    shop = Mall(hook=lambda what: NotConfigured("No browser") if what == "resolve:a" else None)
+    rig = make_rig(shop=shop)
+    rig.controller.start(["a"])
+    rig.finish(ScanState.PAUSED)
+    _, end = rig.scan("b")
+    assert end.state is ScanState.COMPLETED
+    assert rig.finish(ScanState.PAUSED).issue is Issue.NOT_CONFIGURED  # "a" has its next try
 
 
 # --------------------------------------------------------------------------- blocked sites
@@ -280,7 +348,7 @@ def test_the_user_gets_time_to_answer_before_the_next_store_runs(
 
 
 def test_two_stores_waiting_for_the_same_site_do_not_chase_each_other(make_rig: MakeRig) -> None:
-    lens = google(hook=lambda what: Blocked("Google", retry_after=0.6))
+    lens = google(hook=lambda what: Blocked("Google", retry_after=1.5))
     rig = make_rig(FakeAmazon(known=0), more=[lens])
     ids = rig.controller.start(["a", "b"])
     rig.wait(lambda p: p.scan_id == ids[1] and p.state is ScanState.WAITING)

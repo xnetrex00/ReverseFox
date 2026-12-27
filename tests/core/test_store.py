@@ -376,6 +376,26 @@ def test_data_survives_a_killed_process(tmp_path: Path) -> None:
     store.close()
 
 
+def test_products_missed_by_the_old_lens_reader_are_searched_again(tmp_path: Path) -> None:
+    path = tmp_path / "old.db"
+    store = Store(path)
+    scan_id = new_scan(store, listing(1), listing(2), listing(3))
+    missing = [MatchResult(listing(n).listing_id, MatchStatus.NOT_FOUND) for n in (2, 3)]
+    finish(store, scan_id, match(1, A), *missing)
+    store.skip(listing(3).listing_id)
+    for provider in ("google_lens", "amazon_search"):
+        store.save_candidates(provider, "image", {"x": []}, 1000)
+    store._db.execute("PRAGMA user_version = 4")
+    store.close()
+    store = Store(path)
+    assert (store.counts([scan_id]).exact, store.counts([scan_id]).unsearched) == (1, 1)
+    assert store.cached_candidates("google_lens", "image", ["x"]) == {}
+    assert store.cached_candidates("amazon_search", "image", ["x"]) == {"x": []}
+    assert store.requeue(scan_id, False) == 1
+    assert [p.listing for p in store.pending(scan_id, 0, 10)] == [listing(2)]
+    store.close()
+
+
 def test_database_of_a_newer_version_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "new.db"
     db = sqlite3.connect(path)

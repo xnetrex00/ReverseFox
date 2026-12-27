@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from ..models import Listing
+from ..models import VERSIONS, Listing
 from .html import Document, Node, linked_objects, parse
 from .text import parse_count, parse_price, squeeze
 
@@ -38,6 +38,10 @@ _TITLE_NOISE = re.compile(
 _PLACEHOLDER = re.compile(r"shop on ebay", re.IGNORECASE)
 _BIDS = re.compile(r"\b\d+\s+(?:gebote?|bids?)\b", re.IGNORECASE)
 _BUY_NOW = re.compile(r"sofort-?kaufen|buy it now", re.IGNORECASE)
+#: A price range means that the listing has several versions.
+_PRICE_RANGE = re.compile(
+    r"(?:EUR\s*[\d.,]+|[\d.,]+\s*(?:€|EUR))\s*(?:bis|to)\s*(?:EUR\s*)?\d", re.IGNORECASE
+)
 _TOTAL = re.compile(r"(\d[\d.,]*)\+?\s*(?:ergebnisse?|artikel|results?|items?)\b", re.IGNORECASE)
 
 
@@ -134,6 +138,7 @@ def _listing(item: str, card: Node, seller: str) -> Listing | None:
         variation_id=variation,
         price=price,
         currency=currency,
+        attributes={VERSIONS: "ja"} if _PRICE_RANGE.search(text) else {},
     )
 
 
@@ -299,7 +304,7 @@ def _details(document: Document) -> _Details:
     ]
     if choices or root.find(lambda n: "x-msku" in n.get("class")):
         # The page offers several versions and this listing does not say which one it is.
-        details.attributes["Variationen"] = ", ".join(dict.fromkeys(choices)) or "ja"
+        details.attributes[VERSIONS] = ", ".join(dict.fromkeys(choices)) or "ja"
     gallery = root.find(lambda n: n.has_class("ux-image-carousel"))
     if gallery:
         details.images = list(dict.fromkeys(_images(gallery)))

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -63,13 +63,22 @@ class Blocked(ProviderError):
     """The site shows a CAPTCHA or refuses access. Never worked around.
 
     The engine leaves the provider alone for ``retry_after`` seconds, longer each time it
-    happens again, and carries on with work that does not need it.
+    happens again, and carries on with work that does not need it. ``answered`` tells whether
+    the user has dealt with the site's question meanwhile, without asking the site: then the wait
+    is over.
     """
 
-    def __init__(self, site: str, message: str = "", retry_after: float = 1800) -> None:
+    def __init__(
+        self,
+        site: str,
+        message: str = "",
+        retry_after: float = 1800,
+        answered: Callable[[], Awaitable[bool]] | None = None,
+    ) -> None:
         super().__init__(message or f"{site} asks for a CAPTCHA or refuses access.")
         self.site = site
         self.retry_after = retry_after
+        self.answered = answered
 
 
 class InvalidResponse(ProviderError):
@@ -242,7 +251,8 @@ class ScanController(Protocol):
     ) -> list[int]:
         """Queue one scan per input and return their ids. They run one after another.
 
-        A scan started while others are running or waiting joins their queue. An input is a
+        A scan started while others are running or waiting joins their queue. If the current one
+        is paused, the new ones run first and it goes on after them. An input is a
         store address, a profile address, a seller name or the path of a .csv file. ValueError
         if it is empty.
 
@@ -257,7 +267,8 @@ class ScanController(Protocol):
     def resume(self, scan_ids: Sequence[int] | None = None) -> None:
         """Continue the paused run, or queue stopped, interrupted or failed scans again.
 
-        Queued scans run in the order in which they were created, whatever the order here.
+        Queued scans run in the order in which they were created, whatever the order here. If
+        another scan is paused, the ones named here run first and it goes on after them.
         While the engine waits for a blocked site, this makes it try again right away.
         """
         ...

@@ -39,7 +39,7 @@ class FakeBrowser:
         self.loads = {EBAY: 0, AMAZON: 0, GOOGLE: 0}
         self.observer = None
 
-    async def load(self, site, url, ready):
+    async def load(self, site, url, ready, *, grows=False):
         self.loads[site] += 1
         blocked = self.loads[site] > self.limits.get(site, 1000)
         page = LoadedPage(url, 200, "captcha" if blocked else self._page(site, url))

@@ -89,7 +89,7 @@ class SelfTestDialog(QDialog):
                 "The test searches the same 40 products of one store with Text First and with"
                 " Image Search. It shows how many links each one finds, how long it takes and"
                 " whether a website blocks it. It opens pages of eBay, Google and Amazon in the"
-                " browser window, and is expected to take about 20 minutes.",
+                " browser window, and is expected to take about 10 minutes.",
                 "muted",
                 wrap=True,
             )

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from urllib.parse import urlencode
 
@@ -27,6 +27,22 @@ _NOTHING = re.compile(
 _SPONSORED = re.compile(r"^(?:gesponserte anzeige|sponsored ad)\s*[–\-:]\s*", re.IGNORECASE)
 _SPONSORED_LABEL = re.compile(r"\b(?:gesponsert|sponsored)\b", re.IGNORECASE)
 _IMAGE_SIZE = re.compile(r"\._[^/]+_(?=\.\w+$)")
+
+PRODUCT_READY = "#productTitle"
+#: Parts of a product page that hold names and values.
+_DETAILS = re.compile(r"productOverview|productDetails|detailBullets|prodDetails", re.IGNORECASE)
+_INVISIBLE = re.compile("[\u200e\u200f]")
+_STORE = re.compile(
+    r"^(?:besuche(?:n sie)? den |visit the )(.+?)[- ]store$|^(?:marke|brand): (.+)$", re.IGNORECASE
+)
+_FIELDS = {
+    "brand": ("marke", "brand"),
+    "mpn": ("herstellernummer", "teilenummer", "hersteller-teilenummer", "herstellerreferenz"),
+    "model": ("modellnummer", "artikelmodellnummer"),
+    "color": ("farbe",),
+    "size": ("größe",),
+}
+_GTIN_NAMES = ("ean", "gtin", "upc", "isbn-13", "globale handelsidentifikationsnummer")
 
 
 def read_results(html: str, source: str, *, adverts_too: bool = True) -> list[Candidate]:
@@ -63,6 +79,65 @@ def read_results(html: str, source: str, *, adverts_too: bool = True) -> list[Ca
     return [*organic.values(), *(c for a, c in adverts.items() if a not in organic)]
 
 
+def read_product(html: str, asin: str, source: str) -> Candidate:
+    """What a product's own page says. The title is empty if the page could not be read."""
+    root = parse(html).root
+
+    def part(name: str) -> Node | None:
+        return root.find(lambda n: n.get("id") == name)
+
+    title, byline, picture = part("productTitle"), part("bylineInfo"), part("landingImage")
+    details: dict[str, str] = {}
+    for area in root.walk():
+        if _DETAILS.search(area.get("id")):
+            for name, text in _pairs(area):
+                details.setdefault(name, text)
+    by_name = {name.lower(): text for name, text in details.items()}
+
+    def value(kind: str) -> str | None:
+        return next((by_name[n] for n in _FIELDS[kind] if by_name.get(n)), None)
+
+    store = _STORE.match(byline.text()) if byline else None
+    url = (picture.get("data-old-hires") or picture.get("src")) if picture else ""
+    return Candidate(
+        asin=asin,
+        title=title.text() if title else "",
+        image_urls=(_IMAGE_SIZE.sub("", url),) if url.startswith("https://") else (),
+        gtins=tuple(
+            dict.fromkeys(
+                code
+                for name in _GTIN_NAMES
+                for code in re.split(r"[,;/\s]+", by_name.get(name, "").replace("-", ""))
+                if code.isdigit()
+            )
+        ),
+        brand=value("brand") or (store and (store[1] or store[2])) or None,
+        mpn=value("mpn"),
+        model=value("model"),
+        attributes=details,
+        color=value("color"),
+        size=value("size"),
+        source=source,
+    )
+
+
+def _pairs(area: Node) -> Iterator[tuple[str, str]]:
+    """Name and value from the rows of a table, or from a list with the names in bold."""
+    for node in area.walk():
+        cells: list[Node] = []
+        if node.tag == "tr":
+            cells = [n for n in node.walk() if n.tag in ("th", "td")]
+        elif node.tag == "li":
+            bold = node.find(lambda n: n.tag == "span" and n.has_class("a-text-bold"))
+            if bold is not None and bold.parent is not None:
+                cells = [n for n in bold.parent.children if isinstance(n, Node)]
+        if len(cells) == 2:
+            name, value = (squeeze(_INVISIBLE.sub("", c.text())) for c in cells)
+            name = name.rstrip(": ")
+            if name and value and len(name) < 60:
+                yield name, value[:300]
+
+
 def _messages(root: Node) -> str:
     """Text of the result page outside the products."""
     parts = []
@@ -97,8 +172,8 @@ class AmazonSearchProvider:
     name = "amazon_search"
     capabilities = frozenset({CAP_IDENTIFIER, CAP_KEYWORD})
     identifier_batch_size = 1
-    #: One page loads at a time. The second call waits in line, so there is no gap.
-    concurrency = 2
+    #: One call more than there are tabs waits in line, so there is no gap.
+    concurrency = browser.LANES[AMAZON] + 1
 
     def __init__(
         self, config: AppConfig, pages: Browser | None = None, base: str = "https://www.amazon.de"

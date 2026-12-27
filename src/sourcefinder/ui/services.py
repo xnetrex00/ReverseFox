@@ -31,3 +31,5 @@ class Services:
     self_test: Callable[
         [str, AppConfig, Callable[[str, float], None], threading.Event], SelfTestReport
     ]
+    #: Bring the browser window of the running scan to the front.
+    show_browser: Callable[[], None] = lambda: None

@@ -45,7 +45,7 @@ class Script:
         self.running = self.most_running = 0
         #: Later calls than this one hang until ``release``, so that a test can act in the middle
         #: of a scan without racing against it. Short delays do not help: timers are due up to
-        #: 16 ms early on Windows.
+        #: 16 ms early on Windows. For the same reason a shorter wait would spin there.
         self.hold_after: int | None = None
 
     def release(self) -> None:
@@ -59,7 +59,7 @@ class Script:
         try:
             await asyncio.sleep(self.delay)
             while self.hold_after is not None and number > self.hold_after:
-                await asyncio.sleep(0.005)
+                await asyncio.sleep(0.05)
             if self.hook and (error := self.hook(what)):
                 raise error
         finally:

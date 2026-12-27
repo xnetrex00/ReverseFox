@@ -83,12 +83,51 @@ def test_amazon_results():
 
 
 def test_lens_results():
-    first, second = lens.read_results(html.LENS_PAGE, "x")
+    page = lens.read_results(html.LENS_PAGE, "x")
+    first, second = page.products
+    assert page.hidden == []
     assert (first.asin, first.title) == ("B07ABCDEF1", "Bosch Professional GSR 12V-15 Akku ...")
     assert first.image_urls == ()
     assert (second.asin, second.title) == ("B07ABCDEF2", "Schrauber Set")
     assert second.image_urls == ("https://encrypted-tbn0.gstatic.com/images?q=tbn:1",)
-    assert lens.read_results("<html></html>", "x") == []
+
+
+def test_lens_results_behind_links_of_google():
+    page = lens.read_results(html.LENS_HIDDEN_PAGE, "x")
+    assert page.products == []
+    assert [(r.link, r.title) for r in page.hidden] == [
+        ("/goto?url=CAES2", "Bosch Professional Akkuschrauber GSR ..."),
+        ("https://www.google.com/goto?url=CAES4", "Bosch Schrauber"),
+        ("/goto?url=CAES5", "Drittes Angebot"),
+    ]
+
+
+def test_lens_results_in_the_scripts_of_the_page():
+    first, second = lens.read_results(html.LENS_SCRIPT_PAGE, "x").products
+    assert (first.asin, first.title) == ("B07ABCDEF1", "Bosch GSR 12V-15 & Koffer")
+    assert first.image_urls == (
+        "https://m.media-amazon.com/images/I/71x.jpg",
+        "https://encrypted-tbn0.gstatic.com/images?q=tbn:1",
+    )
+    assert (second.asin, second.title) == ("B07ABCDEF2", "Bosch GSR 18V Akkuschrauber")
+    assert second.image_urls[0] == "https://m.media-amazon.com/images/I/72x.jpg"
+    assert first.by_picture and second.by_picture
+
+
+def test_lens_without_results_is_not_the_same_as_an_unknown_page():
+    assert lens.read_results(html.LENS_EMPTY_PAGE, "x").products == []
+    with pytest.raises(InvalidResponse):
+        lens.read_results("<html><body>Neues Layout</body></html>", "x")
+
+
+def test_amazon_product_page():
+    product = amazon.read_product(html.AMAZON_PRODUCT_PAGE, "B07ABCDEF1", "x")
+    assert product.title == "Bosch Professional 12V System Akkuschrauber GSR 12V-15"
+    assert (product.brand, product.model, product.color) == (
+        "Bosch Professional", "0601868109", "Blau",
+    )  # fmt: skip
+    assert product.gtins == ("4006381333931",)
+    assert product.image_urls == ("https://m.media-amazon.com/images/I/71abc.jpg",)
 
 
 def test_full_page_is_read_quickly():

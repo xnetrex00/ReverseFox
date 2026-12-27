@@ -219,3 +219,40 @@ def test_demo_catalogue_without_a_wrong_link():
     assert found["pack_conflict", MatchStatus.EXACT] == 0
     assert found["size_conflict", MatchStatus.EXACT] == 0
     assert found["model_conflict", MatchStatus.EXACT] == 0
+
+
+OTHER_WORDS = "Kleine Lampe für die Diele, moderner Stil"
+
+
+def test_same_picture_from_an_image_search_goes_to_review_whatever_the_title_says():
+    pictures = Pictures(ours=encoded(product(1)), theirs=encoded(product(1, size=600)))
+    hit = Candidate("B000000001", OTHER_WORDS, ("theirs",), by_picture=True)
+    # Many better worded, but wrong products from the text search must not push it aside.
+    noise = [Candidate(f"B00000001{i}", f"Wandleuchte Bad eckig Glas Modell{i}x") for i in range(8)]
+    result = match(pictures, listing(), *noise, hit)
+    assert (result.status, result.candidate.asin) == (MatchStatus.REVIEW, "B000000001")
+    unseen = Candidate("B000000001", OTHER_WORDS, ("theirs",))
+    assert match(pictures, listing(), unseen).status is MatchStatus.NOT_FOUND
+
+
+@pytest.mark.parametrize(
+    ("title", "theirs", "status"),
+    [
+        (OTHER_WORDS, product(2, (30, 30, 160)), MatchStatus.NOT_FOUND),  # only looks alike
+        ("Wandleuchte Nordlicht rund", None, MatchStatus.REVIEW),  # nothing to compare
+        ("Wandleuchte Nordlicht rund 2er Pack", product(1), MatchStatus.REVIEW),
+    ],
+)
+def test_an_image_search_alone_never_makes_an_exact_match(title, theirs, status):
+    files = {"ours": encoded(product(1))}
+    if theirs is not None:
+        files["theirs"] = encoded(theirs)
+    hit = Candidate("B000000001", title, ("theirs",), by_picture=True)
+    assert match(Pictures(**files), listing(), hit).status is status
+
+
+def test_a_conflict_still_rejects_what_the_image_search_found():
+    pictures = Pictures(ours=encoded(product(1)), theirs=encoded(product(1)))
+    hit = Candidate("B000000001", f"{TITLE} 60 cm", ("theirs",), by_picture=True)
+    result = match(pictures, listing(title=f"{TITLE} 30 cm"), hit)
+    assert result.status is MatchStatus.NOT_FOUND

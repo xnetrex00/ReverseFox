@@ -146,7 +146,12 @@ class Sites:
             text = query["k"]
             known = [*ON_AMAZON, *(SECOND + n for n in ON_AMAZON)]
             return 200, amazon_page(
-                [n for n in known if normalize_gtin(text) == normalize_gtin(gtin(n))]
+                [
+                    n
+                    for n in known
+                    if normalize_gtin(text) == normalize_gtin(gtin(n))
+                    or (n % 2 == 0 and f"NW-{700 + n}" in text)
+                ]
             )
         if parts.path == "/uploadbyurl":
             self.loads["Google"] += 1
@@ -179,6 +184,11 @@ class NoPictures:
         return None
 
     async def aclose(self) -> None: ...
+
+
+@pytest.fixture(autouse=True)
+def short_grace(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("sourcefinder.providers.browser._PASSES_BY_ITSELF", 0.3)
 
 
 @pytest.fixture
@@ -251,8 +261,9 @@ def test_text_first(controller: Controller, sites: Sites, tmp_path: Path) -> Non
     )
     controller.export(tmp_path / "links.csv")
     assert set((tmp_path / "links.csv").read_text("utf-8").split()) == expected_links()
-    # Every code once; title and picture only for the two products that no code led to.
-    assert sites.loads == {"shop": 1, "item": COUNT, "Amazon": COUNT + 2, "Google": 2}
+    # Every title once. Page and code of the seven that have no exact match then. The picture of
+    # the two that are still open.
+    assert sites.loads == {"shop": 1, "item": 7, "Amazon": COUNT + 7, "Google": 2}
 
 
 def test_image_search(controller: Controller, sites: Sites) -> None:
@@ -272,8 +283,11 @@ def test_captcha_in_the_middle(controller: Controller, sites: Sites) -> None:
     waiting = wait(controller, lambda p: p.state is ScanState.WAITING)
     assert waiting.issue is Issue.BLOCKED and waiting.message.startswith("Amazon")
     assert waiting.resumes_at is not None
+    # Pages that were under way in the other tabs may still arrive. Then it is left alone.
+    before = sites.loads["Amazon"]
+    assert before <= 5 + 3
     time.sleep(1)
-    assert sites.loads["Amazon"] == 5  # left alone
+    assert sites.loads["Amazon"] == before
     controller.resume()  # the user has answered the question
     end = wait(controller, finished)
     assert (end.scanned, end.unsearched) == (COUNT, 0)
@@ -286,7 +300,7 @@ def test_two_stores_overnight(
     """Each store starts and closes the browser, with one profile, while Google is blocked."""
     started: list[Browser] = []
 
-    def start(delays: dict[str, float]) -> Browser:
+    def start(delays: dict[str, float], **_: object) -> Browser:
         started.append(
             LocalBrowser(
                 dict.fromkeys(delays, 0.0),
@@ -317,14 +331,15 @@ def test_two_stores_overnight(
         sites.block = lambda site: site == "Google"
         ids = controller.start(["nordwick_shop", "second_shop"])
         wait(controller, lambda p: p.state is ScanState.WAITING and p.scanned == 20)
-        assert sites.loads == {"shop": 2, "item": 2 * COUNT, "Amazon": 2 * (COUNT + 2), "Google": 1}
+        assert sites.loads.pop("Google") <= 2  # one page in each tab
+        assert sites.loads == {"shop": 2, "item": 2 * 7, "Amazon": 2 * (COUNT + 7)}
         assert len(started) >= 2
 
         sites.block = lambda site: False
         controller.resume()
         end = wait(controller, finished)
         assert (end.scanned, end.matches, end.unsearched) == (2 * COUNT, 20, 0)
-        assert sites.loads["Google"] == 5
+        assert sites.loads["Google"] == 4
         report = controller.queue_report()
         assert report is not None and report.finished_at is not None and report.path is not None
         assert report.scan_ids == tuple(ids)

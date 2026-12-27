@@ -9,6 +9,7 @@ from sourcefinder.config import AppConfig
 from sourcefinder.interfaces import ImageFetcher
 from sourcefinder.matching.images import HttpImageFetcher
 from sourcefinder.providers import asin_from_clipboard, manual_search_links
+from sourcefinder.providers.browser import show_window
 from sourcefinder.providers.demo import DemoImageFetcher
 from sourcefinder.ui.services import SelfTestReport, Services
 
@@ -42,4 +43,5 @@ def create_services() -> Services:
         search_links=manual_search_links,
         copied_asin=asin_from_clipboard,
         self_test=run_self_test,
+        show_browser=show_window,
     )

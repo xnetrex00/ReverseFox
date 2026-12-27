@@ -37,6 +37,7 @@ from ..interfaces import (
     SellerNotFound,
 )
 from ..models import (
+    VERSIONS,
     Candidate,
     Evidence,
     Issue,
@@ -62,8 +63,13 @@ _FLUSH_EVERY = 0.3
 _FLUSH_SIZE = 200
 _PUBLISH_EVERY = 0.25
 #: The time estimate looks back this far.
-_RATE_WINDOW = 120.0
+_RATE_WINDOW = 300.0
 _POLL = 0.5
+#: How often to look whether the user has answered a site's question.
+_LOOK_EVERY = 2.0
+#: Products that wait for the picture search, at most. It is the slowest site by far, so they
+#: do not hold up the text search of the others.
+_PICTURE_QUEUE = 2000
 #: A page can take half a minute, plus its place in the provider's queue. After this it hangs.
 _CALL_TIMEOUT = 300.0
 #: With the growing pauses after a block, this spans more than half a day.
@@ -79,6 +85,39 @@ _CAPABILITIES = {
 
 
 type _Request = Callable[[], Awaitable[list[Candidate]]]
+
+
+class _Slot:
+    """A listing's place among those being searched. Given back once, early or at the end."""
+
+    def __init__(self, slots: asyncio.Semaphore) -> None:
+        self._slots: asyncio.Semaphore | None = slots
+
+    def release(self, _task: object = None) -> None:
+        slots, self._slots = self._slots, None
+        if slots is not None:
+            slots.release()
+
+
+class _Pace:
+    """Seconds per page of one site, measured over the last minutes."""
+
+    def __init__(self) -> None:
+        self._samples: deque[tuple[float, int]] = deque()
+        self.seconds: float | None = None
+
+    def measure(self, requests: int) -> None:
+        now = time.monotonic()
+        self._samples.append((now, requests))
+        while now - self._samples[0][0] > _RATE_WINDOW:
+            self._samples.popleft()
+        since, before = self._samples[0]
+        if requests - before >= 5 and now - since >= 3:
+            self.seconds = (now - since) / (requests - before)
+
+    def interrupt(self) -> None:
+        """A pause or a block says nothing about the pace. The last figure stays."""
+        self._samples.clear()
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,7 +212,11 @@ class ScanRun:
         self._new_listings = asyncio.Event()
         self._pages = 0
         self._finished: list[FinishedListing] = []
-        self._samples: deque[tuple[float, int]] = deque()
+        self._paces = {gate.name: _Pace() for gate in self._all_gates}
+        self._used_before = {g.name: g.provider.usage().requests for g in self._all_gates}
+        #: Listings whose text search is over, and those of them that went on to pictures.
+        self._text_done = self._to_pictures = 0
+        self._picture_queue = asyncio.Semaphore(_PICTURE_QUEUE)
         self._expected: int | None = None
         self._active: set[asyncio.Task[None]] = set()
         #: Whether listings were put back because of trouble that passes.
@@ -206,7 +249,7 @@ class ScanRun:
             del settings[name]
         asked = [self._scan.mode, *sorted(gate.name for gate in self._gates)]
         if self._scan.mode is SearchMode.CASCADE and self._config.search.read_item_pages:
-            asked.append("item_pages")
+            asked.append("item_pages_if_needed")
         return Reuse(
             source=self._scan.source,
             rules=" ".join([self._matcher.version, *(f"{k}={v}" for k, v in settings.items())]),
@@ -228,7 +271,8 @@ class ScanRun:
 
     def pause(self) -> None:
         self._running.clear()
-        self._samples.clear()
+        for pace in self._paces.values():
+            pace.interrupt()
 
     def resume(self) -> None:
         """Continue after a pause, and end every wait for a provider."""
@@ -244,8 +288,11 @@ class ScanRun:
         helpers = [
             asyncio.create_task(self._flush_loop()),
             asyncio.create_task(self._publish_loop()),
+            asyncio.create_task(self._look_for_answers()),
         ]
         try:
+            # What an earlier run could not search gets its turn now.
+            await self._in(self._writer, self._store.requeue, self.scan_id, False)
             async with asyncio.TaskGroup() as group:
                 group.create_task(self._discover())
                 group.create_task(self._work())
@@ -262,6 +309,12 @@ class ScanRun:
                 task.cancel()
             await asyncio.gather(*helpers, return_exceptions=True)
             await self._close()
+
+    async def _look_for_answers(self) -> None:
+        while True:
+            await asyncio.sleep(_LOOK_EVERY)
+            for gate in self._all_gates:
+                await gate.notice_answer()
 
     async def _conclude(self) -> Outcome:
         await self._flush()
@@ -440,10 +493,11 @@ class ScanRun:
                     await self._running.wait()
                     await self._search_possible(item.listing)
                     await slots.acquire()
-                    task = workers.create_task(self._process(item))
+                    slot = _Slot(slots)
+                    task = workers.create_task(self._process(item, slot))
                     self._active.add(task)
                     task.add_done_callback(self._active.discard)
-                    task.add_done_callback(lambda _: slots.release())
+                    task.add_done_callback(slot.release)
 
     async def _another_round(self) -> bool:
         """At the end of the queue: whether listings that were put back can be tried again."""
@@ -466,7 +520,7 @@ class ScanRun:
     async def _search_possible(self, listing: Listing) -> None:
         """Hold a listing back while every way to search for it is out of reach."""
         since = time.monotonic()
-        while (self._needs_details(listing) and self._source_gate.suspended_for_now) or (
+        while (self._details_first(listing) and self._source_gate.suspended_for_now) or (
             self._gates and all(g.suspended_for_now for g in self._gates)
         ):
             await self._step_aside(self._gates, since)
@@ -506,6 +560,11 @@ class ScanRun:
     def _needs_details(self, listing: Listing) -> bool:
         return not listing.enriched and self._scan.mode is SearchMode.CASCADE
 
+    def _details_first(self, listing: Listing) -> bool:
+        """Whether title and picture cannot say which of several versions is sold."""
+        several = listing.variation_id is not None or VERSIONS in listing.attributes
+        return several and self._needs_details(listing)
+
     def _oldest_answer(self, item: PendingListing) -> float:
         """An answer from the cache counts for this listing if it was given after this time."""
         if self._scan.full:
@@ -513,12 +572,12 @@ class ScanRun:
         # A known listing needs another decision, not another search.
         return 0.0 if item.known else self._reuse.no_match_after
 
-    async def _process(self, item: PendingListing) -> None:
+    async def _process(self, item: PendingListing, slot: _Slot) -> None:
         listing, searched = item.listing, True
         try:
-            if self._needs_details(listing):
+            if self._details_first(listing):
                 listing = await self._enricher.submit(listing)
-            result, searched = await self._find(listing, self._oldest_answer(item))
+            listing, result, searched = await self._find(item, listing, slot)
         except ProviderError as exc:
             result = _error(item.listing.listing_id, str(exc))
         except Suspend as exc:
@@ -529,6 +588,11 @@ class ScanRun:
         except Exception as exc:
             log.exception("Listing %s failed", item.listing.listing_id)
             result = _error(item.listing.listing_id, f"Unexpected error: {type(exc).__name__}")
+        self._save(item, listing, result, searched)
+
+    def _save(
+        self, item: PendingListing, listing: Listing, result: MatchResult, searched: bool
+    ) -> None:
         self._finish(
             FinishedListing(
                 row=item.row,
@@ -540,51 +604,102 @@ class ScanRun:
             )
         )
 
-    async def _find(self, listing: Listing, since: float) -> tuple[MatchResult, bool]:
+    async def _find(
+        self, item: PendingListing, listing: Listing, slot: _Slot
+    ) -> tuple[Listing, MatchResult, bool]:
         """The search cascade, cheapest step first. Stops at the first exact match.
 
-        Also says whether the search took place. A search service that is out of quota does not
-        end the scan: the listing stays open for the user, or for a later retry.
+        Title and picture from the shop's list often suffice. The listing's own page is opened
+        only if they do not. The picture search comes last and does not hold up other listings.
+
+        Returns the listing with what was learned about it, and whether the search took place. A
+        search service that is out of quota does not end the scan: the listing stays open for the
+        user, or for a later retry.
         """
+        since = self._oldest_answer(item)
         candidates: dict[str, Candidate] = {}
         result: MatchResult | None = None
         searched = bool(self._gates)
+        asked: set[str] = set()
 
-        async def finds_exact(request: _Request) -> bool:
-            nonlocal result, searched
-            try:
-                found = await request()
-            except Suspend as exc:
-                searched = False
-                self._deferred |= exc.until is not None
-                return False
-            if new := {c.asin: c for c in found if c.asin not in candidates}:
-                candidates.update(new)
-                result = await self._decide(listing, list(candidates.values()))
+        def is_exact() -> bool:
             return result is not None and result.status is MatchStatus.EXACT
 
-        for request in self._text_requests(listing, since):
-            if await finds_exact(request):
-                break
-        if result is None or result.status is MatchStatus.NOT_FOUND:
-            for request in self._image_requests(listing, since):
-                if await finds_exact(request):
-                    break
+        def is_open() -> bool:
+            return result is None or result.status is MatchStatus.NOT_FOUND
+
+        def postpone(reason: Suspend) -> None:
+            nonlocal searched
+            searched = False
+            self._deferred |= reason.until is not None
+
+        async def search(requests: Iterable[_Request]) -> None:
+            nonlocal result
+            for request in requests:
+                try:
+                    found = await request()
+                except Suspend as exc:
+                    postpone(exc)
+                    continue
+                if new := _news(candidates, found):
+                    candidates.update(new)
+                    result = await self._decide(listing, list(candidates.values()))
+                if is_exact():
+                    return
+
+        if self._scan.mode is SearchMode.CASCADE:
+            await search(self._by_code(listing, since, asked))
+            if not is_exact():
+                await search(self._by_title(listing, since, asked))
+            # If the title could not be searched, nobody knows yet whether the page is needed.
+            if not is_exact() and searched and self._needs_details(listing):
+                try:
+                    details = await self._enricher.submit(listing)
+                except Suspend as exc:
+                    if exc.until is None:
+                        raise
+                    postpone(exc)
+                    details = listing
+                if details != listing:
+                    listing = details
+                    if candidates:
+                        result = await self._decide(listing, list(candidates.values()))
+                    if not is_exact():
+                        await search(self._by_code(listing, since, asked))
+                    if is_open():
+                        await search(self._by_title(listing, since, asked))
+        self._text_done += 1
+
+        if is_open() and (requests := list(self._image_requests(listing, since))):
+            self._to_pictures += 1
+            if self._scan.mode is SearchMode.CASCADE:
+                async with self._picture_queue:
+                    slot.release()
+                    # The details are kept even if the app closes before its turn comes.
+                    waiting = result or _not_found(listing.listing_id, "Waits for its turn.")
+                    self._save(item, listing, waiting, False)
+                    await search(requests)
+            else:
+                await search(requests)
 
         if result is None:
             reason = "No Amazon.de product was found." if searched else str(self._search_off())
             result = _not_found(listing.listing_id, reason)
-        return result, searched
+        return listing, result, searched
 
-    def _text_requests(self, listing: Listing, since: float) -> Iterator[_Request]:
-        if self._scan.mode is SearchMode.IMAGE:
-            return
-        if codes := self._matcher.identifiers(listing):
+    def _by_code(self, listing: Listing, since: float, asked: set[str]) -> Iterator[_Request]:
+        codes = [c for c in self._matcher.identifiers(listing) if c not in asked]
+        asked.update(codes)
+        if codes:
             for gate in self._with(CAP_IDENTIFIER):
                 yield partial(self._by_codes, gate, codes, since)
+
+    def _by_title(self, listing: Listing, since: float, asked: set[str]) -> Iterator[_Request]:
         engine = self._config.engine
         limit = engine.max_candidates
-        for query in self._matcher.queries(listing)[: engine.max_keyword_queries]:
+        queries = self._matcher.queries(listing)[: engine.max_keyword_queries]
+        for query in [q for q in queries if q not in asked]:
+            asked.add(query)
             for gate in self._with(CAP_KEYWORD):
                 request = partial(gate.provider.by_keywords, query, limit)
                 yield partial(self._cached, gate, "keyword", f"{limit}:{query}", since, request)
@@ -722,6 +837,7 @@ class ScanRun:
         if not self._running.is_set():
             state = ScanState.PAUSED
         else:
+            self._measure()
             source = self._source_gate.trouble()
             search = [gate.trouble() for gate in self._gates]
             trouble = next(filter(None, [source, *search]), None)
@@ -751,23 +867,46 @@ class ScanRun:
         )
 
     def _eta(self, counts: Counts) -> float | None:
-        """Remaining time at the pace measured over the last two minutes."""
-        now = time.monotonic()
-        self._samples.append((now, self._searched_total))
-        while now - self._samples[0][0] > _RATE_WINDOW:
-            self._samples.popleft()
-        since, finished_then = self._samples[0]
-        finished = self._searched_total - finished_then
-        remaining: float = counts.discovered - counts.scanned
+        """Time until the last site is done. None while it cannot be told.
+
+        Every site has its own number of pages to go and its own pace, and they work side by side.
+        """
+        to_start = float(counts.discovered - counts.scanned - counts.unsearched)
         if not self._discovery_done:
             if self._expected is None or not counts.discovered:
                 return None
             # The rest of the store probably has as many known listings as the part read so far.
             to_search = 1 - counts.reused / counts.discovered
-            remaining += max(0, self._expected - counts.discovered) * to_search
-        if finished < 10 or now - since < 3:
+            to_start += max(0, self._expected - counts.discovered) * to_search
+        if self._text_done < 10:
             return None
-        return remaining * (now - since) / finished
+        longest = 0.0
+        for gate in self._all_gates:
+            used = gate.provider.usage().requests - self._used_before[gate.name]
+            if CAP_IMAGE in getattr(gate.provider, "capabilities", ()):
+                share = self._to_pictures / self._text_done
+                pages = share * to_start + counts.unsearched
+            else:
+                reading = self._pages if gate is self._source_gate else 0
+                pages = max(0, used - reading) / self._text_done * to_start
+            pace = self._paces[gate.name].seconds
+            if pages < 1:
+                continue
+            if pace is None:
+                return None
+            wait = 0.0
+            if (suspended := gate.suspended) is not None and suspended.until is not None:
+                wait = max(0.0, suspended.until - time.monotonic())
+            longest = max(longest, wait + pages * pace)
+        return longest
+
+    def _measure(self) -> None:
+        for gate in self._all_gates:
+            pace = self._paces[gate.name]
+            if gate.suspended is not None:
+                pace.interrupt()
+            else:
+                pace.measure(gate.provider.usage().requests)
 
 
 def _first(errors: ExceptionGroup) -> Exception:
@@ -777,6 +916,17 @@ def _first(errors: ExceptionGroup) -> Exception:
     while isinstance(found, ExceptionGroup):
         found = found.exceptions[0]
     return found
+
+
+def _news(known: dict[str, Candidate], found: Iterable[Candidate]) -> dict[str, Candidate]:
+    """What an answer adds: new products, and known ones that the picture has confirmed."""
+    news: dict[str, Candidate] = {}
+    for c in found:
+        if (old := known.get(c.asin)) is None:
+            news.setdefault(c.asin, c)
+        elif c.by_picture and not old.by_picture:
+            news[c.asin] = replace(old, by_picture=True, image_urls=old.image_urls or c.image_urls)
+    return news
 
 
 def _not_found(listing_id: str, detail: str) -> MatchResult:

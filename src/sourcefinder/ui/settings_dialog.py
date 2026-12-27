@@ -166,7 +166,7 @@ class SettingsDialog(QDialog):
         self.device.setAccessibleName("Picture analysis runs on")
         self.device.setFixedWidth(170)
         self.batch = NumberField(config.matching.image_batch_size, 1, 512, "Pictures per batch")
-        self.item_pages = CheckBox("Read every eBay product page")
+        self.item_pages = CheckBox("Open the eBay product page if title and picture are not enough")
         self.item_pages.setChecked(config.search.read_item_pages)
         self.lens = CheckBox("Search by picture when number and title find nothing")
         self.lens.setChecked(config.search.use_lens)
@@ -180,9 +180,9 @@ class SettingsDialog(QDialog):
         self.pauses = {
             site: NumberField(round(seconds), floor, 300, f"Pause on {site}", suffix=" s")
             for site, seconds, floor in (
-                ("eBay", config.browser.ebay_delay, 5),
-                ("Amazon", config.browser.amazon_delay, 6),
-                ("Google", config.browser.google_delay, 15),
+                ("eBay", config.browser.ebay_pause, 1),
+                ("Amazon", config.browser.amazon_pause, 1),
+                ("Google", config.browser.google_pause, 5),
             )
         }
         self.retry_days = NumberField(
@@ -224,15 +224,16 @@ class SettingsDialog(QDialog):
             ),
             _section(
                 "Search",
-                "Product pages contain the EAN and the part number. Without them a scan is faster"
-                " and finds fewer exact matches.",
+                "Product pages contain the EAN and the part number. Without them a scan finds fewer"
+                " exact matches.",
                 self.item_pages,
                 self.lens,
                 ("Searches per store", self.search_limit),
             ),
             _section(
-                "Pause between two pages",
-                "Raise these if a website keeps stopping the scan.",
+                "Shortest pause between two pages",
+                "A scan starts slower, gets faster while a website answers, and slows down after a"
+                " block. Raise these if a website keeps stopping the scan.",
                 *((site, field) for site, field in self.pauses.items()),
             ),
             _section(
@@ -272,9 +273,9 @@ class SettingsDialog(QDialog):
             ),
             browser=replace(
                 config.browser,
-                ebay_delay=float(self.pauses["eBay"].value()),
-                amazon_delay=float(self.pauses["Amazon"].value()),
-                google_delay=float(self.pauses["Google"].value()),
+                ebay_pause=float(self.pauses["eBay"].value()),
+                amazon_pause=float(self.pauses["Amazon"].value()),
+                google_pause=float(self.pauses["Google"].value()),
             ),
             engine=replace(config.engine, reuse_no_match_days=self.retry_days.value()),
             export_new_only=self.new_only.isChecked(),

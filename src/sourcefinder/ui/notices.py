@@ -18,7 +18,7 @@ from sourcefinder.ui.widgets import button, icon_button, label
 ISSUE_TEXT = {
     Issue.QUOTA: "A usage limit is reached.",
     Issue.RATE_LIMITED: "A website allows only a limited number of searches at a time.",
-    Issue.BLOCKED: "A website stopped the search. Look at the open browser window, then resume.",
+    Issue.BLOCKED: "A website stopped the search. Look at the open browser window.",
     Issue.OFFLINE: "No connection. The scan continues by itself once it is back.",
     Issue.INVALID_STORE: "This eBay store or seller was not found. Check the link.",
     Issue.UNKNOWN: "The scan ran into a problem.",
@@ -26,11 +26,12 @@ ISSUE_TEXT = {
 
 
 class Action(Enum):
+    BROWSER = "Open Browser Window"
     RESUME = "Resume Scan"
     SEARCH_AGAIN = "Search Again"
     COVERAGE = "Show Details"
     FOLDER = "Show in Folder"
-    QUEUE = "Show Queue"
+    STORES = "Show Stores"
 
 
 @dataclass(frozen=True)
@@ -57,11 +58,15 @@ def scan_notices(
         # One blocked website does not stop the others, so a scan can be blocked and running.
         waits = progress.state is ScanState.WAITING or progress.issue is Issue.BLOCKED
         paused = progress.state is ScanState.PAUSED  # the main button says "Resume Scan" then
+        if progress.issue is Issue.BLOCKED and progress.resumes_at is not None and not stopped:
+            actions.append(Action.BROWSER)
         if (stopped or waits) and not paused and progress.issue is not Issue.INVALID_STORE:
             actions.append(Action.RESUME)
         text = progress.message or ISSUE_TEXT.get(progress.issue, ISSUE_TEXT[Issue.UNKNOWN])
         if progress.resumes_at is not None and not stopped:
-            text = f"{text.rstrip('. ')}. The next try is {moment(progress.resumes_at)}."
+            goes_on = progress.issue is Issue.BLOCKED and progress.state is ScanState.RUNNING
+            meanwhile = " Everything else continues meanwhile." if goes_on else ""
+            text = f"{text.rstrip('. ')}.{meanwhile} The next try is {moment(progress.resumes_at)}."
         result.append(
             Notice(
                 "issue",
@@ -73,7 +78,7 @@ def scan_notices(
             )
         )
     lost = [
-        scan for scan in scans if scan.progress.state is ScanState.INTERRUPTED and not scan.outdated
+        scan for scan in shown if scan.progress.state is ScanState.INTERRUPTED and not scan.outdated
     ]
     if lost:
         text = f"The scans of {plural(len(lost), 'store')} were interrupted."
@@ -163,7 +168,7 @@ def queue_notice(
     elif config.queue.save_csv and len(failed) < len(stores):
         text += f" There were no {link}s, so no file was saved."
     if len(stores) > 1:
-        actions.append(Action.QUEUE)
+        actions.append(Action.STORES)
     return Notice(
         f"queue {report.finished_at.isoformat()}",
         text,

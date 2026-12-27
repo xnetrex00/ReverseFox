@@ -164,6 +164,9 @@ QTabBar::tab:selected {{ color: {TEXT}; border-bottom-color: {TEXT}; }}
 QTabBar::tab:focus {{ color: {FOCUS}; }}
 
 QFrame[role="notice"] {{ background: {SURFACE}; border: 1px solid {LINE_STRONG}; border-radius: 8px; }}
+QFrame[role="store"] {{ background: {SURFACE}; border: 1px solid {LINE}; border-radius: 8px; }}
+QFrame[role="store"]:hover {{ border-color: {LINE_STRONG}; background: {RAISED}; }}
+QFrame[role="store"]:focus {{ border-color: {FOCUS}; }}
 QFrame[role="inspector"] {{ background: {SURFACE}; border: none; }}
 QFrame[role="hairline"] {{ background: {LINE}; border: none; }}
 """

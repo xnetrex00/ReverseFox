@@ -1,6 +1,6 @@
 # Test report
 
-State: 27 December 2026, version 0.2.0. Everything below was run on this code. Where a figure is missing, it was not measured.
+State: 27 December 2026, version 0.3.0. Everything below was run on this code, except the load figures: they were measured with 0.2.0. Where a figure is missing, it was not measured.
 
 **All tests use invented products and invented pages. They show that the app works as designed. They say nothing about
 how many products of a real store it finds, how many of its links are right, or how fast a real scan is.**
@@ -11,11 +11,11 @@ Linux, Python 3.12.13, 4 CPU cores (Xeon, 2.1 GHz), no graphics card.
 
 | Suite | Covers | Result |
 |---|---|---|
-| `tests/core` | ASIN, address and EAN rules, settings, export files, database, scan engine, queue of stores, repeated scans, start of the app | 179 passed, 2 skipped (run on Windows only) |
-| `tests/integration` | Whole scans: demo store to CSV, and a real Chromium on local pages imitating eBay, Google Lens and Amazon | 9 passed |
-| `tests/providers` | Page readers, browser control, CSV import, demo store, self-test | 66 passed |
-| `tests/matching` | Text, attributes, codes, pictures, decision rules | 272 passed, 1 skipped (needs the picture model file) |
-| `tests/ui` | Window, results table, review, settings, queue, notices | 98 passed |
+| `tests/core` | ASIN, address and EAN rules, settings, export files, database, scan engine, queue of stores, repeated scans, start of the app | 192 passed, 2 skipped (run on Windows only) |
+| `tests/integration` | Whole scans: demo store to CSV, and a real Chromium on local pages imitating eBay, Google Lens and Amazon | 10 passed |
+| `tests/providers` | Page readers, browser control, CSV import, demo store, self-test | 80 passed |
+| `tests/matching` | Text, attributes, codes, pictures, decision rules | 277 passed, 1 skipped (needs the picture model file) |
+| `tests/ui` | Window, results table, review, settings, queue, notices | 108 passed |
 
 `ruff check` reports nothing. `mypy --strict` reports nothing for the database, engine and export, and 13 messages in the
 picture, text recognition and window code, mostly about missing or changed type stubs of libraries.
@@ -37,7 +37,7 @@ The invented store contains traps: other colors, sizes, capacities, pack counts,
 
 | Scan | Exact | Review | Wrong links exported |
 |---|---|---|---|
-| Text First, 1,000 products | 690 | 61 | 0 |
+| Text First, 1,000 products | 719 | 32 | 0 |
 | Image Search, 200 products | 120 | 30 | 0 |
 
 Each scan was run three times on an empty database, with the same result for every product.
@@ -75,9 +75,13 @@ Queries with 100,000 products in the database:
 | Counters | 28 ms |
 | CSV export of 70,000 links | 288 ms |
 
-**A real scan is far slower**, because the app waits between two pages on purpose. The pauses alone allow at most about
-600 products an hour with Text First and 240 with Image Search. These two figures are calculated from the default
-settings, not measured.
+**A real scan is far slower**, because the app waits between two pages on purpose. The shortest pauses allow at most
+1,800 to 3,600 products an hour with Text First and 720 with Image Search. These figures are calculated from the
+default settings, not measured.
+
+Old and new order of the search, on invented sites that answer after 0.8 to 2 s, first 170 s of a store with 1,000
+products: version 0.1 searched 19 products, this version 78, 13 of them in the last 20 s. Half of the invented products
+were found by title, a quarter by EAN and a quarter by picture. Real sites answer differently and may block.
 
 ## Whole app
 

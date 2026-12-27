@@ -28,8 +28,8 @@ _PRICE_STEPS = (0.0, 5.0, 10.0, 15.0, 20.0, 30.0, 50.0, 80.0, 150.0, 400.0)
 class EbayShopProvider:
     name = "ebay"
     enrich_batch_size = 1
-    #: One page loads at a time. The second call waits in line, so there is no gap.
-    concurrency = 2
+    #: One call more than there are tabs waits in line, so there is no gap.
+    concurrency = browser.LANES[EBAY] + 1
 
     def __init__(
         self, config: AppConfig, pages: Browser | None = None, base: str = "https://www.ebay.de"

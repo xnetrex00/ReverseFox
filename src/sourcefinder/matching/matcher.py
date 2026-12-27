@@ -36,7 +36,7 @@ Prepared = Mapping[str, Picture | None]
 class ProductMatcher:
     """Implements ``interfaces.Matcher``."""
 
-    version = "1"
+    version = "2"
 
     def __init__(
         self,
@@ -95,7 +95,10 @@ class ProductMatcher:
         open_ones = [a for a in assessments if not a.rejected and _plausible(a)]
         if any(a.way == "gtin" and a.confidence >= self._config.exact_threshold for a in open_ones):
             return []
-        return open_ones[:_COMPARED_CANDIDATES]
+        # What an image search found may share few words with the listing and still be the product.
+        found = [a for a in open_ones if a.candidate.by_picture][:_COMPARED_CANDIDATES]
+        others = [a for a in open_ones if not a.candidate.by_picture][:_COMPARED_CANDIDATES]
+        return found + others
 
     # ------------------------------------------------------------------- pictures
 
@@ -295,7 +298,9 @@ def _rank(a: Assessment) -> tuple[bool, int, float, float]:
 
 def _plausible(a: Assessment) -> bool:
     """Worth the cost of comparing pictures."""
-    if a.kinds & {"gtin", "gtin_search", "mpn", "model"} or not a.product.words:
+    if a.candidate.by_picture or not a.product.words:
+        return True
+    if a.kinds & {"gtin", "gtin_search", "mpn", "model"}:
         return True
     return a.title_score >= 0.3
 

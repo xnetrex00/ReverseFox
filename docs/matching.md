@@ -25,6 +25,10 @@ itself: it writes the search queries, and the engine hands it the products that 
 | Picture | same picture, 85 % title similarity (72 % with full product data) | colour, if both main pictures are the same |
 | Title | same brand, at least 90 % of both titles found in each other, and a matching detail such as a size | none |
 
+A product that an image search found for the listing's picture goes to review even if the titles have little in common,
+as long as nothing contradicts: with the same picture always, with a similar one from 30 % title similarity, and without
+a usable picture from 50 %. It never becomes exact for that reason.
+
 Everything else becomes *Review Required* (confidence 55 and up) or *Not Found*. Two products that qualify equally
 well always go to review. A title that ends in "..." never leads to an exact match by title, model or picture,
 because the missing part may name another variant.

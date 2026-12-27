@@ -114,3 +114,44 @@ LENS_PAGE = """<html><body><div id="search">
  src="https://encrypted-tbn0.gstatic.com/images?q=tbn:1"></a>
 <a href="https://www.amazon.com/dp/B07ABCDEF3">US-Angebot im anderen Land</a>
 <a href="https://www.obi.de/p/1">Bosch bei OBI</a></div></body></html>"""
+
+
+def _hidden_result(token: str, shop: str, title: str) -> str:
+    return f"""<div><div><a href="/goto?url={token}"><img src="data:image/gif;base64,R0"></a>
+    <a href="/goto?url={token}"><span>{shop}</span><div role="heading">{title}</div></a></div>
+    <span>12,99 €*</span></div>"""
+
+
+#: Google writes addresses of its own into the links. Only the text names the shop.
+LENS_HIDDEN_PAGE = f"""<html><body><div id="search">
+{_hidden_result("CAES1", "OBI", "Halter für Amazon Echo")}
+{_hidden_result("CAES2", "Amazon.de", "Bosch Professional Akkuschrauber GSR ...")}
+{_hidden_result("CAES3", "Amazon.com", "Bosch US")}
+<div><a href="https://www.google.com/goto?url=CAES4"><h3>Bosch Schrauber</h3></a>
+<cite>https://www.amazon.de › Bosch</cite></div>
+{_hidden_result("CAES5", "Amazon.de", "Drittes Angebot")}
+</div><a href="https://support.google.com/">Hilfe</a></body></html>"""
+
+LENS_SCRIPT_PAGE = r"""<html><body><script>var m={"K1":[0,"t1",["https://encrypted-tbn0.gstatic.com/images?q\u003dtbn:1",200,200],
+["https://m.media-amazon.com/images/I/71x.jpg",1500,1500],null,0,{"2003":[null,"d1",
+"https://www.amazon.de/Bosch-GSR/dp/B07ABCDEF1?th\u003d1",
+"Bosch GSR 12V-15 \x26 Koffer : Amazon.de: Bad"]}],
+"K2":[0,"t2",["https://encrypted-tbn0.gstatic.com/images?q\u003dtbn:2",200,200],
+["https://www.obi.de/2.jpg",800,800],null,0,{"2003":[null,"d2","https://www.obi.de/2","Bei OBI"]}],
+"K3":[0,"t3",["https://encrypted-tbn0.gstatic.com/images?q\u003dtbn:3",200,200],
+["https://m.media-amazon.com/images/I/72x.jpg",900,900],null,0,{"2003":[null,"d3",
+"https:\/\/www.amazon.de\/dp\/B07ABCDEF2","Bosch GSR 18V Akkuschrauber"]}]};</script>
+<div id="search"><a href="/goto?url=CAES1"><span>Amazon.de</span></a></div></body></html>"""
+
+LENS_EMPTY_PAGE = """<html><body><div id="search">Keine Treffer für deine Suche</div>
+<a href="https://support.google.com/">Hilfe</a></body></html>"""
+
+AMAZON_PRODUCT_PAGE = """<html><body><a id="bylineInfo">Besuche den Bosch Professional-Store</a>
+<span id="productTitle"> Bosch Professional 12V System Akkuschrauber GSR 12V-15 </span>
+<img id="landingImage" src="https://m.media-amazon.com/images/I/71abc._AC_SX300_.jpg">
+<div id="productOverview_feature_div"><table><tr><td>Farbe</td><td>Blau</td></tr></table></div>
+<table id="productDetails_techSpec_section_1">
+<tr><th>Modellnummer</th><td>\u200e0601868109</td></tr>
+</table><div id="detailBullets_feature_div"><ul><li><span>
+<span class="a-text-bold">EAN \u200f : \u200e
+</span><span>4006381333931</span></span></li></ul></div></body></html>"""

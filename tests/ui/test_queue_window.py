@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 from fake_controller import FakeController
-from PySide6.QtCore import Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QWidget
 from ui_harness import Harness, wait_until
@@ -66,34 +65,34 @@ class Recorder:
 
 def test_list_says_what_every_store_does(harness: Harness) -> None:
     window = harness.open(night())
-    window.queue_button.click()
-    dialog = window._queue_dialog
-    assert dialog is not None and dialog.isVisible()
-    assert dialog.heading.text() == "2 of 5 stores finished"
-    states = {row.name.text(): row.state.text() for row in dialog._rows.values()}
+    window.stores_button.click()
+    harness.settle(window)
+    page = window.stores_page
+    assert page.isVisible() and page.summary.text() == "5 stores, 3 not finished"
+    states = {row.name.text(): row.state.text().split(",")[0] for row in page.rows.values()}
     assert states == {
         "done-shop": "Done",
         "typo-shop": "Not found on eBay",
-        "running-shop": "Scanning, 50%",
+        "running-shop": "Scanning",
         "blocked-shop": "Waiting for a blocked website",
         "next-shop": "Waiting to start",
     }
-    assert "768 links saved so far" in dialog.file.text()
-    assert [row.remove.isVisible() for row in dialog._rows.values()] == [False] * 3 + [True] * 2
+    assert "768 links saved so far" in page.file.text()
+    removable = {i for i, row in page.rows.items() if row.remove.isVisible()}
+    assert removable == {4, 5}
 
 
 def test_list_follows_the_scan_and_removes_stores(harness: Harness) -> None:
     controller = night()
     window = harness.open(controller)
-    window.show_queue()
-    dialog = window._queue_dialog
-    assert dialog is not None
+    window.show_stores()
+    rows = window.stores_page.rows
     controller.set(3, state=ScanState.WAITING, resumes_at=NOW + timedelta(days=3))
-    wait_until(lambda: dialog._rows[3].state.text().startswith("Waiting, next try on"))
-    dialog._rows[5].remove.click()
-    wait_until(lambda: 5 not in dialog._rows)
+    wait_until(lambda: rows[3].state.text().startswith("Waiting, next try on"))
+    rows[5].remove.click()
+    wait_until(lambda: 5 not in rows)
     assert ("drop", 5) in controller.calls
-    assert set(dialog._rows) == {1, 2, 3, 4}
+    assert set(rows) == {1, 2, 3, 4}
 
 
 @pytest.mark.parametrize("font_size", [13, 22])
@@ -101,29 +100,16 @@ def test_long_texts_do_not_push_the_button_out(harness: Harness, font_size: int)
     controller = FakeController(rate=0)
     controller.add("a-seller-with-a-name-of-sixty-four-characters-the-longest-there-is", 10)
     controller.add("b" * 64, 10, 5, state=ScanState.QUEUED, issue=Issue.BLOCKED)
-    controller.report = QueueReport(1, (1, 2))
     window = harness.open(controller)
-    window.show_queue()
-    harness.settle(window)
-    dialog = window._queue_dialog
-    assert dialog is not None
-    for text in dialog.area.findChildren(QLabel):  # other computers have other fonts
+    window.resize(window.MINIMUM)
+    window.show_stores()
+    for text in window.stores_page.area.findChildren(QLabel):  # other computers, other fonts
         text.setFont(theme.font(font_size))
     harness.settle(window)
-    row, view = dialog._rows[2], dialog.area.viewport()
+    row, view = window.stores_page.rows[2], window.stores_page.area.viewport()
     assert row.remove.isVisible()
     assert row.remove.mapTo(view, row.remove.rect().bottomRight()).x() <= view.width()
     assert row.name.width() > 40 and row.state.width() > 40  # both can still be told apart
-
-
-def test_one_store_needs_no_list(harness: Harness) -> None:
-    controller = FakeController()
-    controller.add("shop", 10)
-    window = harness.open(controller)
-    assert not window.queue_button.isVisible()
-    controller.report = QueueReport(1, (1,), finished_at=NOW)
-    harness.settle(window)
-    assert not window.queue_button.isVisible()
 
 
 def test_a_store_that_was_put_back_does_not_wait_to_start(harness: Harness) -> None:
@@ -145,7 +131,7 @@ def test_the_morning_after(harness: Harness, monkeypatch: pytest.MonkeyPatch) ->
     assert notice.text == (
         "All 2 stores are done. 1,070 new links saved in amazon-links-2026-12-27_23-05-00.csv."
     )
-    assert notice.actions == (Action.FOLDER, Action.QUEUE)
+    assert notice.actions == (Action.FOLDER, Action.STORES)
     window._act_on_notice(Action.FOLDER, notice.scan_ids)
     assert Path(opened[0]).name == "somewhere"
 
@@ -173,7 +159,7 @@ def test_a_file_that_could_not_be_saved_is_no_secret(harness: Harness) -> None:
     controller = morning(path=None, links=0, error="D:\\Links cannot be written to: full")
     (notice,) = queue_notices(harness.open(controller))
     assert "could not be saved, so please export it. D:\\Links" in notice.text
-    assert notice.actions == (Action.QUEUE,)
+    assert notice.actions == (Action.STORES,)
 
 
 def test_nothing_is_claimed_before_the_end_or_for_a_demo(harness: Harness) -> None:
@@ -200,7 +186,9 @@ def test_the_end_is_announced_once(harness: Harness) -> None:
     assert title == "SourceFinder is done" and "1,070 new links" in text
 
 
-def test_trouble_is_announced_once_per_queue(harness: Harness) -> None:
+def test_trouble_is_announced_once_until_it_is_over(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
     controller = night()
     window = harness.open(controller)
     window.notifier = recorder = Recorder()  # type: ignore[assignment]
@@ -213,6 +201,11 @@ def test_trouble_is_announced_once_per_queue(harness: Harness) -> None:
     controller.set(3, state=ScanState.PAUSED, issue=Issue.NOT_CONFIGURED, message="No browser")
     harness.settle(window)
     assert recorder.told[1:] == [("SourceFinder needs you", "No browser")]
+    # Another question long after the first one was answered is news.
+    monkeypatch.setattr("sourcefinder.ui.main_window._TROUBLE_OVER", 0.0)
+    controller.set(3, state=ScanState.RUNNING, issue=Issue.BLOCKED, message=message)
+    harness.settle(window)
+    assert recorder.told[2] == ("SourceFinder needs you", message)
 
 
 def test_no_notification_while_the_app_is_in_front(
@@ -256,12 +249,11 @@ def test_two_demo_stores_from_start_to_the_end(app: QApplication, harness: Harne
     window = harness.open(controller)  # type: ignore[arg-type]
     window.notifier = recorder = Recorder()  # type: ignore[assignment]
     window._start(["demo:30", "demo:40"], demo=True)
-    wait_until(lambda: window.queue_button.isVisible())
-    window.show_queue()
-    dialog = window._queue_dialog
-    assert dialog is not None
-    wait_until(lambda: dialog.heading.text() == "2 of 2 stores finished", 30_000)
-    assert [row.state.text() for row in dialog._rows.values()] == ["Done", "Done"]
+    wait_until(lambda: window.stores_button.isVisible())
+    window.show_stores()
+    page = window.stores_page
+    wait_until(lambda: page.summary.text() == "2 stores", 30_000)
+    states = [row.state.text().split(",")[0] for row in page.rows.values()]
+    assert states == ["Done", "Done"]
     assert not (harness.folder / "csv").exists()  # invented links are never saved
     assert recorder.told == [] and queue_notices(window) == []
-    assert dialog.windowFlags() & Qt.WindowType.Dialog

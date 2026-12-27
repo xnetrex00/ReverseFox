@@ -49,14 +49,22 @@ class Suspend(Exception):
     user has done something.
     """
 
-    def __init__(self, issue: Issue, message: str, until: float | None) -> None:
+    def __init__(
+        self,
+        issue: Issue,
+        message: str,
+        until: float | None,
+        answered: Callable[[], Awaitable[bool]] | None = None,
+    ) -> None:
+        """``answered`` tells whether the user has dealt with a site's question."""
         super().__init__(message)
         self.issue = issue
         self.until = until
+        self.answered = answered
 
     def copy(self) -> Suspend:
         """Raising one object thousands of times would grow its traceback each time."""
-        return Suspend(self.issue, str(self), self.until)
+        return Suspend(self.issue, str(self), self.until, self.answered)
 
 
 @dataclass(slots=True)
@@ -169,7 +177,7 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
                         raise known.copy() from exc  # the same block, met by a parallel call
                     pause = min(_LONGEST_BLOCK, exc.retry_after * 2**self._outage.blocks)
                     self._outage.blocks += 1
-                    self._suspend(Issue.BLOCKED, str(exc), pause)
+                    self._suspend(Issue.BLOCKED, str(exc), pause, exc.answered)
                 except (ProviderUnavailable, TimeoutError) as exc:
                     # If others got through meanwhile, the request is the problem, not the line.
                     if first_failure is not None and self._last_success > first_failure:
@@ -216,6 +224,20 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
         if self._suspended is not None and self._suspended.until is not None:
             self._suspended = self._outage.suspended = None
 
+    async def notice_answer(self) -> None:
+        """Go on as soon as the user has answered the site's question."""
+        suspended = self.suspended
+        if suspended is None or suspended.answered is None or suspended.until is None:
+            return
+        try:
+            answered = await suspended.answered()
+        except Exception:
+            log.exception("Looking at the question of %s failed", self.name)
+            return
+        if answered and self._suspended is suspended:
+            log.info("The question of %s has been answered", self.name)
+            self.retry_now()
+
     # ------------------------------------------------------------- trouble
 
     def _changed(self) -> bool:
@@ -231,10 +253,16 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
         left = self._requests_left
         return left is not None and self.provider.usage().requests >= left
 
-    def _suspend(self, issue: Issue, message: str, seconds: float | None = None) -> NoReturn:
+    def _suspend(
+        self,
+        issue: Issue,
+        message: str,
+        seconds: float | None = None,
+        answered: Callable[[], Awaitable[bool]] | None = None,
+    ) -> NoReturn:
         until = None if seconds is None else time.monotonic() + seconds
         log.warning("%s is out of service (%s): %s", self.name, issue, message)
-        self._suspended = Suspend(issue, message, until)
+        self._suspended = Suspend(issue, message, until, answered)
         if until is not None:
             self._outage.suspended = self._suspended
         raise self._suspended.copy()

@@ -13,6 +13,7 @@ from fakes import FakeAmazon, FakeMatcher, FakeStore, Rig, asin, make_listing
 
 from sourcefinder.config import AppConfig
 from sourcefinder.db import Store
+from sourcefinder.engine.scan import _news
 from sourcefinder.interfaces import (
     CAP_IDENTIFIER,
     CAP_IMAGE,
@@ -27,6 +28,7 @@ from sourcefinder.interfaces import (
     SellerNotFound,
 )
 from sourcefinder.models import (
+    Candidate,
     Decision,
     ExportFormat,
     Issue,
@@ -371,6 +373,19 @@ def test_one_blocked_site_does_not_stop_the_other(make_rig: MakeRig, store: Stor
     end = rig.finish()
     assert (end.matches, end.scanned, end.unsearched) == (100, 100, 0)
     assert len(amazon.calls) == 100  # the first answers were remembered
+
+
+def test_picture_confirms_a_product_that_the_text_search_had_found() -> None:
+    old = Candidate("B000000001", "Long title", gtins=("4006381333931",), source="amazon_search")
+    seen = Candidate("B000000001", "Long ...", ("https://x/1.jpg",), by_picture=True)
+    other = Candidate("B000000002", "Other", by_picture=True)
+    known = {old.asin: old}
+    news = _news(known, [seen, other])
+    assert news == {
+        old.asin: replace(old, image_urls=seen.image_urls, by_picture=True),
+        other.asin: other,
+    }
+    assert _news({**known, **news}, [seen, other]) == {}
 
 
 def test_store_blocked_during_discovery(make_rig: MakeRig) -> None:

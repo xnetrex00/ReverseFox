@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import math
 import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -58,13 +60,13 @@ from sourcefinder.ui.images import ImageLoader
 from sourcefinder.ui.inspector import Inspector
 from sourcefinder.ui.notices import Action, NoticeArea, queue_notice, scan_notices
 from sourcefinder.ui.notify import Notifier
-from sourcefinder.ui.queue_dialog import QueueDialog
 from sourcefinder.ui.results_model import ResultsModel
 from sourcefinder.ui.results_view import ResultsView
 from sourcefinder.ui.scope import Scope, available_scopes, pick_scope
 from sourcefinder.ui.self_test_dialog import SelfTestDialog
 from sourcefinder.ui.services import Services
 from sourcefinder.ui.settings_dialog import SettingsDialog
+from sourcefinder.ui.stores_page import StoresPage, can_resume, percent, unfinished_scan
 from sourcefinder.ui.text import (
     STATE_LABELS,
     eta,
@@ -89,6 +91,9 @@ from sourcefinder.ui.widgets import (
 )
 
 log = logging.getLogger(__name__)
+
+#: Trouble that comes back after this many seconds is news again.
+_TROUBLE_OVER = 120.0
 
 REFRESH_MS = 350
 DEMO_STORE = "demo:240"
@@ -164,9 +169,10 @@ class MainWindow(QMainWindow):
         self._quiet_pulses = 0
         self._self_test: SelfTestDialog | None = None
         self._queue: QueueReport | None = None
-        self._queue_dialog: QueueDialog | None = None
+        self._starting = True  # until the first snapshot is there
         self.notifier = Notifier(self)
         self._told: set[tuple[Any, ...]] = set()  # what the user has been notified of
+        self._trouble_seen: dict[str, float] = {}  # when each trouble was last there
         self._live: ScanProgress | None = None  # last event of the engine
         self._follow_row: int | None = None
         self._undoable: str | None = None
@@ -226,9 +232,9 @@ class MainWindow(QMainWindow):
         self.scope_box.setAccessibleName("Store")
         self.scope_box.activated.connect(self._scope_chosen)
         self.state_label = label("", "muted")
-        self.queue_button = button("Queue", self.show_queue)
-        self.queue_button.setToolTip("Show all stores of this queue")
-        self.queue_button.setVisible(False)
+        self.stores_button = button("Stores", self.show_stores)
+        self.stores_button.setToolTip("Show all stores with their progress")
+        self.stores_button.setVisible(False)
         self.pause_button = button("Pause Scan", self._pause_or_resume)
         self.stop_button = button("Stop Scan", self.stop_scan)
         head = QHBoxLayout()
@@ -236,7 +242,7 @@ class MainWindow(QMainWindow):
         head.addWidget(self.scope_box)
         head.addSpacing(4)
         head.addWidget(self.state_label, 1)
-        head.addWidget(self.queue_button)
+        head.addWidget(self.stores_button)
         head.addWidget(self.pause_button)
         head.addWidget(self.stop_button)
 
@@ -322,14 +328,24 @@ class MainWindow(QMainWindow):
         self.export_bar.header_toggled.connect(self._toggle_header)
         self.export_bar.message_ended.connect(self._forget_undo)
 
+        self.stores_page = StoresPage()
+        self.stores_page.opened.connect(self.open_store)
+        self.stores_page.resumed.connect(self.resume_store)
+        self.stores_page.paused.connect(lambda: self._command(self._controller.pause))
+        self.stores_page.removed.connect(self._drop)
+        self.stores_page.closed.connect(self.show_results)
+        self.stores_page.folder_requested.connect(self._show_queue_folder)
+
+        always = QVBoxLayout()
+        always.setContentsMargins(24, 20, 24, 0)
+        always.setSpacing(0)
+        always.addLayout(entry)
+        always.addWidget(self.input_hint)
+        always.addSpacing(16)
+        always.addWidget(self.notices)
         upper = QVBoxLayout()
-        upper.setContentsMargins(24, 20, 24, 0)
+        upper.setContentsMargins(24, 14, 24, 0)
         upper.setSpacing(0)
-        upper.addLayout(entry)
-        upper.addWidget(self.input_hint)
-        upper.addSpacing(16)
-        upper.addWidget(self.notices)
-        upper.addSpacing(14)
         upper.addLayout(head)
         upper.addSpacing(10)
         upper.addWidget(self.bar)
@@ -338,20 +354,29 @@ class MainWindow(QMainWindow):
         upper.addSpacing(20)
         upper.addLayout(tab_row)
         upper.addSpacing(6)
+        self.results_page = QWidget()
+        page = QVBoxLayout(self.results_page)
+        page.setContentsMargins(0, 0, 0, 0)
+        page.setSpacing(0)
+        page.addLayout(upper)
+        middle = QHBoxLayout()
+        middle.setContentsMargins(24, 0, 0, 0)
+        middle.addWidget(self.results_area)
+        page.addLayout(middle, 1)
+        line = QWidget()
+        line.setFixedHeight(1)
+        line.setStyleSheet(f"background: {theme.LINE};")
+        page.addWidget(line)
+        page.addWidget(self.export_bar)
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self.results_page)
+        self.pages.addWidget(self.stores_page)
         central = QWidget()
         layout = QVBoxLayout(central)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        layout.addLayout(upper)
-        middle = QHBoxLayout()
-        middle.setContentsMargins(24, 0, 0, 0)
-        middle.addWidget(self.results_area)
-        layout.addLayout(middle, 1)
-        line = QWidget()
-        line.setFixedHeight(1)
-        line.setStyleSheet(f"background: {theme.LINE};")
-        layout.addWidget(line)
-        layout.addWidget(self.export_bar)
+        layout.addLayout(always)
+        layout.addWidget(self.pages, 1)
         self.setCentralWidget(central)
         self.input.setFocus()
 
@@ -368,8 +393,11 @@ class MainWindow(QMainWindow):
             self._undo,
             context=within,
         )
+        QShortcut(QKeySequence("Esc"), self.stores_page, self.show_results, context=within)
         QShortcut(
-            QKeySequence(QKeySequence.StandardKey.Save), self, lambda: self.export(ExportFormat.CSV)
+            QKeySequence(QKeySequence.StandardKey.Save),
+            self.results_page,
+            lambda: self.export(ExportFormat.CSV),
         )
 
     def _more_menu(self) -> QMenu:
@@ -516,12 +544,13 @@ class MainWindow(QMainWindow):
         self.figures["Estimated Time Remaining"].set(eta(progress, more_queued=queued > 0))
         self.state_label.setText(state := self._state_text(progress, queued))
         self.state_label.setToolTip(state)  # it may be cut off in a narrow window
+        if self._starting:
+            self._starting = False
+            if any(can_resume(s) and not s.outdated and not s.demo for s in self._scans):
+                self.show_stores()
         self._show_controls()
         self._show_queue_state(snapshot.queue)
-        done = queue_notice(self._queue, self._scans, self._config)
-        self.notices.show_notices(
-            [*([done] if done else []), *scan_notices(self._scans, scope_ids, progress)]
-        )
+        self._show_notices()
         self.model.apply(snapshot.table)
         self._show_empty_state()
         self._sync_inspector()
@@ -532,22 +561,50 @@ class MainWindow(QMainWindow):
             self._view is ResultView.ERROR and counts[ResultView.ERROR] > 0
         )
 
+    def _show_notices(self) -> None:
+        done = queue_notice(self._queue, self._scans, self._config)
+        if self._on_stores_page():
+            # Every store says there how it stands. What is left is what holds up the scan now.
+            active = next((s for s in self._scans if self._needs_user(s.progress)), None)
+            about = scan_notices((), (), active.progress if active else None)
+        else:
+            about = scan_notices(
+                self._scans, self._scope.scan_ids if self._scope else (), self._progress
+            )
+        self.notices.show_notices([*([done] if done else []), *about])
+
+    @staticmethod
+    def _needs_user(progress: ScanProgress) -> bool:
+        stuck = progress.state is ScanState.PAUSED and progress.issue is not None
+        blocked = progress.issue is Issue.BLOCKED and progress.state in (
+            ScanState.RUNNING,
+            ScanState.WAITING,
+        )
+        return stuck or blocked
+
     def _show_queue_state(self, report: QueueReport | None) -> None:
         self._queue = report
-        self.queue_button.setVisible(report is not None and len(report.scan_ids) > 1)
+        self.stores_button.setVisible(bool(self._scans))
+        if self._on_stores_page():
+            if self._scans:
+                self.stores_page.show_stores(self._scans, report)
+            else:
+                self.show_results()
         if report is None:
             return
-        if self._queue_dialog is not None:
-            self._queue_dialog.show_queue(report, self._scans)
         if (done := queue_notice(report, self._scans, self._config)) is not None:
             self._tell(("done", report.finished_at), "SourceFinder is done", done.text)
         for scan in self._scans:
             p = scan.progress
-            stuck = p.state is ScanState.PAUSED and p.issue is not None
-            blocked = p.issue is Issue.BLOCKED and p.state in (ScanState.RUNNING, ScanState.WAITING)
-            if scan.scan_id in report.scan_ids and (stuck or blocked):
-                # Once per queue: a site that stays blocked all night is not news every time.
-                self._tell((report.queue_id, p.message), "SourceFinder needs you", p.message)
+            if scan.scan_id in report.scan_ids and self._needs_user(p):
+                self._tell_trouble(p.message)
+
+    def _tell_trouble(self, message: str) -> None:
+        """Once per block. A site that stays blocked all night is not news at every new try."""
+        now = time.monotonic()
+        if now - self._trouble_seen.get(message, -math.inf) > _TROUBLE_OVER:
+            self.notifier.tell("SourceFinder needs you", message)
+        self._trouble_seen[message] = now
 
     def _tell(self, event: tuple[Any, ...], title: str, text: str) -> None:
         if event not in self._told:
@@ -587,7 +644,7 @@ class MainWindow(QMainWindow):
         if progress.reused:
             parts.append(f"{number(progress.reused)} unchanged")
         if progress.unsearched and progress.state.is_active:
-            parts.append(f"{plural(progress.unsearched, 'product')} to search again")
+            parts.append(f"{plural(progress.unsearched, 'product')} to search further")
         if not progress.state.is_active:
             # eBay's terms require the age of listing data to be visible
             read = min(s.updated_at for s in self._scans if s.scan_id in self._scope.scan_ids)
@@ -613,13 +670,7 @@ class MainWindow(QMainWindow):
 
     def _resumable(self) -> list[int]:
         ids = self._scope.scan_ids if self._scope else ()
-        return [
-            s.scan_id
-            for s in self._scans
-            if s.scan_id in ids
-            and s.progress.state.is_resumable
-            and s.progress.issue is not Issue.INVALID_STORE  # a wrong link stays wrong
-        ]
+        return [s.scan_id for s in self._scans if s.scan_id in ids and can_resume(s)]
 
     def _show_controls(self) -> None:
         states = self._states()
@@ -629,7 +680,7 @@ class MainWindow(QMainWindow):
         self.pause_button.setEnabled(active or resume)
         self.stop_button.setEnabled(active)
         self.self_test_action.setEnabled(not active)  # both need the one browser window
-        idle = self._idle_scan() is not None
+        idle = self._idle_scan() is not None and not self._on_stores_page()
         for action in (self.rescan_action, self.full_action, self.delete_action):
             action.setEnabled(idle)
 
@@ -670,7 +721,15 @@ class MainWindow(QMainWindow):
         if error:
             self._input_error(error)
             return
-        self._start(inputs, demo=False)
+        new, ids = [], []
+        for text in inputs:
+            scan = unfinished_scan(text, self._scans)
+            # With another search mode it is a new question, which takes over what is known.
+            if scan is None or scan.mode is not self.mode.value():
+                new.append(text)
+            else:
+                ids.append(scan.scan_id)
+        self._start(new, demo=False, unfinished=tuple(dict.fromkeys(ids)))
 
     def start_demo(self) -> None:
         self._start([DEMO_STORE], demo=True)
@@ -709,23 +768,42 @@ class MainWindow(QMainWindow):
         demo: bool,
         mode: SearchMode | None = None,
         full: bool = False,
+        unfinished: tuple[int, ...] = (),
     ) -> None:
-        """``mode`` is given for a store from the list. Otherwise the user has just entered it."""
-        running = tuple(i for i in self._batch if self._is_active(i))
+        """``mode`` is given for a store from the list. Otherwise the user has just entered it.
+
+        ``unfinished`` are scans that go on where they stopped.
+        """
+        running = tuple(i for i in self._batch if self._is_active(i) and i not in unfinished)
+        waiting = [i for i in unfinished if not self._is_going(i)]
+        how = self.mode.value() if mode is None else mode
+
+        def work() -> list[int]:
+            if waiting:
+                self._controller.resume(waiting)
+            return self._controller.start(inputs, demo=demo, mode=how, full=full) if inputs else []
 
         def started(scan_ids: list[int]) -> None:
-            self._batch = (*running, *scan_ids)
+            self._batch = (*running, *unfinished, *scan_ids)
             kind = "batch" if len(self._batch) > 1 else "scan"
             self._wanted = (kind, self._batch)
             self._save_batch()
             if not demo and mode is None:
                 self.input.clear()
+            self.show_results()
             self.show_view(ResultView.ALL)
+            if unfinished:
+                self.export_bar.say(self._continued(unfinished))
 
-        how = self.mode.value() if mode is None else mode
-        self._command(
-            lambda: self._controller.start(inputs, demo=demo, mode=how, full=full), started
-        )
+        self._command(work, started)
+
+    def _continued(self, scan_ids: tuple[int, ...]) -> str:
+        if len(scan_ids) > 1:
+            return f"{plural(len(scan_ids), 'store')} go on where they stopped"
+        scan = next(s for s in self._scans if s.scan_id == scan_ids[0])
+        share = percent(scan.progress)
+        where = "" if share is None else f", at {share}%"
+        return f"{scan_name(scan)} goes on where it stopped{where}"
 
     def open_self_test(self) -> None:
         shop = next((scan.input_text for scan in self._scans if scan.source is Source.EBAY), "")
@@ -739,6 +817,10 @@ class MainWindow(QMainWindow):
             self,
         )
         self._self_test.open()
+
+    def _is_going(self, scan_id: int) -> bool:
+        going = (ScanState.QUEUED, ScanState.RUNNING, ScanState.WAITING)
+        return any(s.scan_id == scan_id and s.progress.state in going for s in self._scans)
 
     def _is_active(self, scan_id: int) -> bool:
         return any(s.scan_id == scan_id and s.progress.state.is_active for s in self._scans)
@@ -795,21 +877,44 @@ class MainWindow(QMainWindow):
         self.close_inspector()
         self.refresh()
 
-    # queue
+    # list of stores
 
-    def show_queue(self) -> None:
-        if self._queue is None:
+    def _on_stores_page(self) -> bool:
+        return self.pages.currentWidget() is self.stores_page
+
+    def show_stores(self) -> None:
+        if not self._scans:
             return
-        if self._queue_dialog is None:
-            self._queue_dialog = QueueDialog(self._show_file, self)
-            self._queue_dialog.remove_requested.connect(self._drop)
-        self._queue_dialog.show_queue(self._queue, self._scans)
-        self._queue_dialog.show()
-        self._queue_dialog.raise_()
-        self._queue_dialog.activateWindow()
+        self.close_inspector()
+        self.pages.setCurrentWidget(self.stores_page)
+        self.stores_page.show_stores(self._scans, self._queue, sort=True)
+        self.stores_page.focus_first()
+        self._show_controls()
+        self._show_notices()
+
+    def show_results(self) -> None:
+        if not self._on_stores_page():
+            return
+        self.pages.setCurrentWidget(self.results_page)
+        self.stores_button.setFocus()
+        self._show_controls()
+        self._show_notices()
+
+    def open_store(self, scan_id: int) -> None:
+        self._wanted = ("scan", (scan_id,))
+        self.show_results()
+        self.show_view(ResultView.ALL)
+
+    def resume_store(self, scan_id: int) -> None:
+        self._wanted = ("scan", (scan_id,))
+        self._command(lambda: self._controller.resume([scan_id]))
 
     def _drop(self, scan_id: int) -> None:
         self._command(lambda: self._controller.drop(scan_id))
+
+    def _show_queue_folder(self) -> None:
+        if self._queue is not None and self._queue.path:
+            self._show_file(self._queue.path)
 
     def _show_file(self, path: str) -> None:
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent)))
@@ -817,11 +922,12 @@ class MainWindow(QMainWindow):
     # notices
 
     def _act_on_notice(self, action: Action, scan_ids: tuple[int, ...]) -> None:
-        if action is Action.QUEUE:
-            self.show_queue()
+        if action is Action.STORES:
+            self.show_stores()
         elif action is Action.FOLDER:
-            if self._queue is not None and self._queue.path:
-                self._show_file(self._queue.path)
+            self._show_queue_folder()
+        elif action is Action.BROWSER:
+            self._services.show_browser()
         elif action is Action.RESUME:
             self._command(lambda: self._controller.resume(scan_ids))
         elif action is Action.SEARCH_AGAIN:
@@ -1087,7 +1193,8 @@ class MainWindow(QMainWindow):
         box.setWindowTitle("SourceFinder")
         box.setText("A scan is still running.")
         box.setInformativeText(
-            "Everything scanned so far is saved. You can resume it the next time."
+            "Everything scanned so far is saved. Next time, SourceFinder shows your stores with"
+            " their progress, and Resume Scan goes on from there."
         )
         close = box.addButton("Close", QMessageBox.ButtonRole.AcceptRole)
         stay = box.addButton("Keep Scanning", QMessageBox.ButtonRole.RejectRole)

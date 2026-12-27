@@ -9,7 +9,8 @@ and needs no account or key.
 1. Start **SourceFinder**. Microsoft Edge or Google Chrome has to be installed (Edge is part of Windows).
 2. Paste the store's address or the seller's name.
 3. Choose how to search:
-   - **Text First**: codes (EAN), then the title, then a reverse image search if both led nowhere. More exact.
+   - **Text First**: title and picture, then the code (EAN) from the product page if that is not enough, then a reverse
+     image search if both led nowhere. More exact.
    - **Image Search**: only a reverse image search with the address of the eBay picture. Fewer pages per product.
 4. Press **Start Scan**. The app opens a browser window of its own and works through the store by itself.
 5. Press **Export CSV**, or **Copy All Amazon Links** to paste them elsewhere.
@@ -33,7 +34,7 @@ always prevents an exact match.
 ### Several stores, for example overnight
 
 Enter several stores, one per line, and press **Start Scan** once. They run one after another in one queue, and more
-can be added while it runs. **Queue** shows how each store is doing and takes out stores that have not started.
+can be added while it runs. **Stores** shows how each store is doing and takes out stores that have not started.
 
 - **Saved by itself.** All links of the queue go into one CSV file in `Documents\SourceFinder`. It is brought up to
   date every five minutes and after each store. Products that need a review are not in it: approve them and use
@@ -77,11 +78,16 @@ copied list has one link per line and can be pasted by hand.
 
 ## What to expect
 
-- **Speed.** The app waits between two pages of the same site: 5 s on eBay, 6 s on Amazon, 15 s on Google (Settings).
-  That sets the pace, not the computer: at best about 600 products per hour with Text First and 240 with Image Search.
-  These are calculated limits. The speed of a real scan has not been measured yet and will be lower.
+- **Speed.** The app waits between two pages of the same site. The pause gets shorter while a site answers, down to 1 s
+  on eBay and Amazon and 5 s on Google (Settings), and much longer after a block. That sets the pace, not the computer:
+  at best 1,800 to 3,600 products per hour with Text First and 720 with Image Search. These are calculated limits. The
+  speed of a real scan with this version has not been measured yet and will be lower.
+- **A site asks a question.** The app does not solve CAPTCHAs. It shows the browser window and a notification, and goes
+  on with everything that does not need the site. Once you have answered the question, the scan continues by itself.
 - **Interruptions are fine.** Every finished product is saved at once. Pause, stop, close the app or lose power, and
-  continue later with *Resume Scan*.
+  continue on another day: the app then opens with the list of your stores and their progress, and *Resume Scan* next to
+  a store goes on where it stopped. Entering the store's link again does the same. If another store is paused, the
+  chosen one runs first and the paused one goes on after it.
 - **Blocks.** eBay, Google and Amazon may answer automated visits with a CAPTCHA or refuse access for a while.
   SourceFinder never tries to get around that. It leaves the site alone for 30 minutes, then longer each time, goes on
   with everything that does not need the site, and searches the rest later. You can answer the question in the browser

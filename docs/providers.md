@@ -9,25 +9,44 @@ account, no key and no paid service.
 | EAN, brand, part number | eBay.de | The product's page. Can be turned off | `providers/ebay_pages.py` |
 | Search by code and keywords | Amazon.de | The normal search page | `providers/amazon.py` |
 | Search by picture | Google Lens | `lens.google.com/uploadbyurl` with the address of the eBay picture | `providers/lens.py` |
+| Results of the picture search | Amazon.de | The product's page, for at most two results whose links hide the product | `providers/lens.py`, `amazon.py` |
 
 A CSV file with listings can replace the first step (`providers/csv_import.py`). The demo shop
 (`providers/demo.py`) is invented and uses no network.
 
 ## Search modes
 
-- **Text First**: EAN, then one keyword search on Amazon.de, then Google Lens if nothing was found.
+- **Text First**: one keyword search on Amazon.de with title and picture from the shop's list. Only if that gives no
+  exact match, the eBay product page is opened and its EAN searched. Google Lens comes last, if nothing was found.
+  Listings with several versions get their product page first.
 - **Image Search**: only Google Lens. eBay product pages and Amazon searches are skipped.
 
 Every hit is compared with the eBay listing before its link counts as exact, in both modes.
+
+### Links in Google Lens
+
+Since the summer of 2026, Google often replaces the address behind a result with one of its own
+(`google.com/goto?url=...`), which does not say where it leads. The result still names its shop. The app opens the first two
+that name Amazon.de, in the browser and at Amazon's pace, and reads the product page. It does not try to decode Google's
+addresses. If the page names Amazon.de products in the clear, no further page is opened.
+
+If a Lens page shows neither results nor a message that there are none, the product counts as failed and can be tried
+again, not as "Not Found".
 
 ## Rules the browser follows
 
 `providers/browser.py` controls the installed Microsoft Edge, or Google Chrome if there is no Edge.
 
 - It never signs in and uses a profile of its own, not the user's.
-- One page at a time per site, with a fixed pause: eBay 5 s, Amazon 6 s, Google 15 s.
+- Pages of a site start one after another in two or three tabs. The pause between two starts adapts to the site
+  (`providers/pace.py`): it begins at 2 s on eBay, 2.5 s on Amazon and 8 s on Google, and gets shorter while the site
+  answers, down to 1 s, 1 s and 5 s (Settings). After a block it is much longer, stays so for 100 pages, and
+  the pause that led to the block is remembered for three days.
 - At a CAPTCHA, a block page or HTTP 403, 429 or 503 it stops asking that site. The window comes to the
   front, the app says what happened, and the engine tries again after 30 minutes, then after longer waits.
+  Work that does not need the site goes on. Check pages that let the browser through by themselves get 8 s.
+- When the user has answered the question in the window, the scan goes on by itself. To notice that, the app looks
+  only at the page that is open and sends nothing to the site.
 - It does not get around blocks: no solving of CAPTCHAs, no proxies, no hiding that it is automated.
 - Google's question about cookies is answered with "Alle ablehnen".
 
@@ -46,20 +65,21 @@ under these terms.
 
 ## Limits
 
-- **Speed.** The pauses allow at most about 600 products per hour in Text First and 240 in Image Search.
-  These are calculated ceilings, not measurements. Real scans load pages on top and may be blocked much earlier.
+- **Speed.** The slowest site sets the pace. A product takes one or two pages on Amazon, so the shortest pauses allow
+  at most 1,800 to 3,600 products per hour in Text First, fewer if more than about a quarter of them need Google Lens,
+  and 720 in Image Search. These are calculated ceilings, not measurements. A block slows a scan down a lot.
 - **Large shops.** eBay shows at most 10,000 results per search. Larger shops are read in price slices. A slice
   that is still too large, or for which eBay reports more products than it shows, is marked as incomplete.
 - **Auctions** are left out, only "Sofort-Kaufen" is read.
 - **Variations.** A listing with several versions counts as one product unless its link names a version.
-- **Google Lens** returns shortened titles and no usable picture, so more of its hits need a review.
+- **Google Lens** may return shortened titles and small pictures, so more of its hits need a review.
 - **Page layouts.** The readers were written without access to the real pages and tested with invented ones. The
   first self-test on a real shop shows whether they fit.
 
 ## Self-test
 
 `providers/selftest.py` measures products per hour, the share of matches and the first block, for both modes with the
-same products of one real shop. The default of 40 products is expected to take about 20 minutes.
+same products of one real shop. The default of 40 products is expected to take about 10 minutes.
 
 - It uses the app's own engine with a separate database. Nothing appears among the user's scans.
 - Image Search runs first. If Google blocks, Text First is still measured, without its last step.

@@ -180,6 +180,8 @@ class Controller:
             await saver
         if self._cancelled and outcome.state in (ScanState.PAUSED, ScanState.QUEUED):
             outcome = Outcome(self._stop_state)
+        if self._stop_state is ScanState.QUEUED and outcome.state is ScanState.PAUSED:
+            outcome = Outcome(ScanState.QUEUED)  # it was about to make way for another one
         if outcome.state is ScanState.PAUSED:
             self._queue.appendleft(scan_id)
             self._held = True
@@ -192,7 +194,11 @@ class Controller:
             message = f"{outcome.message.rstrip('. ')}. It is tried again after the other stores."
             outcome = Outcome(ScanState.QUEUED, message)
         await self._save_queue()
-        self._set_state(scan_id, outcome)
+        if outcome.state is ScanState.PAUSED and not self._held:
+            outcome = Outcome(ScanState.QUEUED)  # another store was chosen meanwhile
+        # Stop or Remove may have taken it out of the queue meanwhile. Then its state is set.
+        if scan_id in self._queue or outcome.state not in (ScanState.PAUSED, ScanState.QUEUED):
+            self._set_state(scan_id, outcome)
         self._current = None
 
     def _gets_second_try(self, scan_id: int, outcome: Outcome) -> bool:
@@ -322,7 +328,12 @@ class Controller:
             label = Path(text).name if is_file else text
             scan_ids.append(self._store.create_scan(source, text, label, mode, queue_id, full=full))
             queue_id = queue_id or scan_ids[0]
-        self._post(lambda: self._enqueue(scan_ids))
+
+        def work() -> None:
+            self._enqueue(scan_ids)
+            self._run_first(scan_ids)
+
+        self._post(work)
         return scan_ids
 
     def _enqueue(self, scan_ids: Sequence[int]) -> None:
@@ -339,6 +350,31 @@ class Controller:
         self._queue.extend(i for i in scan_ids if i not in self._queue)
         self._wake.set()
 
+    def _run_first(self, chosen: Sequence[int]) -> bool:
+        """If a scan is paused that the user has not chosen, run the ``chosen`` ones before it.
+
+        The paused one goes on by itself at the end of the queue, so that nothing is left out of
+        a night with several stores.
+        """
+        if self._held and self._queue[0] not in chosen:
+            paused = self._queue.popleft()
+            self._queue.append(paused)
+            self._set_state(paused, Outcome(ScanState.QUEUED))
+            self._held = False
+        elif (
+            self._run is not None
+            and self._run_task is not None
+            and self._run.scan_id not in chosen
+            and self._store.scan(self._run.scan_id).state is ScanState.PAUSED
+        ):
+            self._stop_state = ScanState.QUEUED
+            self._run_task.cancel()
+        else:
+            return False
+        first = [i for i in self._queue if i in chosen]
+        self._queue = deque([*first, *(i for i in self._queue if i not in chosen)])
+        return True
+
     def pause(self) -> None:
         def work() -> None:
             if self._run is not None:
@@ -354,11 +390,14 @@ class Controller:
             self._not_before.clear()
             for outage in self._outages.values():
                 outage.suspended = None
-            if more := sorted(set(scan_ids or ()) - {*self._queue, self._current}):
+            chosen = sorted(set(scan_ids or ()))
+            if more := [i for i in chosen if i not in self._queue and i != self._current]:
                 self._tried_again.difference_update(more)
                 self._enqueue(more)
                 for scan_id in more:
                     self._set_state(scan_id, Outcome(ScanState.QUEUED))
+            if chosen and self._run_first(chosen):
+                return
             if self._run is not None:
                 self._awake.keep(self._config.queue.keep_awake)
                 self._run.resume()

@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import PurePath
 from urllib.parse import urlsplit
 
+from sourcefinder.interfaces import SellerNotFound
 from sourcefinder.models import (
     Decision,
     ExportFormat,
@@ -16,6 +17,7 @@ from sourcefinder.models import (
     ScanState,
     ScanSummary,
 )
+from sourcefinder.providers.ebay import parse_shop_input
 
 STATE_LABELS = {
     ScanState.QUEUED: "Waiting to start",
@@ -76,6 +78,15 @@ def scan_name(scan: ScanSummary) -> str:
     if "://" in name:
         return urlsplit(name).path.rstrip("/").split("/")[-1] or name
     return name
+
+
+def store_key(text: str) -> tuple[str, str] | None:
+    """The same for every way to write one address or name of a store. None if it is neither."""
+    try:
+        kind, name = parse_shop_input(text)
+    except SellerNotFound:
+        return None
+    return kind, name.lower()
 
 
 def eta(progress: ScanProgress | None, *, more_queued: bool = False) -> str:

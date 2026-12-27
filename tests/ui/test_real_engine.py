@@ -64,7 +64,7 @@ def test_block_is_shown_and_resume_goes_on(
         wait_until(lambda: window.state_label.text().startswith("Waiting,"), 20_000)
         notice = window.notices.notices["issue"]
         assert notice.text.startswith("Amazon.de is asking for a check. The next try is ")
-        assert [action.value for action in notice.actions] == ["Resume Scan"]
+        assert [action.value for action in notice.actions] == ["Open Browser Window", "Resume Scan"]
         assert window.pause_button.text() == "Pause Scan" and window.pause_button.isEnabled()
 
         wait_until(lambda: window.model.rowCount() > 0, 20_000)
@@ -74,7 +74,7 @@ def test_block_is_shown_and_resume_goes_on(
         assert window.tabs[ResultView.NOT_FOUND]._count == 0
 
         BlockedSearch.open = True
-        window._act_on_notice(notice.actions[0], notice.scan_ids)
+        window._act_on_notice(notice.actions[1], notice.scan_ids)
         wait_until(lambda: window.state_label.text().startswith("Scan complete"), 60_000)
         Harness.settle(window)
         assert "issue" not in window.notices.notices

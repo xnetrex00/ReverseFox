@@ -107,6 +107,10 @@ class ExportFormat(StrEnum):
     ASIN = "asin"
 
 
+#: Attribute of a listing that offers several versions without saying which one is meant.
+VERSIONS = "Variationen"
+
+
 @dataclass(frozen=True, slots=True)
 class Listing:
     """One purchasable eBay offer.
@@ -163,6 +167,8 @@ class Candidate:
     parent_asin: str | None = None
     #: Name of the provider that delivered it.
     source: str = ""
+    #: An image search showed it for the listing's picture.
+    by_picture: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -70,9 +71,16 @@ def rescan(
     """Scan again. Returns the end, what the search was asked, and which pages were opened."""
     rig.amazon.calls.clear()
     rig.shop.opened.clear()
+    let_the_clock_move()
     rig.controller.start([shop], **options)
     end = rig.finish()
     return end, sorted(rig.amazon.calls), sorted(rig.shop.opened)
+
+
+def let_the_clock_move() -> None:
+    """A full scan tells its own answers from earlier ones by time, which has steps of up to 16 ms
+    on Windows."""
+    time.sleep(0.03)
 
 
 def let_time_pass(store: Store, days: float) -> None:
@@ -107,7 +115,7 @@ def test_only_new_and_changed_products_are_searched(make_rig: MakeRig) -> None:
     rig.shop.listings = [make_listing(77), *listings]
     end, asked, opened = rescan(rig)
     assert asked == ["keyword:Product 500", "keyword:Product 77"]
-    assert opened == ["id-5", "id-77"]
+    assert opened == []  # the title was enough
     assert (end.discovered, end.matches, end.reused) == (30, 30, 28)
     links = set(rig.controller.links())
     assert {LINK + asin(500), LINK + asin(77)} <= links
@@ -232,7 +240,7 @@ def test_the_oldest_scan_can_be_deleted(make_rig: MakeRig) -> None:
 
 
 def test_details_come_along(make_rig: MakeRig) -> None:
-    rig = make_rig(3)
+    rig = make_rig(3, FakeAmazon(known=0))
     rig.scan()
     rig.shop.listings = [replace(x, price=5.0) for x in rig.shop.listings]
     rescan(rig)
@@ -288,7 +296,8 @@ def test_an_exact_match_does_not_survive_a_stricter_matcher(make_rig: MakeRig) -
     assert len(rig.controller.links()) == 8
     rig.matcher = Strict()
     end, asked, opened = rescan(rig)
-    assert (asked, opened) == ([], [])
+    # The stored answers do, but what the product pages say is needed now.
+    assert (asked, len(opened)) == ([], 8)
     assert (end.matches, end.review) == (0, 8)
     assert rig.controller.links() == []
 
@@ -336,7 +345,7 @@ def test_a_full_scan_searches_everything_again(make_rig: MakeRig) -> None:
     rig.shop.listings[-1] = replace(rig.shop.listings[-1], listing_id="twin")
     end, asked, opened = rescan(rig, full=True)
     assert asked == sorted(f"keyword:Product {n}" for n in range(20))
-    assert len(opened) == 21
+    assert len(opened) == 9  # those without a match
     assert end.reused == 0
     # What the user decided still holds.
     assert end.matches == 12 - 1 + 1
@@ -347,14 +356,17 @@ def test_a_full_scan_searches_everything_again(make_rig: MakeRig) -> None:
 
 
 def test_a_full_scan_continues_with_its_own_answers(make_rig: MakeRig) -> None:
-    amazon = FakeAmazon(delay=0.01)
+    amazon = FakeAmazon()
     rig = make_rig(200, amazon)
     rig.scan()
     amazon.calls.clear()
+    amazon.hold_after = 100
+    let_the_clock_move()
     (scan_id,) = rig.controller.start(["shop.html"], full=True)
     rig.wait(lambda p: p.scan_id == scan_id and p.scanned > 20)
     rig.controller.stop()
     rig.finish(ScanState.STOPPED)
+    amazon.release()
     rig.controller.resume([scan_id])
     assert rig.finish().matches == 200
     assert 200 <= len(amazon.calls) <= 200 + 2 * amazon.concurrency

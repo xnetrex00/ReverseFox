@@ -42,6 +42,8 @@ State: 27 December 2026.
 | The database is the work queue | Nothing is lost on a crash, and memory use stays small in large stores |
 | One gate per site | A block or outage is noticed once and holds back only the work that needs the site |
 | Every search answer is stored as it was given | A product is judged by its own searches only, so the same store always gives the same result |
+| Title and picture before the product page | Most of the time goes into opening pages, and many products do not need theirs |
+| The pace adapts to each site | Nobody knows what a site tolerates; it gets faster while the site answers and slower after a block |
 | Not searched is not the same as not found | A product is searched again instead of being counted as missing |
 | Exact match only by named rules, never by confidence alone | A wrong link is worse than a missing one |
 | ONNX Runtime instead of PyTorch | The same picture model in 25 MB instead of several GB |

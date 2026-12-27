@@ -21,6 +21,7 @@ _PRIOR = -2.5  # a search hit is wrong more often than right
 _MAX_REVIEW = 89.0
 _MAX_REJECTED = 30.0
 _MAX_CONTRADICTION = 75.0
+_SEEN = 60.0  # what an image search found and nothing contradicts deserves a look
 
 # Open questions that each way to an exact match settles by itself.
 _SETTLED_BY_GTIN = {
@@ -129,7 +130,7 @@ def assess(
         note = "The EAN in the eBay listing belongs to a different product"
         checks.append(Check("wrong_gtin", "GTIN", note, level=Level.BLOCK, weight=-0.5))
     score, coverage, reverse = title_similarity(listing, product)
-    if candidate.source == "google_lens":
+    if candidate.by_picture:
         note = "Google Lens found it by the picture"
         checks.append(Check("lens", "Google Lens", note, Verdict.SUPPORT, weight=0.7))
     if not product.words:
@@ -182,7 +183,26 @@ def decide(a: Assessment) -> None:
         confidence = min(max(confidence, 60.0), _MAX_CONTRADICTION)
     elif a.way is None:
         confidence = min(confidence, _MAX_REVIEW)
+        if _worth_a_look(a):
+            confidence = max(confidence, _SEEN)
     a.confidence = round(confidence, 1)
+
+
+def _worth_a_look(a: Assessment) -> bool:
+    """Found by the picture: sellers word their titles freely, so few common words mean little.
+
+    An image search also returns products that only look alike. The less the pictures prove, the
+    more the titles have to agree.
+    """
+    if not a.candidate.by_picture:
+        return False
+    likeness = a.image.likeness if a.image else Likeness.UNCLEAR
+    if likeness in (Likeness.SAME, Likeness.EDITED):
+        return True
+    if any(c.verdict is Verdict.CONFLICT for c in a.checks):
+        return False
+    needed = {Likeness.SIMILAR: 0.3, Likeness.UNCLEAR: 0.5}.get(likeness)
+    return needed is not None and a.title_score >= needed
 
 
 _IDENTITY = {"gtin", "gtin_search", "mpn", "model", "model_weak", "brand", "title"}

@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
+from sourcefinder import identifiers
 from sourcefinder.config import AppConfig
 from sourcefinder.interfaces import (
     Blocked,
@@ -23,6 +24,7 @@ from sourcefinder.interfaces import (
     SellerNotFound,
 )
 from sourcefinder.models import PartitionStatus
+from sourcefinder.providers import browser as browser_module
 from sourcefinder.providers import ebay
 from sourcefinder.providers.amazon import AmazonSearchProvider
 from sourcefinder.providers.browser import Browser, looks_blocked
@@ -53,7 +55,7 @@ pytestmark = pytest.mark.skipif(
 
 
 class Site:
-    """A tiny web server. ``answer(path, query)`` returns HTML or (status, HTML)."""
+    """A tiny web server. ``answer(path, query)`` returns HTML, (status, HTML) or (302, address)."""
 
     def __init__(self, answer):
         self.answer, self.requests = answer, []
@@ -79,10 +81,13 @@ class Site:
             query = {k: v[0] for k, v in parse_qs(parts.query).items()}
             self.requests.append((parts.path, query, time.monotonic()))
             result = self.answer(parts.path, query)
+            if asyncio.iscoroutine(result):
+                result = await result
             status, body = result if isinstance(result, tuple) else (200, result)
         data = body.encode()
         writer.write(
             f"HTTP/1.1 {status} X\r\nContent-Type: text/html; charset=utf-8\r\n"
+            f"Location: {body if status == 302 else ''}\r\n"
             f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode()
             + data
         )
@@ -90,13 +95,27 @@ class Site:
         writer.close()
 
 
+class LocalBrowser(Browser):
+    """Pictures on the invented pages point to real addresses. Tests stay on this computer."""
+
+    async def _start(self):
+        await super()._start()
+        await self._context.route(re.compile(r"^(?!http://127\.0\.0\.1)"), lambda r: r.abort())
+
+
+@pytest.fixture(autouse=True)
+def short_grace(monkeypatch):
+    monkeypatch.setattr(browser_module, "_PASSES_BY_ITSELF", 0.5)
+
+
 @pytest.fixture
 async def pages(tmp_path):
-    browser = Browser({}, profile=tmp_path / "Profil ü", executable=_executable(), headless=True)
-    browser._delays = {"eBay": 0.0, "Amazon": 0.0, "Google": 0.0}
-    await browser._tab("eBay")
-    # Pictures on the invented pages point to real addresses. Tests stay on this computer.
-    await browser._context.route(re.compile(r"^(?!http://127\.0\.0\.1)"), lambda r: r.abort())
+    browser = LocalBrowser(
+        {"eBay": 0.0, "Amazon": 0.0, "Google": 0.0},
+        profile=tmp_path / "Profil ü",
+        executable=_executable(),
+        headless=True,
+    )
     yield browser
     await browser.close()
 
@@ -226,12 +245,44 @@ async def test_amazon_and_lens(pages):
         assert (amazon.usage().requests, google.usage().requests) == (3, 1)
 
 
+async def test_lens_opens_what_google_hides(pages, monkeypatch):
+    monkeypatch.setattr(identifiers, "_HOSTS", {"127.0.0.1"})  # plays Amazon.de
+    leads_to = {"CAES2": "/dp/B07ABCDEF1?ref=x", "CAES5": "/s?k=bosch"}
+
+    def answer(path, query):
+        if path == "/goto":
+            return 302, leads_to[query["url"]]
+        return html.AMAZON_PRODUCT_PAGE if path.startswith("/dp/") else lens_page
+
+    lens_page = html.LENS_HIDDEN_PAGE.replace("https://www.google.com/goto?url=CAES4", "/nowhere")
+    async with Site(answer) as site:
+        google = GoogleLensProvider(AppConfig(), pages, site.base)
+        (product,) = await google.by_image("https://i.ebayimg.com/a.jpg")
+        assert (product.asin, product.brand) == ("B07ABCDEF1", "Bosch Professional")
+        assert product.by_picture and product.source == "google_lens"
+        opened = [query["url"] for path, query, _ in site.requests if path == "/goto"]
+        assert opened == ["CAES2", "CAES5"]
+        assert google.usage().requests == 1
+
+
+async def test_results_that_arrive_in_steps_are_all_read(pages):
+    late = """<html><body><div id="search"><a href="https://obi.de/1">Bosch bei OBI</a></div>
+    <script>setTimeout(() => document.querySelector("#search").insertAdjacentHTML("beforeend",
+      '<a href="https://www.amazon.de/dp/B07ABCDEF1"><h3>Bosch GSR 12V-15</h3></a>'), 400);
+    </script></body></html>"""
+    async with Site(lambda path, _: late) as site:
+        google = GoogleLensProvider(AppConfig(), pages, site.base)
+        assert [c.asin for c in await google.by_image("https://i.ebayimg.com/a.jpg")] == [
+            "B07ABCDEF1"
+        ]
+
+
 async def test_a_block_stops_and_nothing_is_retried(pages):
     captcha = "<h4>Geben Sie die angezeigten Zeichen im Bild ein:</h4>"
     answers = {"/captcha": captcha, "/limit": (429, "slow down"), "/ok": "<h1>Gut</h1>"}
     async with Site(lambda path, _: answers[path]) as site:
         for path in ("/captcha", "/limit"):
-            with pytest.raises(Blocked, match="Amazon is asking"):
+            with pytest.raises(Blocked, match="Amazon wants to check"):
                 await pages.load("Amazon", site.base + path, "h1")
         assert len(site.requests) == 2
         # Once the user has dealt with it, the same tab goes on.
@@ -239,9 +290,10 @@ async def test_a_block_stops_and_nothing_is_retried(pages):
         assert page.status == 200 and "Gut" in page.html
 
 
-async def test_a_waiting_call_does_not_replace_the_question(pages):
+async def test_a_waiting_call_does_not_replace_the_question(pages, monkeypatch):
     captcha = "<h4>Geben Sie die angezeigten Zeichen im Bild ein:</h4>"
     async with Site(lambda path, _: captcha if path == "/captcha" else "<h1>Gut</h1>") as site:
+        monkeypatch.setitem(browser_module.LANES, "Amazon", 1)
         results = await asyncio.gather(
             pages.load("Amazon", site.base + "/captcha", "h1"),
             pages.load("Amazon", site.base + "/next", "h1"),
@@ -250,7 +302,7 @@ async def test_a_waiting_call_does_not_replace_the_question(pages):
         assert [type(r) for r in results] == [Blocked, Blocked]
         assert str(results[0]) == str(results[1])
         assert [path for path, *_ in site.requests] == ["/captcha"]
-        assert "/captcha" in pages._tabs["Amazon"].url
+        assert "/captcha" in pages._sites["Amazon"].question.tab.url
         # A new attempt after the pause goes through.
         assert "Gut" in (await pages.load("Amazon", site.base + "/next", "h1")).html
 
@@ -272,11 +324,65 @@ async def test_pace_and_failures(tmp_path):
                 *(browser.load("eBay", f"{site.base}/{n}", "h1") for n in range(3))
             )
             times = [t for _, _, t in site.requests]
-            assert all(b - a >= 0.6 for a, b in itertools.pairwise(times))
+            assert all(b - a >= 0.5 for a, b in itertools.pairwise(times))
         with pytest.raises(ProviderUnavailable):
             await browser.load("eBay", "http://127.0.0.1:9/", "h1")
     finally:
         await browser.close()
+
+
+async def test_pages_of_one_site_load_side_by_side(pages):
+    """A slow page does not hold up the next one, and there are never more than the tabs."""
+    running = most = 0
+
+    async def slow(path, _):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        await asyncio.sleep(0.4)
+        running -= 1
+        return f"<h1>{path}</h1>"
+
+    async with Site(slow) as site:
+        loaded = await asyncio.gather(
+            *(pages.load("Amazon", f"{site.base}/{n}", "h1") for n in range(9))
+        )
+    assert [f"/{n}</h1>" in page.html for n, page in enumerate(loaded)] == [True] * 9
+    assert most == browser_module.LANES["Amazon"]
+
+
+async def test_the_app_notices_that_the_question_was_answered(pages):
+    ask = """<h4>Geben Sie die angezeigten Zeichen im Bild ein:</h4>
+        <button onclick="location.href='/s'">Los</button>"""
+    async with Site(lambda path, _: (503, ask) if path == "/ask" else "<h1>Gut</h1>") as site:
+        with pytest.raises(Blocked) as blocked:
+            await pages.load("Amazon", site.base + "/ask", "h1")
+        assert not await blocked.value.answered()
+        assert len(site.requests) == 1  # looking does not ask the site
+        tab = pages._sites["Amazon"].question.tab
+        async with tab.expect_navigation():
+            await tab.click("button")
+        assert await blocked.value.answered()
+        assert "Gut" in (await pages.load("Amazon", site.base + "/next", "h1")).html
+        assert pages._sites["Amazon"].question is None
+        assert not await blocked.value.answered()
+
+
+async def test_another_block_page_is_no_answer(pages):
+    ask = "<h4>Geben Sie die angezeigten Zeichen im Bild ein:</h4>"
+    async with Site(lambda *_: (503, ask)) as site:
+        with pytest.raises(Blocked) as blocked:
+            await pages.load("Amazon", site.base + "/ask", "h1")
+        await pages._sites["Amazon"].question.tab.reload()
+        assert not await blocked.value.answered()
+
+
+async def test_a_check_that_needs_no_answer_is_waited_for(pages):
+    check = """<p>Checking your browser before you access eBay.</p>
+        <script>setTimeout(() => location.href = "/itm", 100)</script>"""
+    async with Site(lambda path, _: check if path == "/first" else "<h1>Gut</h1>") as site:
+        page = await pages.load("eBay", site.base + "/first", "h1")
+        assert (page.status, page.url) == (200, site.base + "/itm")
 
 
 async def test_closing_the_window_is_survived(pages):

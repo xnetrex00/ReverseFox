@@ -150,6 +150,14 @@ MIGRATIONS = [
     );
     CREATE INDEX answers_expiry ON answers (expires_at);
     """,
+    # Amazon.de products behind Google's own links used to be overlooked. Products that were
+    # not found therefore count as not searched yet.
+    """
+    DELETE FROM answers WHERE provider = 'google_lens';
+    UPDATE matches SET searched = 0
+        WHERE status = 'not_found' AND decision = 'none'
+        AND scan_id IN (SELECT id FROM scans WHERE demo = 0);
+    """,
 ]
 
 

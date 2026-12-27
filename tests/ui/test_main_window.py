@@ -129,6 +129,7 @@ def test_interrupted_scan_offers_to_resume(harness: Harness) -> None:
     controller = FakeController()
     controller.add("shop", 1240, 612, state=ScanState.INTERRUPTED)
     window = harness.open(controller)
+    window.show_results()
     notice = window.notices.notices["interrupted"]
     assert "612 of 1,240" in notice.text
     window._act_on_notice(notice.actions[0], notice.scan_ids)
@@ -140,12 +141,13 @@ def test_dismissed_notice_stays_away_but_a_new_event_shows(harness: Harness) -> 
     controller = FakeController()
     controller.add("one", 100, 50, state=ScanState.INTERRUPTED)
     window = harness.open(controller)
+    window.show_results()
     window.notices.dismiss(window.notices.notices["interrupted"])
     harness.settle(window)
     assert "interrupted" not in window.notices.notices
     controller.add("two", 100, 50, state=ScanState.INTERRUPTED)
     harness.settle(window)
-    assert "2 stores" in window.notices.notices["interrupted"].text
+    assert "The scan of two " in window.notices.notices["interrupted"].text
 
 
 @pytest.mark.parametrize("state", [ScanState.RUNNING, ScanState.WAITING, ScanState.PAUSED])
@@ -159,14 +161,19 @@ def test_block_names_the_site_and_offers_a_way_on(harness: Harness, state: ScanS
     window = harness.open(controller)
     notice = window.notices.notices["issue"]
     waits = state is not ScanState.PAUSED
-    assert notice.text == text + (" The next try is at 14:20." if waits else "")
+    goes_on = " Everything else continues meanwhile." if state is ScanState.RUNNING else ""
+    assert notice.text == text + goes_on + (" The next try is at 14:20." if waits else "")
     if state is ScanState.PAUSED:
         assert notice.actions == ()
         window.pause_button.click()
         wait_until(lambda: calls(controller, "resume"))
         return
-    assert [action.value for action in notice.actions] == ["Resume Scan"]
+    assert [action.value for action in notice.actions] == ["Open Browser Window", "Resume Scan"]
+    shown: list[bool] = []
+    window._services = replace(window._services, show_browser=lambda: shown.append(True))
     window._act_on_notice(notice.actions[0], notice.scan_ids)
+    assert shown == [True]
+    window._act_on_notice(notice.actions[1], notice.scan_ids)
     wait_until(lambda: calls(controller, "resume") == [("resume", (1,))])
 
 
