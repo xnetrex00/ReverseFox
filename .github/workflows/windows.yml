@@ -77,6 +77,15 @@ jobs:
       TITLE: ${{ needs.test.result == 'success' && needs.build.result == 'success' && 'Test build' || 'Failed check' }}
     steps:
       - run: gh run download "$GITHUB_RUN_ID" --dir files
+      - name: Pack the installer as a ZIP
+        run: |
+          # Some browsers and programs refuse to download or open a bare exe file.
+          for setup in files/installer/SourceFinder-Setup-*.exe; do
+            [ -e "$setup" ] || continue
+            version=$(basename "$setup" .exe | sed 's/SourceFinder-Setup-//')
+            zip -j -q "files/SourceFinder-$version.zip" "$setup"
+            rm "$setup"
+          done
       - name: Replace the previous draft
         run: |
           gh api "repos/$GH_REPO/releases?per_page=100" \
