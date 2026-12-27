@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sourcefinder"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Find the Amazon.de products behind an eBay.de store and export their links"
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -29,6 +29,9 @@ dev = ["pytest>=8", "pytest-asyncio>=0.24", "pytest-xdist>=3", "ruff", "mypy"]
 
 [project.scripts]
 sourcefinder = "sourcefinder.__main__:main"
+
+[tool.hatch.version]
+path = "src/sourcefinder/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/sourcefinder"]

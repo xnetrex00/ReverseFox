@@ -12,6 +12,8 @@ State: 27 December 2026.
   that does not need it goes on, and the skipped products are searched later in the same scan.
 - **Unattended queue**: a store that waits for a blocked site lets the next one run, failed stores get a second try, the
   computer stays awake, and the links are saved to a CSV file by themselves.
+- **Scanning a store again** searches only new and changed products, and the export leaves out links that were exported
+  before. Both can be switched off for a scan or an export.
 - **Search modes**, chosen per scan: *Text First* and *Image Search*.
 - **Sources**: eBay store pages, item pages, Amazon search and Google Lens in a browser the app controls; CSV import;
   an invented demo store.
@@ -39,6 +41,7 @@ State: 27 December 2026.
 | No way around CAPTCHAs and blocks | The app waits instead, longer each time, and carries on later |
 | The database is the work queue | Nothing is lost on a crash, and memory use stays small in large stores |
 | One gate per site | A block or outage is noticed once and holds back only the work that needs the site |
+| Every search answer is stored as it was given | A product is judged by its own searches only, so the same store always gives the same result |
 | Not searched is not the same as not found | A product is searched again instead of being counted as missing |
 | Exact match only by named rules, never by confidence alone | A wrong link is worse than a missing one |
 | ONNX Runtime instead of PyTorch | The same picture model in 25 MB instead of several GB |

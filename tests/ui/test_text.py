@@ -73,3 +73,9 @@ def test_link_problems_name_the_reason() -> None:
     assert "Short links" in link_problem("https://amzn.eu/d/abc")
     assert "not a product page" in link_problem("https://www.amazon.de/s?k=lampe")
     assert "not an Amazon.de" in link_problem("hello")
+
+
+def test_stamp_names_the_year_only_if_it_is_another_one() -> None:
+    now = datetime(2027, 1, 2, 9, 0)
+    assert text.stamp(datetime(2027, 1, 1, 8, 5), now) == "01 Jan, 08:05"
+    assert text.stamp(datetime(2026, 12, 27, 12, 2), now) == "27 Dec 2026, 12:02"

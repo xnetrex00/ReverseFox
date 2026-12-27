@@ -73,6 +73,7 @@ from sourcefinder.ui.text import (
     parse_inputs,
     plural,
     scan_name,
+    stamp,
 )
 from sourcefinder.ui.widgets import (
     Choice,
@@ -513,7 +514,8 @@ class MainWindow(QMainWindow):
         self.figures["Amazon Matches"].set(number(progress.matches if progress else 0))
         self.figures["Unique Amazon Links"].set(number(progress.unique_links if progress else 0))
         self.figures["Estimated Time Remaining"].set(eta(progress, more_queued=queued > 0))
-        self.state_label.setText(self._state_text(progress, queued))
+        self.state_label.setText(state := self._state_text(progress, queued))
+        self.state_label.setToolTip(state)  # it may be cut off in a narrow window
         self._show_controls()
         self._show_queue_state(snapshot.queue)
         done = queue_notice(self._queue, self._scans, self._config)
@@ -589,7 +591,7 @@ class MainWindow(QMainWindow):
         if not progress.state.is_active:
             # eBay's terms require the age of listing data to be visible
             read = min(s.updated_at for s in self._scans if s.scan_id in self._scope.scan_ids)
-            parts.append(f"data from {read.astimezone():%d %b %Y, %H:%M}")
+            parts.append(f"data from {stamp(read)}")
         elsewhere = next(
             (
                 s

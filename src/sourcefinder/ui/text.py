@@ -53,6 +53,13 @@ def duration(seconds: float) -> str:
     return f"{days} d {hours} h" if hours else f"{days} d"
 
 
+def stamp(when: datetime, now: datetime | None = None) -> str:
+    """Day and time of the past. The year only if it is another one."""
+    when = when.astimezone()
+    this_year = when.year == (now or datetime.now()).astimezone().year
+    return f"{when:%d %b, %H:%M}" if this_year else f"{when:%d %b %Y, %H:%M}"
+
+
 def moment(when: datetime, now: datetime | None = None) -> str:
     """A point in time as the user would say it: "at 14:20", "tomorrow at 03:00"."""
     local, today = when.astimezone(), (now or datetime.now()).astimezone().date()

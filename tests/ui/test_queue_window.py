@@ -10,12 +10,13 @@ import pytest
 from fake_controller import FakeController
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QApplication, QFileDialog, QWidget
+from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QWidget
 from ui_harness import Harness, wait_until
 
 from sourcefinder.app import create_controller
 from sourcefinder.config import AppConfig, QueueConfig, default_csv_folder
 from sourcefinder.models import Issue, QueueReport, ScanState
+from sourcefinder.ui import theme
 from sourcefinder.ui.main_window import MainWindow
 from sourcefinder.ui.notices import Action, Notice
 from sourcefinder.ui.notify import Notifier
@@ -95,7 +96,8 @@ def test_list_follows_the_scan_and_removes_stores(harness: Harness) -> None:
     assert set(dialog._rows) == {1, 2, 3, 4}
 
 
-def test_long_names_do_not_push_the_button_out(harness: Harness) -> None:
+@pytest.mark.parametrize("font_size", [13, 22])
+def test_long_texts_do_not_push_the_button_out(harness: Harness, font_size: int) -> None:
     controller = FakeController(rate=0)
     controller.add("a-seller-with-a-name-of-sixty-four-characters-the-longest-there-is", 10)
     controller.add("b" * 64, 10, 5, state=ScanState.QUEUED, issue=Issue.BLOCKED)
@@ -105,9 +107,13 @@ def test_long_names_do_not_push_the_button_out(harness: Harness) -> None:
     harness.settle(window)
     dialog = window._queue_dialog
     assert dialog is not None
-    remove, view = dialog._rows[2].remove, dialog.area.viewport()
-    assert remove.isVisible()
-    assert remove.mapTo(view, remove.rect().bottomRight()).x() <= view.width()
+    for text in dialog.area.findChildren(QLabel):  # other computers have other fonts
+        text.setFont(theme.font(font_size))
+    harness.settle(window)
+    row, view = dialog._rows[2], dialog.area.viewport()
+    assert row.remove.isVisible()
+    assert row.remove.mapTo(view, row.remove.rect().bottomRight()).x() <= view.width()
+    assert row.name.width() > 40 and row.state.width() > 40  # both can still be told apart
 
 
 def test_one_store_needs_no_list(harness: Harness) -> None:

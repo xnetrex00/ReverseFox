@@ -1,6 +1,6 @@
 # Test report
 
-State: 27 December 2026. Everything below was run on this code. Where a figure is missing, it was not measured.
+State: 27 December 2026, version 0.2.0. Everything below was run on this code. Where a figure is missing, it was not measured.
 
 **All tests use invented products and invented pages. They show that the app works as designed. They say nothing about
 how many products of a real store it finds, how many of its links are right, or how fast a real scan is.**
@@ -11,11 +11,11 @@ Linux, Python 3.12.13, 4 CPU cores (Xeon, 2.1 GHz), no graphics card.
 
 | Suite | Covers | Result |
 |---|---|---|
-| `tests/core` | ASIN, address and EAN rules, settings, export files, database, scan engine, queue of stores, start of the app | 150 passed, 2 skipped (run on Windows only) |
-| `tests/integration` | Whole scans: demo store to CSV, and a real Chromium on local pages imitating eBay, Google Lens and Amazon | 8 passed |
+| `tests/core` | ASIN, address and EAN rules, settings, export files, database, scan engine, queue of stores, repeated scans, start of the app | 179 passed, 2 skipped (run on Windows only) |
+| `tests/integration` | Whole scans: demo store to CSV, and a real Chromium on local pages imitating eBay, Google Lens and Amazon | 9 passed |
 | `tests/providers` | Page readers, browser control, CSV import, demo store, self-test | 66 passed |
 | `tests/matching` | Text, attributes, codes, pictures, decision rules | 272 passed, 1 skipped (needs the picture model file) |
-| `tests/ui` | Window, results table, review, settings, queue, notices | 83 passed |
+| `tests/ui` | Window, results table, review, settings, queue, notices | 98 passed |
 
 `ruff check` reports nothing. `mypy --strict` reports nothing for the database, engine and export, and 13 messages in the
 picture, text recognition and window code, mostly about missing or changed type stubs of libraries.
@@ -35,10 +35,12 @@ closed. It has no effect on the results and its cause was not investigated.
 
 The invented store contains traps: other colors, sizes, capacities, pack counts, successors and accessories.
 
-| Scan | Exact | Review | Wrong links exported | Time |
-|---|---|---|---|---|
-| Text First, 1,000 products | 694 | 56 | 0 | 15.1 s |
-| Image Search, 200 products | 146 | 4 | 0 | not recorded |
+| Scan | Exact | Review | Wrong links exported |
+|---|---|---|---|
+| Text First, 1,000 products | 690 | 61 | 0 |
+| Image Search, 200 products | 120 | 30 | 0 |
+
+Each scan was run three times on an empty database, with the same result for every product.
 
 The rules were written with cases like these in mind, so this is a check against mistakes in the code. **It is not a
 measurement of precision.** The target of more than 98 % precision is neither confirmed nor refuted.
@@ -50,24 +52,28 @@ the queue, the database and the result queries.
 
 | | 1,000 products | 10,000 products | 100,000 products |
 |---|---|---|---|
-| Time | 3.1 s | 22.8 s | 222.7 s |
-| Products per second | 321 | 438 | 449 |
+| Time | 2.5 s | 22.8 s | 227.3 s |
+| Products per second | 393 | 439 | 440 |
+| The same store again, nothing changed | 0.2 s | 1.8 s | 20.9 s |
 | Unique links | 700 | 7,000 | 70,000 |
-| Database | 2 MB | 17 MB | 173 MB |
-| Peak memory | 47 MB | 77 MB | 132 MB |
-| Longest gap between two progress updates | 0.76 s | 0.38 s | 0.71 s |
+| Database after the first scan | 6 MB | 25 MB | 225 MB |
+| Database after the second scan | 4 MB | 36 MB | 374 MB |
+| Peak memory | 51 MB | 84 MB | 140 MB |
+| Longest gap between two progress updates | 0.26 s | 0.42 s | 1.05 s |
+
+The small database shrinks because SQLite's write-ahead log is part of the figure and is emptied in between.
 
 Queries with 100,000 products in the database:
 
 | Query | Time |
 |---|---|
-| One page of results while the scan runs, slowest | 111 ms |
-| Page from the middle of the table | 34 ms |
-| Last page of the links | 49 ms |
-| Text search | 88 ms |
-| Sorting by confidence | 61 ms |
-| Counters | 39 ms |
-| CSV export of 70,000 links | 369 ms |
+| One page of results while the scan runs, slowest | 139 ms |
+| Page from the middle of the table | 45 ms |
+| Last page of the links | 59 ms |
+| Text search | 85 ms |
+| Sorting by confidence | 64 ms |
+| Counters | 28 ms |
+| CSV export of 70,000 links | 288 ms |
 
 **A real scan is far slower**, because the app waits between two pages on purpose. The pauses alone allow at most about
 600 products an hour with Text First and 240 with Image Search. These two figures are calculated from the default

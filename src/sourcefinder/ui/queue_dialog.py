@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
     QDialog,
     QGridLayout,
@@ -22,8 +24,8 @@ from sourcefinder.models import Issue, QueueReport, ScanState, ScanSummary
 from sourcefinder.ui.text import STATE_LABELS, moment, number, plural, scan_name
 from sourcefinder.ui.widgets import button, icon_button, label, resize_on_screen, set_tone
 
-#: Sellers can have long names. The button at the end of the row must stay in sight.
-NAME_WIDTH = 220
+#: Sellers can have long names. The status is shown in full first, the name gets what is left.
+NAME_WIDTH = 160
 
 
 def store_state(scan: ScanSummary) -> tuple[str, str]:
@@ -56,11 +58,45 @@ def store_state(scan: ScanSummary) -> tuple[str, str]:
             return STATE_LABELS[p.state], "warn"
 
 
+class _Elided(QLabel):
+    """One line that gives way when there is no room, so that the row always fits.
+
+    ``text()`` stays whole, and so does what a screen reader gets.
+    """
+
+    def __init__(self, wanted: int | None = None) -> None:
+        """``wanted`` is the most width to ask for. None: as much as the text needs."""
+        super().__init__()
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self._wanted = wanted
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        return hint if self._wanted is None else hint.boundedTo(QSize(self._wanted, hint.height()))
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, super().minimumSizeHint().height())
+
+    def paintEvent(self, _event: Any) -> None:
+        area = self.contentsRect()
+        text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, area.width())
+        painter = QPainter(self)
+        self.style().drawItemText(
+            painter,
+            area,
+            int(Qt.AlignmentFlag.AlignVCenter),
+            self.palette(),
+            self.isEnabled(),
+            text,
+            self.foregroundRole(),
+        )
+
+
 @dataclass(frozen=True)
 class _Row:
-    name: QLabel
+    name: _Elided
     links: QLabel
-    state: QLabel
+    state: _Elided
     remove: QToolButton
 
 
@@ -106,13 +142,11 @@ class QueueDialog(QDialog):
             row = self._rows[scan.scan_id]
             text, tone = store_state(scan)
             name = scan_name(scan)
-            row.name.setText(
-                row.name.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, NAME_WIDTH)
-            )
+            row.name.setText(name)
             row.name.setToolTip(name)
             row.links.setText(number(scan.progress.unique_links))
             row.state.setText(text)
-            row.state.setToolTip(scan.progress.message)
+            row.state.setToolTip(scan.progress.message or text)
             set_tone(row.state, tone)
             row.remove.setVisible(scan.progress.state is ScanState.QUEUED)
         over = sum(not s.progress.state.is_active for s in shown)
@@ -147,7 +181,7 @@ class QueueDialog(QDialog):
             remove.clicked.connect(
                 lambda _checked=False, scan_id=scan.scan_id: self.remove_requested.emit(scan_id)
             )
-            row = _Row(label(), label(), label(), remove)
+            row = _Row(_Elided(NAME_WIDTH), label(), _Elided(), remove)
             grid.addWidget(row.name, line, 0)
             grid.addWidget(row.links, line, 1, right)
             grid.addWidget(row.state, line, 2)
