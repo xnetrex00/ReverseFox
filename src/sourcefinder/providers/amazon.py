@@ -29,8 +29,8 @@ _SPONSORED_LABEL = re.compile(r"\b(?:gesponsert|sponsored)\b", re.IGNORECASE)
 _IMAGE_SIZE = re.compile(r"\._[^/]+_(?=\.\w+$)")
 
 
-def read_results(html: str, source: str) -> list[Candidate]:
-    """Products of a result page in Amazon's order, advertisements last."""
+def read_results(html: str, source: str, *, adverts_too: bool = True) -> list[Candidate]:
+    """Products of a result page in Amazon's order, advertisements last or not at all."""
     root = parse(html).root
     organic: dict[str, Candidate] = {}
     adverts: dict[str, Candidate] = {}
@@ -58,6 +58,8 @@ def read_results(html: str, source: str) -> list[Candidate]:
         raise InvalidResponse(
             "Amazon's result page could not be read. Amazon may have changed its pages."
         )
+    if not adverts_too:
+        return list(organic.values())
     return [*organic.values(), *(c for a, c in adverts.items() if a not in organic)]
 
 
@@ -105,17 +107,18 @@ class AmazonSearchProvider:
         self._base = base
         self._requests = 0
 
-    async def _search(self, query: str) -> list[Candidate]:
+    async def _search(self, query: str, *, adverts_too: bool = True) -> list[Candidate]:
         self._requests += 1
         url = f"{self._base}/s?{urlencode({'k': query})}"
         page = await self._pages.load(AMAZON, url, _READY)
-        return read_results(page.html, self.name)
+        return read_results(page.html, self.name, adverts_too=adverts_too)
 
     async def by_identifiers(self, codes: Sequence[str]) -> list[Candidate]:
         """Products Amazon returns for a code. The code is not confirmed by the product itself."""
         found: list[Candidate] = []
         for code in codes:
-            results = await self._search(code.lstrip("0").zfill(12))
+            # An advertisement says nothing about the code.
+            results = await self._search(code.lstrip("0").zfill(12), adverts_too=False)
             if len(results) <= MAX_PER_CODE:
                 found += [replace(c, gtins=(code,)) for c in results]
         return found

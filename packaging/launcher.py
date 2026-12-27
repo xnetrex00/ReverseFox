@@ -119,34 +119,37 @@ def _browser() -> dict[str, Any]:
     return {"browser": browser.check()}
 
 
-def _demo_scan() -> dict[str, Any]:
-    """Scan a synthetic store from start to export and compare with its known answers."""
+def _demo_scans() -> dict[str, Any]:
+    """Scan a synthetic store in every search mode and compare with its known answers."""
     from sourcefinder.app import create_controller
-    from sourcefinder.models import ResultQuery, ResultView, ScanState
+    from sourcefinder.models import ResultQuery, ResultView, ScanState, SearchMode
     from sourcefinder.providers.demo import demo_truth
 
+    result = {}
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         controller = create_controller(database=Path(folder) / "check.db")
         try:
-            started = time.monotonic()
-            scans = controller.start(["demo:100"], demo=True)
-            while (progress := controller.progress(scans)) is None or progress.state.is_active:
-                if time.monotonic() - started > 120:
-                    raise TimeoutError(f"Demo scan not finished after 120 s: {progress}")
-                time.sleep(0.1)
-            seconds = time.monotonic() - started
-            if progress.state is not ScanState.COMPLETED or progress.scanned != 100:
-                raise RuntimeError(f"Demo scan ended as {progress}")
-            rows = controller.results(ResultQuery(tuple(scans), ResultView.LINKS), limit=1000)
-            wrong = [r.listing_id for r in rows if r.asin != demo_truth(r.listing_id)]
-            export = Path(folder) / "links.csv"
-            controller.export(export, scan_ids=scans)
-            links = export.read_text("utf-8").split()
+            for mode in SearchMode:
+                started = time.monotonic()
+                scans = controller.start(["demo:100"], demo=True, mode=mode)
+                while (progress := controller.progress(scans)) is None or progress.state.is_active:
+                    if time.monotonic() - started > 60:
+                        raise TimeoutError(f"{mode} scan not finished after 60 s: {progress}")
+                    time.sleep(0.05)
+                seconds = time.monotonic() - started
+                if progress.state is not ScanState.COMPLETED or progress.scanned != 100:
+                    raise RuntimeError(f"{mode} scan ended as {progress}")
+                rows = controller.results(ResultQuery(tuple(scans), ResultView.LINKS), limit=1000)
+                wrong = [r.listing_id for r in rows if r.asin != demo_truth(r.listing_id)]
+                export = Path(folder) / f"{mode}.csv"
+                controller.export(export, scan_ids=scans)
+                links = export.read_text("utf-8").split()
+                if wrong or not links or len(links) != len(set(links)):
+                    raise RuntimeError(f"{mode}: {len(links)} links, wrong matches: {wrong}")
+                result[mode.value] = f"{len(links)} links in {seconds:.1f} s"
         finally:
             controller.shutdown()
-    if wrong or not links or len(links) != len(set(links)):
-        raise RuntimeError(f"{len(links)} links exported, wrong matches: {wrong}")
-    return {"links": len(links), "matches": len(rows), "seconds": round(seconds, 1)}
+    return result
 
 
 CHECKS: dict[str, Callable[[], dict[str, Any]]] = {
@@ -156,7 +159,7 @@ CHECKS: dict[str, Callable[[], dict[str, Any]]] = {
     "https": _https,
     "onnx": _onnx,
     "browser": _browser,
-    "demo_scan": _demo_scan,
+    "demo_scans": _demo_scans,
 }
 
 

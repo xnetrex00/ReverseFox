@@ -14,6 +14,7 @@ import logging
 import re
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -82,6 +83,8 @@ class Browser:
         self._next: dict[str, float] = {}
         self._starting = asyncio.Lock()
         self.loads: dict[str, int] = {}
+        #: Told about every page: the site, the page, whether it is a block page. For the self-test.
+        self.observer: Callable[[str, LoadedPage, bool], None] | None = None
 
     async def load(self, site: str, url: str, ready: str) -> LoadedPage:
         """Open ``url`` and return the page once ``ready`` (a CSS selector) is there.
@@ -112,7 +115,9 @@ class Browser:
                 await self._wait(tab, ready, may_ask=site == GOOGLE)
             # The question may also come after the page has started to load.
             await self._check(site, tab, status)
-            return LoadedPage(tab.url, status, await tab.content())
+            page = LoadedPage(tab.url, status, await tab.content())
+            self._tell(site, page, blocked=False)
+            return page
         except TimeoutError as exc:
             raise ProviderUnavailable(f"{site} did not answer in time") from exc
         except Error as exc:
@@ -127,12 +132,17 @@ class Browser:
         if not looks_blocked(status, tab.url, text):
             return
         log.warning("%s shows a block page (HTTP %s)", site, status)
+        self._tell(site, LoadedPage(tab.url, status, await tab.content()), blocked=True)
         await self._show(tab)
         raise Blocked(
             site,
             f"{site} is asking for a check or has paused access. Answer it in the browser "
             "window if there is a question, then press Resume. The app also tries again later.",
         )
+
+    def _tell(self, site: str, page: LoadedPage, blocked: bool) -> None:
+        if self.observer is not None:
+            self.observer(site, page, blocked)
 
     @staticmethod
     async def _wait(tab: Page, ready: str, may_ask: bool) -> None:
@@ -257,6 +267,11 @@ async def release(browser: Browser) -> None:
     if _users <= 0:
         _shared, _users = None, 0
         await browser.close()
+
+
+def in_use() -> bool:
+    """Whether a scan or a self-test has the browser."""
+    return _users > 0
 
 
 def check() -> str:
