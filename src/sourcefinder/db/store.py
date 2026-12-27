@@ -61,6 +61,8 @@ class ScanRecord:
     coverage_complete: bool | None
     created_at: datetime
     updated_at: datetime
+    #: The first scan of the queue that this one belongs to.
+    queue_id: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,7 +180,9 @@ class Store:
         input_text: str,
         label: str,
         mode: SearchMode = SearchMode.CASCADE,
+        queue_id: int | None = None,
     ) -> int:
+        """Add a scan to a queue. Without ``queue_id`` it is the first of a new one."""
         now = time.time()
         with self._write() as db:
             cursor = db.execute(
@@ -196,8 +200,10 @@ class Store:
                     now,
                 ),
             )
-        assert cursor.lastrowid is not None
-        return cursor.lastrowid
+            scan_id = cursor.lastrowid
+            assert scan_id is not None
+            db.execute("UPDATE scans SET queue_id = ? WHERE id = ?", (queue_id or scan_id, scan_id))
+        return scan_id
 
     def update_scan(self, scan_id: int, **fields: Any) -> None:
         """Set columns of a scan, for example ``state=ScanState.PAUSED``."""
@@ -236,6 +242,7 @@ class Store:
             coverage_complete=None if coverage is None else bool(coverage),
             created_at=datetime.fromtimestamp(r["created_at"], UTC),
             updated_at=datetime.fromtimestamp(r["updated_at"], UTC),
+            queue_id=r["queue_id"],
         )
 
     def delete_scan(self, scan_id: int) -> None:

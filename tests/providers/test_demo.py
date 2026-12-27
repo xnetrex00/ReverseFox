@@ -1,14 +1,12 @@
 import asyncio
-import io
 import time
 from collections import Counter
 
-import imagehash
 import pytest
-from PIL import Image
 
 from sourcefinder.identifiers import normalize_asin, normalize_gtin
 from sourcefinder.interfaces import CandidateProvider, ImageFetcher, ListingProvider, SellerNotFound
+from sourcefinder.matching.images import load_picture
 from sourcefinder.models import PartitionStatus
 from sourcefinder.providers.demo import (
     CASES,
@@ -134,20 +132,19 @@ def test_block_contents():
 async def test_pictures():
     fetcher = DemoImageFetcher()
     assert await fetcher.fetch("https://example.com/a.jpg") is None
-
-    async def phash(url):
-        return imagehash.phash(Image.open(io.BytesIO(await fetcher.fetch(url))))
-
-    distances = {"resized": [], "background": [], "other": []}
-    for n in range(40):
-        base = await phash(f"demo://amazon/{n}/0/0.jpg")
-        for style in ("resized", "background"):
-            distances[style].append(base - await phash(f"demo://ebay/{n}/0/{style}/0.jpg"))
-        distances["other"].append(base - await phash(f"demo://amazon/{n + 40}/0/0.jpg"))
     same = await fetcher.fetch("demo://ebay/3/0/same/0.jpg")
     assert same == await fetcher.fetch("demo://amazon/3/0/0.jpg")
-    assert max(distances["resized"]) <= 6
-    assert sorted(distances["other"])[4] > 12
+
+    async def phash(url):
+        return load_picture(await fetcher.fetch(url)).phash
+
+    # An altered copy stays closer to its original than the picture of another product.
+    for n in range(40):
+        original = await phash(f"demo://amazon/{n}/0/0.jpg")
+        other = await phash(f"demo://amazon/{n + 40}/0/0.jpg")
+        for style in ("resized", "background"):
+            copy = await phash(f"demo://ebay/{n}/0/{style}/0.jpg")
+            assert (original ^ copy).bit_count() < (original ^ other).bit_count(), (n, style)
 
 
 @pytest.mark.load

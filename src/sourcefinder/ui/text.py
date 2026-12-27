@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from sourcefinder.models import (
     Decision,
     ExportFormat,
+    MatchStatus,
     ResultRow,
     ScanProgress,
     ScanState,
@@ -85,6 +86,8 @@ def status_label(row: ResultRow) -> str:
         return "Approved"
     if row.decision is Decision.REJECTED:
         return "Rejected"
+    if row.status is MatchStatus.NOT_FOUND and not row.searched:
+        return "Not Searched"
     return row.status.label
 
 

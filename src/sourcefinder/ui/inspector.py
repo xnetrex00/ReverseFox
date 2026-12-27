@@ -245,6 +245,8 @@ class Inspector(QFrame):
             self._empty.setText(
                 item.result.error or item.row.error or "This product could not be checked."
             )
+        elif not item.row.searched:
+            self._empty.setText("This product was not searched yet.")
         else:
             self._empty.setText("No matching product was found on Amazon.de.")
         self._fill_facts(item, candidate)

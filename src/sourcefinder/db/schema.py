@@ -117,6 +117,11 @@ MIGRATIONS = [
         PRIMARY KEY (day, provider, scan_id)
     ) WITHOUT ROWID;
     """,
+    # Stores that were queued together belong to one queue, named after its first scan.
+    """
+    ALTER TABLE scans ADD COLUMN queue_id INTEGER;
+    UPDATE scans SET queue_id = id;
+    """,
 ]
 
 
