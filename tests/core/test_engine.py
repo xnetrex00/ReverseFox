@@ -13,6 +13,7 @@ from fakes import FakeAmazon, FakeMatcher, FakeStore, Rig, asin, make_listing
 
 from sourcefinder.config import AppConfig
 from sourcefinder.db import Store
+from sourcefinder.engine import scan as scan_module
 from sourcefinder.engine.scan import _news
 from sourcefinder.interfaces import (
     CAP_IDENTIFIER,
@@ -22,6 +23,7 @@ from sourcefinder.interfaces import (
     Blocked,
     InvalidResponse,
     NotConfigured,
+    PageFailed,
     ProviderUnavailable,
     QuotaExceeded,
     RateLimited,
@@ -507,6 +509,38 @@ def test_a_request_that_always_fails_does_not_block_the_rest(make_rig: MakeRig) 
     )
     _, end = make_rig(100, amazon).scan()
     assert (end.matches, end.errors) == (99, 1)
+
+
+def test_an_error_page_is_tried_again_at_the_end(make_rig: MakeRig) -> None:
+    """Products behind an error page do not hold up the others, and get one more try."""
+    asked: list[str] = []
+
+    def hook(what: str) -> Exception | None:
+        number = what.rsplit(" ", 1)[-1]
+        asked.append(number)
+        passing = number == "3" and asked.count("3") <= 4
+        return PageFailed("HTTP 503") if passing or number == "5" else None
+
+    _, end = make_rig(60, FakeAmazon(delay=0.002, hook=hook)).scan()
+    assert (end.scanned, end.matches, end.errors, end.unsearched) == (60, 59, 1, 0)
+    assert (asked.count("3"), asked.count("5")) == (5, 6)
+
+
+def test_an_error_page_in_the_shop_list_does_not_end_the_scan(
+    make_rig: MakeRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(scan_module, "_LIST_PAUSE", 0.01)
+    failures = [7]
+
+    def hook(what: str) -> Exception | None:
+        if what == "page:20" and failures[0]:
+            failures[0] -= 1
+            return PageFailed("HTTP 503")
+        return None
+
+    listings = [make_listing(n) for n in range(60)]
+    _, end = make_rig(shop=FakeStore(listings, hook=hook)).scan()
+    assert (end.state, end.scanned, end.coverage_complete) == (ScanState.COMPLETED, 60, True)
 
 
 def test_crashing_matcher_costs_only_the_bad_product(make_rig: MakeRig) -> None:

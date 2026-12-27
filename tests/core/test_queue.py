@@ -15,6 +15,7 @@ from fakes import FakeAmazon, FakeStore, Rig, asin, make_listing
 from sourcefinder.config import AppConfig, QueueConfig
 from sourcefinder.db import Store
 from sourcefinder.engine import awake
+from sourcefinder.engine import scan as scan_module
 from sourcefinder.engine.queue_file import QueueFile
 from sourcefinder.interfaces import (
     CAP_IMAGE,
@@ -369,7 +370,7 @@ def test_a_site_that_never_comes_back_does_not_keep_the_queue_forever(
     rig = make_rig(FakeAmazon(known=0), more=[lens])
     rig.controller.start(["a", "b"])
     finished(rig)
-    assert len(lens.calls) <= 9
+    assert len(lens.calls) <= scan_module._MAX_FRUITLESS + 3
     ends = [s.progress for s in rig.controller.scans()]
     assert [(p.state, p.unsearched, p.issue) for p in ends] == [
         (ScanState.COMPLETED, 10, Issue.BLOCKED)

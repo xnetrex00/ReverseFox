@@ -6,6 +6,9 @@ Everything here is matched against folded tokens: lower case, ä->ae, ö->oe, ü
 
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable
+
 # --- words without identifying value ---------------------------------------------------------------
 STOPWORDS = frozenset(
     """der die das den dem des ein eine einer eines einem einen und oder mit ohne fuer von vom zum zur im
@@ -262,6 +265,89 @@ EDITIONS = frozenset(
     """pro max plus ultra mini lite se fe air slim xl xxl junior deluxe advanced elite evo neo turbo gt gti
     essential classic oled solo refill nachfuell nachfuellpack digitaledition discedition
     ii iii iv vi vii viii mk2 mk3 mkii mkiii gen1 gen2 gen3 gen4 v2 v3 v4""".split()
+)
+
+#: Those of the above that also describe products of all kinds: "Mini Mixer", "Air Fryer".
+DESCRIBING_EDITIONS = frozenset("mini air slim classic essential deluxe solo advanced elite junior".split())
+#: Only right after a number: "Forerunner 255 Music", but not "Music Box".
+EDITIONS_OF_A_MODEL = frozenset("music solar saphir sapphire cellular lte".split())
+
+# --- what a number counts ---------------------------------------------------------------------------
+FEATURES: dict[str, str] = {}
+for _feature, _names in {
+    "magnification": "fach facher fache fachen faches",
+    "modes": "modi modus modes betriebsarten",
+    "levels": "stufen stufig stufige stufiger level levels gaenge",
+    "spray patterns": "strahlarten",
+    "functions": "funktionen functions",
+    "programmes": "programme programmen programs",
+    "colours": "farben colors colours",
+    "languages": "sprachen",
+    "compartments": "faecher faechern",
+    "shelves": "ebenen etagen boeden tiers",
+    "drawers": "schubladen",
+    "ports": "port ports",
+    "channels": "kanal kanaele channel channels",
+    "persons": "personen persons",
+    "LEDs": "leds",
+    "layers": "lagen lagig lagige",
+    "burners": "flammig flammige flammiger",
+}.items():
+    FEATURES.update(dict.fromkeys(_names.split(), _feature))
+#: Features by which versions of a product differ. Others are just described or not.
+DECISIVE_FEATURES = frozenset(
+    ("compartments", "shelves", "drawers", "ports", "channels", "persons", "LEDs", "burners")
+)
+
+# --- which measure tells versions of a product apart ------------------------------------------------
+#: Goods that are sold in several lengths, sizes and so on, as endings of German compounds. For all
+#: other goods a measure that only one title mentions is a detail.
+SIZED_GOODS: dict[str, tuple[str, ...]] = {
+    _kind: tuple(_words.split())
+    for _kind, _words in {
+        "length": """kabel cable leitung verlaengerung schlauch hose seil kette band gurt guertel rohr stange
+            leiste profil strip streifen schiene draht schnur kordel leiter bett koerbchen hundeleine
+            schleppleine waescheleine leine teppich laeufer matte topf pfanne deckel plane folie netz""",
+        "dimensions": """bettwaesche bezug laken teppich laeufer matte vorhang vorhaenge gardine rollo plissee
+            jalousie rahmen bild bilder leinwand poster spiegel plane folie netz matratze topper karton
+            beutel tuch tuecher tischdecke wolldecke kuscheldecke bett koerbchen platte fliesen aufkleber
+            sticker schild umschlaege segel zelt pavillon auflage""",
+        "content": """creme lotion shampoo duschgel haargel gel spuelung seife parfum parfuem edt edp duft oel
+            spray serum pulver powder protein kaffee tee tea futter leckerli wandfarbe lackfarbe acrylfarbe
+            lack lasur kleber reiniger waschmittel spuelmittel duenger gewuerz honig sirup saft wein whisky
+            gin schokolade bonbons samen blumenerde salz wachs paste salbe balsam flasche bottle dose becher
+            tasse kanister eimer tonne topf rucksack backpack koffer hantel kettlebell gewicht gewichte""",
+        "inch": """monitor bildschirm display fernseher tv notebook laptop tablet tasche huelle case sleeve
+            reifen schlauch felge rad fahrrad koffer folie halterung schluessel nuss""",
+        "electric": """lampe leuchtmittel birne strahler spot roehre netzteil ladegeraet charger adapter trafo
+            treiber wechselrichter akku batterie batterien strip panel""",
+    }.items()
+}
+_WHOLE_WORDS = frozenset("wein leine gel tee tea gin tv rad edt edp nuss hose spot".split())
+
+
+def sold_by(kind: str, words: Iterable[str]) -> bool:
+    """Whether one of the words names goods whose versions differ in this measure."""
+    return any(
+        word == goods
+        or (goods not in _WHOLE_WORDS and word.endswith((goods, f"{goods}n", f"{goods}s")))
+        for word in words
+        if word not in GENERIC
+        for goods in SIZED_GOODS[kind]
+    )
+
+
+#: Names of a choice that only changes the look: "Farbe", "Motiv".
+IS_LOOK = re.compile(r"farb|colou?r|motiv|muster|design")
+
+#: After "für" these do not name a device that the product has to fit.
+PEOPLE_AND_PLACES = frozenset(
+    """kinder kind kids kleinkinder babys baby neugeborene jungen maedchen jungs teenager jugendliche
+    erwachsene damen herren frauen maenner senioren anfaenger profis familie freunde sie ihn hunde hund
+    katzen katze haustiere voegel wildvoegel kaninchen hamster buero zuhause haus haushalt kueche garten
+    balkon terrasse schlafzimmer wohnzimmer badezimmer bad kinderzimmer esszimmer flur keller garage
+    camping reise reisen urlaub strand sport fitness yoga outdoor indoor unterwegs party weihnachten
+    ostern geburtstag geburtstage hochzeit kaffee tee wand decke seitenschlaefer""".split()
 )
 
 # Words that make a title about an accessory, a part or packaging instead of the main product.

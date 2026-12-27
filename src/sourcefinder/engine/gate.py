@@ -18,6 +18,7 @@ from ..interfaces import (
     InvalidResponse,
     ListingProvider,
     NotConfigured,
+    PageFailed,
     ProviderUnavailable,
     QuotaExceeded,
     RateLimited,
@@ -177,10 +178,13 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
                         raise known.copy() from exc  # the same block, met by a parallel call
                     pause = min(_LONGEST_BLOCK, exc.retry_after * 2**self._outage.blocks)
                     self._outage.blocks += 1
-                    self._suspend(Issue.BLOCKED, str(exc), pause, exc.answered)
+                    issue = Issue.BLOCKED if exc.asks else Issue.RATE_LIMITED
+                    self._suspend(issue, str(exc), pause, exc.answered)
                 except (ProviderUnavailable, TimeoutError) as exc:
-                    # If others got through meanwhile, the request is the problem, not the line.
-                    if first_failure is not None and self._last_success > first_failure:
+                    # If the site answers or others got through meanwhile, the request may be the
+                    # problem, not the line.
+                    others = first_failure is not None and self._last_success > first_failure
+                    if others or isinstance(exc, PageFailed):
                         attempts += 1
                         if attempts >= self._max_attempts:
                             if isinstance(exc, ProviderUnavailable):

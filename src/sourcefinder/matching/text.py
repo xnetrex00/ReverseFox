@@ -157,7 +157,13 @@ _Q_PIECES = re.compile(
     rf"(?<![\w.,])(\d{{1,3}}(?:[.,]\d{{3}})|\d{{1,5}})\s?-?(?:{_PIECES})(?![a-z0-9])"
 )
 _Q_PARTS = re.compile(
-    r"(?<![\w.,])(\d{1,4})\s?-?(?:teilig(?:e[srnm]?)?|tlg|tlg\.|teile|parts)(?![a-z0-9])"
+    r"(?<![\w.,])(\d{1,4})\s?-?(?:teilig(?:e[srnm]?)?|tlg|tlg\.|teilen?|parts)(?![a-z0-9])"
+)
+#: "2x 2,0 Ah": how many batteries come with a tool. Says nothing about the number of tools.
+_Q_BATTERIES = re.compile(rf"(?<![\w.,])(\d{{1,2}})\s?x\s?(?={_NUM}\s?-?m?ah(?![a-z]))")
+#: "5 Modi", "8-Port", "1200-fach": a property of the product, neither a pack nor a version.
+_FEATURE = re.compile(
+    rf"(?<![\w.,])(\d{{1,5}})\s?-?(?!(?:ein|mehr|viel)fach|(?:trans|sup|ex|im)port)(?:[a-z]{{2,}}-?)??({'|'.join(sorted(vocab.FEATURES, key=len, reverse=True))})(?![a-z0-9])"
 )
 _Q_PAIRS = re.compile(r"(?<![\w.,])(\d{1,3})\s?-?(?:paar|pairs|pair)(?![a-z0-9])")
 _Q_LABEL = re.compile(
@@ -249,6 +255,12 @@ _COMPAT = re.compile(
     r"(?<![a-z])(?:fuer|for|passend|kompatibel mit|compatible with|kompatibel|compatible|geeignet fuer)(?![a-z])"
 )
 
+#: "für Kinder ab 9", "für Zuhause": the words after "für" name no device.
+_FOR_PEOPLE = re.compile(
+    r"\s*(?:(?:den|die|das|alle|jeden|unsere|ihre?n?|kleine|grosse)\s)*"
+    rf"(?:{'|'.join(sorted(vocab.PEOPLE_AND_PLACES, key=len, reverse=True))})(?![a-z])"
+)
+
 
 def parse_number(text: str) -> float:
     """Numbers in German or English notation: "1,5", "1.5", "10.000", "1.234,5"."""
@@ -305,6 +317,11 @@ class Facts:
     flavors: frozenset[str] = frozenset()
     axes: dict[str, frozenset[str]] = field(default_factory=dict)
     editions: frozenset[str] = frozenset()
+    goods: tuple[str, ...] = ()  # words up to "mit" or a comma: what is sold, without its scope
+    describing: frozenset[str] = frozenset()  # editions that may be plain words, as in "Mini Mixer"
+    only_parts: bool = False  # ``counts`` tells how many parts a set has, not how many are sold
+    batteries: frozenset[int] = frozenset()
+    features: dict[str, frozenset[int]] = field(default_factory=dict)  # "modes" -> {5}
     brands: frozenset[str] = (
         frozenset()
     )  # known brands of the product itself, not of its target device
@@ -402,7 +419,7 @@ def _joined(tokens: list[str]) -> frozenset[str]:
 
 def _split_target(text: str) -> tuple[str, str]:
     """Separate "Hülle" from "iPhone 15" in "Hülle für iPhone 15, schwarz"."""
-    match = _COMPAT.search(text)
+    match = next((m for m in _COMPAT.finditer(text) if not _FOR_PEOPLE.match(text, m.end())), None)
     if not match:
         return text, ""
     head, tail = text[: match.start()], text[match.end() :]
@@ -431,6 +448,11 @@ def parse(text: str) -> Facts:
         for match in mask.take(pattern):
             sizes.update(normalize_size(next(g for g in match.groups() if g)))
 
+    features: dict[str, set[int]] = {}
+    for match in mask.take(_FEATURE):
+        features.setdefault(vocab.FEATURES[match.group(2)], set()).add(int(match.group(1)))
+    batteries = {int(m.group(1)) for m in mask.take(_Q_BATTERIES)}
+
     multiplier = 1
     packs: set[int] = set()
     pieces: set[int] = set()
@@ -438,6 +460,7 @@ def parse(text: str) -> Facts:
         packs.add(_WORD_COUNT[match.group(1)])
     for match in mask.take(_Q_PARTS, keep_words=True):
         pieces.add(int(match.group(1)))
+    parts = set(pieces)
     for match in mask.take(_Q_TIMES_MEASURE):
         multiplier *= int(match.group(1) or match.group(2))
     dims = []
@@ -485,13 +508,20 @@ def parse(text: str) -> Facts:
     editions = {
         w
         for i, w in enumerate(main_words)
-        if w in vocab.EDITIONS
+        if (w in vocab.EDITIONS or (w in vocab.EDITIONS_OF_A_MODEL and _ends_a_model(main_words, i)))
         and not (
             w == "pro"
             and i + 1 < len(main_words)
             and main_words[i + 1] in {"stueck", "person", "tag", "set", "packung"}
         )
     } | (pairs_of_words & {"digitaledition", "discedition"})
+    describing = {
+        w
+        for w in editions & vocab.DESCRIBING_EDITIONS
+        if not any(_ends_a_model(main_words, i) for i, x in enumerate(main_words) if x == w)
+    }
+    if re.search(r"(?<![a-z])(?:offene[rnm]?|open) front(?![a-z])", folded):
+        words.discard("front")  # of a cardigan
     axes = {}
     for axis, table in vocab.AXES.items():
         if values := frozenset(table[w] for w in words | pairs_of_words if w in table):
@@ -522,6 +552,11 @@ def parse(text: str) -> Facts:
         flavors=frozenset(vocab.FLAVORS[w] for w in words if w in vocab.FLAVORS),
         axes=axes,
         editions=frozenset(editions),
+        goods=_goods(folded),
+        describing=frozenset(describing),
+        only_parts=bool(parts) and not packs - {0} and pieces - {0} == parts and multiplier <= 1,
+        batteries=frozenset(batteries),
+        features={k: frozenset(v) for k, v in features.items()},
         brands=find_brands(head),
         opening=head[0] if head and _could_be_brand(head[0]) else "",
         is_part=bool(main_words)
@@ -530,6 +565,20 @@ def parse(text: str) -> Facts:
         or bool(re.search(r"\b(nur|leere?) (ovp|karton|verpackung|box)\b", folded)),
         is_bundle=bool(words & vocab.BUNDLE_MARKERS) or " + " in folded,
     )
+
+
+_AFTER_GOODS = re.compile(r"[,|(\[+:]|\s-\s|\s(?:mit|inkl|incl|inklusive|inclusive|with)(?![a-z])")
+
+
+def _goods(folded: str) -> tuple[str, ...]:
+    ends = (m.start() for m in _AFTER_GOODS.finditer(folded))
+    end = next((e for e in ends if len(_WORD.findall(folded[:e])) >= 3), len(folded))
+    return tuple(_WORD.findall(folded[:end]))
+
+
+def _ends_a_model(words: list[str], at: int) -> bool:
+    """Whether the word follows a number, as "Mini" does in "iPhone 13 Mini"."""
+    return at > 0 and any(c.isdigit() for c in words[at - 1])
 
 
 def _could_be_brand(word: str) -> bool:

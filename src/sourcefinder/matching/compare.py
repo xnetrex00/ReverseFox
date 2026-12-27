@@ -2,7 +2,9 @@
 """Compares one listing with one candidate, fact by fact, without images.
 
 Each comparison yields a ``Check``. A HARD check means "different product". A BLOCK check means "cannot be
-confirmed", which rules out an automatic match unless stronger evidence settles that very question.
+confirmed", which rules out an automatic match unless stronger evidence settles that very question. It is
+``minor`` if versions of this kind of product do not differ in it, or if only the longer Amazon title goes into it.
+Then the same main picture or a model number settles it.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ class Check:
     level: Level = Level.INFO
     score: float | None = None
     weight: float = 0.0  # log-odds added to the confidence
+    minor: bool = False
 
 
 def _support(kind: str, name: str, detail: str, weight: float, score: float = 1.0) -> Check:
@@ -44,12 +47,28 @@ def _hard(kind: str, name: str, detail: str) -> Check:
     return Check(kind, name, detail, Verdict.CONFLICT, Level.HARD, 0.0, -6.0)
 
 
-def _block(kind: str, name: str, detail: str, weight: float = -0.6) -> Check:
-    return Check(kind, name, detail, Verdict.NEUTRAL, Level.BLOCK, None, weight)
+def _block(
+    kind: str, name: str, detail: str, weight: float = -0.6, *, minor: bool = False
+) -> Check:
+    if minor:
+        weight = max(weight, -0.1)
+    return Check(kind, name, detail, Verdict.NEUTRAL, Level.BLOCK, None, weight, minor)
 
 
 # Measurements whose absence on one side leaves open which variant is meant.
 _VARIANT_KINDS = {"length", "inch", "mass", "volume", "storage", "charge", "dpi", "grammage"}
+#: Of these it depends on the goods: a cable has a length, a lamp just happens to have one.
+_GOODS = {
+    "length": "length",
+    "inch": "inch",
+    "mass": "content",
+    "volume": "content",
+    "power": "electric",
+    "voltage": "electric",
+    "light": "electric",
+    "kelvin": "electric",
+    "charge": "electric",
+}
 _KIND_LABEL = {
     "length": ("Length", "mm"),
     "inch": ("Screen or tool size", "inch"),
@@ -92,11 +111,21 @@ def compare(listing: Product, candidate: Product) -> list[Check]:
         _editions,
         _targets,
         _numbers,
+        _features,
         _bundle,
+        _versions,
         _title,
     ):
         checks.extend(part(listing, candidate))
     return checks
+
+
+def _is_minor(kind: str, a: Product, b: Product) -> bool:
+    """Whether this measure is only a detail of these goods, not what tells their versions apart."""
+    if kind in ("dpi", "percent"):
+        return True
+    goods = _GOODS.get(kind, "dimensions" if kind == "dimensions" else "")
+    return bool(goods) and not vocab.sold_by(goods, (*a.title.goods, *b.title.goods))
 
 
 def _fmt(values: object) -> str:
@@ -256,12 +285,15 @@ def _models(a: Product, b: Product) -> list[Check]:
         x, y = min(a.part_numbers, key=len), min(b.part_numbers, key=len)
         if is_distinctive(x) and is_distinctive(y):
             return [_hard("model", "Part number", f"Same brand but eBay {x}, Amazon {y}")]
+    # Sellers put numbers of their own into the field, so it is no match for a number in a title.
+    comparable = (a.title.models and b.title.models) or (a.part_numbers and b.part_numbers)
     return [
         _block(
             "model_differs",
             "Model number",
             f"eBay {_fmt(sorted(a_all)[:3])}, Amazon {_fmt(sorted(b_all)[:3])}",
             -1.0,
+            minor=not comparable,
         )
     ]
 
@@ -280,31 +312,51 @@ def _quantity(a: Product, b: Product) -> list[Check]:
                 f"{max(pa or 0, pb or 0)} pairs stated on one side only",
             )
         )
+    if batteries := _batteries(a, b):
+        return [*checks, batteries]
     qa, qb = a.counts, b.counts
     if not qa and not qb:
         return checks
     many_a, many_b = bool(qa - {1}), bool(qb - {1})
     if not many_a and not many_b:
         return checks
+    parts_a, parts_b = _only_parts(a), _only_parts(b)
+    if parts_b and (not qa or a.counts_weak):  # "Mikroskop-Set mit 52 Teilen"
+        detail = f"{_fmt(qb)} parts stated only on Amazon"
+        return [*checks, _block("quantity", "Parts of the set", detail, minor=True)]
     if qa and qb:
         if qa == qb and len(qa) == 1:
             return [*checks, _support("quantity", "Pack quantity", f"Both contain {_fmt(qa)}", 0.5)]
         if qa & qb:
-            return [
-                *checks,
-                _block("quantity", "Pack quantity", f"Unclear: eBay {_fmt(qa)}, Amazon {_fmt(qb)}"),
-            ]
-        if a.counts_weak or b.counts_weak:
-            return [
-                *checks,
-                _block("quantity", "Pack quantity", f"eBay {_fmt(qa)}, Amazon {_fmt(qb)}", -1.5),
-            ]
-        return [_hard("quantity", "Pack quantity", f"eBay {_fmt(qa)}, Amazon {_fmt(qb)}")]
+            detail = f"Unclear: eBay {_fmt(qa)}, Amazon {_fmt(qb)}"
+            return [*checks, _block("quantity", "Pack quantity", detail)]
+        detail = f"eBay {_fmt(qa)}, Amazon {_fmt(qb)}"
+        if a.counts_weak or b.counts_weak or parts_a != parts_b:
+            return [*checks, _block("quantity", "Pack quantity", detail, -1.5)]
+        return [_hard("quantity", "Pack quantity", detail)]
     where, values = ("eBay", qa) if qa else ("Amazon", qb)
-    return [
-        *checks,
-        _block("quantity", "Pack quantity", f"{_fmt(values)} stated only on {where}", -1.5),
-    ]
+    detail = f"{_fmt(values)} stated only on {where}"
+    return [*checks, _block("quantity", "Pack quantity", detail, -1.5)]
+
+
+def _only_parts(product: Product) -> bool:
+    return product.title.only_parts and product.counts == product.title.counts
+
+
+def _batteries(a: Product, b: Product) -> Check | None:
+    """ "2x 2,0 Ah": the batteries that come with a tool, or a pack of batteries."""
+    ba, bb = a.title.batteries, b.title.batteries
+    if ba == bb:
+        return None
+    detail = f"eBay {_fmt(ba) or 'not stated'}, Amazon {_fmt(bb) or 'not stated'}"
+    if ba and bb:
+        return _hard("quantity", "Batteries", detail)
+    stated, other = (ba, b) if ba else (bb, a)
+    if stated & other.counts:
+        return None
+    if other.counts and not other.counts_weak and not _only_parts(other):
+        return _hard("quantity", "Pack quantity", detail)
+    return _block("quantity", "Batteries", detail)
 
 
 def _close(x: float, y: float, tolerance: float = 0.03) -> bool:
@@ -343,6 +395,7 @@ def _measures(a: Product, b: Product) -> list[Check]:
                         "measure",
                         label,
                         f"{_fmt(rest_a or rest_b)} {unit} stated only on {'eBay' if rest_a else 'Amazon'}",
+                        minor=_is_minor(kind, a, b),
                     )
                 )
             else:
@@ -358,12 +411,14 @@ def _measures(a: Product, b: Product) -> list[Check]:
                         label,
                         f"Title says {_fmt(stated)} {unit}, attributes say {_fmt(soft)} {unit}",
                         -1.5,
+                        minor=_is_minor(kind, a, b),
                     )
                 )
             else:
                 checks.append(_support("measure", label, f"Both {_fmt(stated)} {unit}", 0.4))
         elif kind in _VARIANT_KINDS:
-            checks.append(_block("measure", label, f"{_fmt(stated)} {unit} stated only on {where}"))
+            detail = f"{_fmt(stated)} {unit} stated only on {where}"
+            checks.append(_block("measure", label, detail, minor=_is_minor(kind, a, b)))
         elif where == "eBay" and kind in {
             "power",
             "voltage",
@@ -372,9 +427,8 @@ def _measures(a: Product, b: Product) -> list[Check]:
             "denier",
             "percent",
         }:
-            checks.append(
-                _block("measure", label, f"{_fmt(stated)} {unit} stated only on eBay", -0.3)
-            )
+            detail = f"{_fmt(stated)} {unit} stated only on eBay"
+            checks.append(_block("measure", label, detail, -0.3, minor=_is_minor(kind, a, b)))
     return checks
 
 
@@ -418,6 +472,7 @@ def _dimensions(a: Product, b: Product) -> list[Check]:
                     "dimensions",
                     "Dimensions",
                     f"{_dims_text(rest_a or rest_b)} stated only on {'eBay' if rest_a else 'Amazon'}",
+                    minor=_is_minor("dimensions", a, b),
                 )
             ]
         return [_support("dimensions", "Dimensions", f"Both {_dims_text(da)}", 0.5)]
@@ -433,9 +488,11 @@ def _dimensions(a: Product, b: Product) -> list[Check]:
                 "Dimensions",
                 f"Title says {_dims_text(stated)}, attributes say {_dims_text(soft)}",
                 -1.2,
+                minor=_is_minor("dimensions", a, b),
             )
         ]
-    return [_block("dimensions", "Dimensions", f"{_dims_text(stated)} stated only on {where}")]
+    detail = f"{_dims_text(stated)} stated only on {where}"
+    return [_block("dimensions", "Dimensions", detail, minor=_is_minor("dimensions", a, b))]
 
 
 def _sizes(a: Product, b: Product) -> list[Check]:
@@ -492,7 +549,9 @@ def _colors(a: Product, b: Product) -> list[Check]:
             f" {a.color_text} " in f" {b.title.folded} " and a.color_text
         ):
             return [_support("color", "Colour", f"Both {a.color_text or b.color_text}", 0.5)]
-        return [_block("color", "Colour", f"eBay {left}, Amazon {right}", -1.0)]
+        # "Nebula" and "blue" may be the same or not: that takes more than a shared photo.
+        kind = "color" if "multicolor" in a.colors | b.colors else "color_differs"
+        return [_block(kind, "Colour", f"eBay {left}, Amazon {right}", -1.0)]
     if not a.colors and not b.colors:
         return []
     if a.colors and b.colors:
@@ -577,6 +636,8 @@ def _axes(a: Product, b: Product) -> list[Check]:
         va, vb = a.axes.get(axis, frozenset()), b.axes.get(axis, frozenset())
         if va and vb and not va & vb:
             checks.append(_hard("variant", label, f"eBay {_fmt(va)}, Amazon {_fmt(vb)}"))
+        elif va and vb and axis == "gender":
+            continue  # "Herren" and "Herren und Damen"
         elif va != vb and ((va and vb) or axis in {"side", "position", "layout"}):
             checks.append(
                 _block(
@@ -613,6 +674,8 @@ def _codes(a: Product, b: Product) -> list[Check]:
                     label,
                     f"{_fmt(va or vb).upper()} stated only on {'eBay' if va else 'Amazon'}",
                     -0.3,
+                    # The socket of a floor lamp, or the batteries in its remote control.
+                    minor=not va and name in {"lamp base", "battery type"} and _is_minor("power", a, b),
                 )
             )
     return checks
@@ -623,12 +686,15 @@ def _editions(a: Product, b: Product) -> list[Check]:
     if only_a and only_b:
         return [_hard("edition", "Model version", f"eBay {_fmt(only_a)}, Amazon {_fmt(only_b)}")]
     if only_a or only_b:
+        # "Mini Mixer" may just be another word for the same thing, "iPhone 13 Mini" is not.
+        minor = (only_a or only_b) <= (a.title.describing | b.title.describing)
         return [
             _block(
                 "edition",
                 "Model version",
                 f'"{_fmt(only_a or only_b)}" stated only on {"eBay" if only_a else "Amazon"}',
                 -1.2,
+                minor=minor,
             )
         ]
     if a.title.editions:
@@ -725,15 +791,39 @@ def _numbers(a: Product, b: Product) -> list[Check]:
     if named := sorted(
         n for n, before in rest_b.items() if before & (words_a - {""}) and before & words_b
     ):
-        return [
-            _block("number", "Series or version", f"{_fmt(named[:3])} appears only on Amazon", -0.5)
-        ]
+        detail = f"{_fmt(named[:3])} appears only on Amazon"
+        return [_block("number", "Series or version", detail, -0.5, minor=True)]
     shared = set(na) & set(nb)
     return (
         [_support("number", "Series or version", f"Both {_fmt(sorted(shared)[:3])}", 0.4)]
         if shared
         else []
     )
+
+
+def _features(a: Product, b: Product) -> list[Check]:
+    """How many ports, modes or drawers it has."""
+    checks = []
+    for name in sorted(set(a.title.features) | set(b.title.features)):
+        fa, fb = a.title.features.get(name, frozenset()), b.title.features.get(name, frozenset())
+        label = f"Number of {name}" if name != "magnification" else "Magnification"
+        if fa and fb and not fa & fb:
+            detail = f"eBay {_fmt(fa)}, Amazon {_fmt(fb)}"
+            checks.append(_block("feature", label, detail, -2.0))
+        elif fa and not fb and name in vocab.DECISIVE_FEATURES:
+            checks.append(_block("feature", label, f"{_fmt(fa)} stated only on eBay", -0.5))
+    return checks
+
+
+def _versions(a: Product, b: Product) -> list[Check]:
+    """The eBay page sells several versions, and nothing says which one the search is for."""
+    if a.versions is None:
+        return []
+    choices = [c for c in a.versions if c]
+    # The picture shows the colour of the version that eBay puts first.
+    minor = bool(choices) and all(vocab.IS_LOOK.search(c) for c in choices)
+    detail = f"The eBay offer lets the buyer choose{': ' + ', '.join(choices) if choices else ' a version'}"
+    return [_block("versions", "Versions", detail, -0.3, minor=minor)]
 
 
 def _bundle(a: Product, b: Product) -> list[Check]:

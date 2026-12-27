@@ -6,7 +6,8 @@ and needs no account or key.
 
 ## Use
 
-1. Start **SourceFinder**. Microsoft Edge or Google Chrome has to be installed (Edge is part of Windows).
+1. Start **SourceFinder**. Microsoft Edge, which is part of Windows, or Google Chrome has to be
+   installed. Settings offers a choice between Edge, Chrome and Brave, as far as they are installed.
 2. Paste the store's address or the seller's name.
 3. Choose how to search:
    - **Text First**: title and picture, then the code (EAN) from the product page if that is not enough, then a reverse
@@ -23,7 +24,7 @@ exist, and they are never part of the export over all stores.
 | Status | Meaning | Exported |
 |---|---|---|
 | Exact Match | Same product, by one of the strict rules in [docs/matching.md](docs/matching.md) | yes |
-| Review Required | Probably the same, but something is open. Approve or reject it in the side panel | after approval |
+| Review Required | Probably the same, but something is open. Approve or reject it in the side panel, or all of them with *Approve All* and *Reject All* above the list | after approval |
 | Not Found | Nothing on Amazon.de fits, or what came closest contradicts the listing | no |
 | Error | The product could not be processed. *Search Again* tries again | no |
 | Not Searched | A site was not available. The app returns to it by itself, or *Search Again* does | no |
@@ -78,9 +79,9 @@ copied list has one link per line and can be pasted by hand.
 
 ## What to expect
 
-- **Speed.** The app waits between two pages of the same site. The pause gets shorter while a site answers, down to 1 s
-  on eBay and Amazon and 5 s on Google (Settings), and much longer after a block. That sets the pace, not the computer:
-  at best 1,800 to 3,600 products per hour with Text First and 720 with Image Search. These are calculated limits. The
+- **Speed.** The app waits between two pages of the same site. The pause gets shorter while a site answers, down to 3 s
+  on eBay and Amazon and 10 s on Google (Settings), and much longer after a block. That sets the pace, not the computer:
+  at best 600 to 1,200 products per hour with Text First and 360 with Image Search. These are calculated limits. The
   speed of a real scan with this version has not been measured yet and will be lower.
 - **A site asks a question.** The app does not solve CAPTCHAs. It shows the browser window and a notification, and goes
   on with everything that does not need the site. Once you have answered the question, the scan continues by itself.
@@ -89,9 +90,12 @@ copied list has one link per line and can be pasted by hand.
   a store goes on where it stopped. Entering the store's link again does the same. If another store is paused, the
   chosen one runs first and the paused one goes on after it.
 - **Blocks.** eBay, Google and Amazon may answer automated visits with a CAPTCHA or refuse access for a while.
-  SourceFinder never tries to get around that. It leaves the site alone for 30 minutes, then longer each time, goes on
-  with everything that does not need the site, and searches the rest later. You can answer the question in the browser
-  window and press *Try Now* to continue at once.
+  SourceFinder never tries to get around that. It leaves the site alone for 5 to 10 minutes, then longer each time, goes
+  on with everything that does not need the site, and searches the rest later.
+- **Error pages.** A single error page does not stop a site. The page is tried again a little later, the scan slows down
+  for a while, and the other products go on. Only several in a row count as a block.
+- **Something is slow or stops.** *Save Log File* in the menu writes one ZIP file and opens its folder. It says when which
+  site had trouble and how far each scan got. It holds no pages of the sites and no list of products.
 - **Large stores.** eBay shows at most 10,000 results per search. The app divides larger stores by price. If part of a
   store stays out of reach, the app says so instead of calling the scan complete.
 

@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
 from sourcefinder.config import AppConfig, data_dir, save_config
 from sourcefinder.interfaces import ScanController
 from sourcefinder.models import (
+    Decision,
     ExportFormat,
     ExportReport,
     Issue,
@@ -164,6 +165,7 @@ class MainWindow(QMainWindow):
         self._batch: tuple[int, ...] = ()
         self._progress: ScanProgress | None = None
         self._view = ResultView.ALL
+        self._last_bulk: float | None = None  # the last Approve All or Reject All
         self._reading = self._dirty = False
         self._decisions = 0
         self._quiet_pulses = 0
@@ -277,6 +279,12 @@ class MainWindow(QMainWindow):
         self.retry_button = button("Retry Failed Products", self._retry_failed)
         self.retry_button.setVisible(False)
         tab_row.addWidget(self.retry_button)
+        self.undo_all_button = button("Undo", self._undo_all)
+        self.approve_all_button = button("Approve All", lambda: self._decide_all(Decision.APPROVED))
+        self.reject_all_button = button("Reject All", lambda: self._decide_all(Decision.REJECTED))
+        for bulk in (self.undo_all_button, self.reject_all_button, self.approve_all_button):
+            bulk.setVisible(False)
+            tab_row.addWidget(bulk)
 
         self.model = ResultsModel(self.bridge, self)
         self.table = ResultsView(self.model)
@@ -416,7 +424,9 @@ class MainWindow(QMainWindow):
         self.self_test_action.triggered.connect(self.open_self_test)
         menu.addActions([self.rescan_action, self.full_action])
         menu.addSeparator()
-        menu.addActions([csv, demo, self.self_test_action])
+        self.log_action = QAction("Save Log File", menu)
+        self.log_action.triggered.connect(self.save_log)
+        menu.addActions([csv, demo, self.self_test_action, self.log_action])
         menu.addSeparator()
         menu.addAction(self.delete_action)
         return menu
@@ -560,6 +570,10 @@ class MainWindow(QMainWindow):
         self.retry_button.setVisible(
             self._view is ResultView.ERROR and counts[ResultView.ERROR] > 0
         )
+        reviewing = self._view is ResultView.REVIEW
+        self.undo_all_button.setVisible(reviewing and self._last_bulk is not None)
+        for bulk in (self.approve_all_button, self.reject_all_button):
+            bulk.setVisible(reviewing and counts[ResultView.REVIEW] > 0)
 
     def _show_notices(self) -> None:
         done = queue_notice(self._queue, self._scans, self._config)
@@ -805,6 +819,28 @@ class MainWindow(QMainWindow):
         where = "" if share is None else f", at {share}%"
         return f"{scan_name(scan)} goes on where it stopped{where}"
 
+    def save_log(self) -> None:
+        """Save the log as one file and open its folder, so that it can be sent to someone."""
+
+        def saved(path: Path) -> None:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
+            box = QMessageBox(self)
+            box.setWindowTitle("SourceFinder")
+            box.setText("The log file is saved.")
+            box.setInformativeText(
+                f"“{path.name}” is in the folder {path.parent}. It says when which website had "
+                "trouble and how far the scans got. It holds no pages of the websites and no list "
+                "of your products."
+            )
+            box.open()
+
+        config = self._config
+        self.bridge.slow(
+            lambda: self._services.save_log(config),
+            saved,
+            lambda error: self.export_bar.say(f"Log not saved. {error}", tone="bad"),
+        )
+
     def open_self_test(self) -> None:
         shop = next((scan.input_text for scan in self._scans if scan.source is Source.EBAY), "")
         config = self._config
@@ -827,6 +863,56 @@ class MainWindow(QMainWindow):
 
     def _retry_failed(self) -> None:
         self._retry(self._scope.scan_ids if self._scope else ())
+
+    def _decide_all(self, decision: Decision) -> None:
+        """Settle the uncertain results of the stores shown, after asking once."""
+        scan_ids = self._scope.scan_ids if self._scope else ()
+        if not scan_ids:
+            return
+        before = time.time()
+
+        def ask(count: int) -> None:
+            if count and self._confirm_all(decision, count):
+                self._command(
+                    lambda: self._controller.decide_all(scan_ids, decision, before), decided
+                )
+
+        def decided(result: tuple[int, float]) -> None:
+            count, self._last_bulk = result
+            done = "Approved" if decision is Decision.APPROVED else "Rejected"
+            self.export_bar.say(f"{done} {plural(count, 'product')}")
+
+        self.bridge.query(
+            lambda: self._controller.result_count(ResultQuery(scan_ids, ResultView.REVIEW)), ask
+        )
+
+    def _confirm_all(self, decision: Decision, count: int) -> bool:
+        approve = decision is Decision.APPROVED
+        box = QMessageBox(self)
+        box.setWindowTitle("SourceFinder")
+        box.setText(f"{'Approve' if approve else 'Reject'} {plural(count, 'uncertain product')}?")
+        box.setInformativeText(
+            (
+                "Their links go into the CSV although nobody has checked them."
+                if approve
+                else "Their links do not go into the CSV."
+            )
+            + " Undo in the Review list takes this back until you close SourceFinder."
+        )
+        yes = box.addButton(
+            "Approve All" if approve else "Reject All", QMessageBox.ButtonRole.AcceptRole
+        )
+        box.setDefaultButton(box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole))
+        box.exec()
+        return box.clickedButton() is yes
+
+    def _undo_all(self) -> None:
+        key, self._last_bulk = self._last_bulk, None
+        if key is not None:
+            self._command(
+                lambda: self._controller.undo_all(key),
+                lambda count: self.export_bar.say(f"{plural(count, 'product')} back in Review"),
+            )
 
     def _retry(self, scan_ids: tuple[int, ...]) -> None:
         def work() -> int:

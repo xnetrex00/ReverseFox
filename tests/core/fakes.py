@@ -172,7 +172,7 @@ class FakeMatcher:
         return list(listing.gtins)
 
     def queries(self, listing: Listing) -> list[str]:
-        return [listing.title, f"other {listing.title}"]
+        return [listing.title]
 
     async def prepare(self, listing: Listing, candidates: Sequence[Candidate]) -> object:
         return "prepared"

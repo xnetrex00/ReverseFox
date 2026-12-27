@@ -1,4 +1,4 @@
-"""How fast a site is asked for pages: faster while it answers, slower after a block."""
+"""How fast a site is asked for pages: faster while it answers, slower at the first trouble."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ SLOWEST = 60.0
 _FASTER = 0.98
 #: After a block the pace stays the same for this many pages.
 _SETTLE = 100
+#: After an error page or the like, which often comes before a block, for this many.
+_SETTLE_SOON = 20
 #: A pace that led to a block is approached again, but only over hundreds of pages.
 _FORGET = 0.999
 #: What a site did not tolerate last week says little about today.
@@ -36,6 +38,13 @@ class Pace:
             return
         self.limit = max(self.shortest, self.limit * _FORGET)
         self.seconds = max(self.limit, self.seconds * _FASTER)
+
+    def strained(self) -> None:
+        """A first sign of trouble: slower for a while, before the site blocks."""
+        slower = min(self.seconds * 1.5, self.limit * 3)
+        self.limit = min(SLOWEST, self.limit * 1.1)
+        self.seconds = min(SLOWEST, max(self.seconds, self.limit, slower))
+        self._settle = max(self._settle, _SETTLE_SOON)
 
     def refused(self) -> None:
         self.limit = min(SLOWEST, max(self.shortest, self.seconds * 1.5))

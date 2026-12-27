@@ -40,9 +40,11 @@ class BrowserConfig:
     names differ from those of version 0.1, whose stored values were fixed pauses.
     """
 
-    ebay_pause: float = 1.0
-    amazon_pause: float = 1.0
-    google_pause: float = 5.0
+    ebay_pause: float = 3.0
+    amazon_pause: float = 3.0
+    google_pause: float = 10.0
+    #: "auto", "edge", "chrome" or "brave". Used from the next scan on.
+    program: str = "auto"
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,7 +155,19 @@ def load_config(path: Path | None = None) -> AppConfig:
     except (OSError, ValueError) as exc:
         log.warning("Settings file is unreadable, using defaults: %s", exc)
         return AppConfig()
-    return _build(AppConfig, raw)
+    return _build(AppConfig, _without_old_pauses(raw))
+
+
+#: The shortest pauses of version 0.3, which led to many blocks. It stored them with every save.
+_OLD_PAUSES = {"ebay_pause": 1.0, "amazon_pause": 1.0, "google_pause": 5.0}
+
+
+def _without_old_pauses(raw: Any) -> Any:
+    """Drop pauses that nobody has chosen. ``program`` is missing in files from that version."""
+    pauses = raw.get("browser") if isinstance(raw, dict) else None
+    if isinstance(pauses, dict) and "program" not in pauses and pauses == _OLD_PAUSES:
+        return {name: value for name, value in raw.items() if name != "browser"}
+    return raw
 
 
 def save_config(config: AppConfig, path: Path | None = None) -> None:

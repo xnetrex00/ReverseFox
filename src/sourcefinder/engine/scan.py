@@ -14,14 +14,14 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import AsyncExitStack
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any
 from weakref import WeakValueDictionary
 
 from ..config import AppConfig
 from ..db.codec import picture_key
-from ..db.reuse import Reuse
+from ..db.reuse import Reuse, rules_of
 from ..db.store import Counts, FinishedListing, PendingListing, Store
 from ..identifiers import normalize_gtin
 from ..interfaces import (
@@ -32,6 +32,7 @@ from ..interfaces import (
     InvalidResponse,
     ListingProvider,
     Matcher,
+    PageFailed,
     ProviderError,
     ProviderUnavailable,
     SellerNotFound,
@@ -73,7 +74,12 @@ _PICTURE_QUEUE = 2000
 #: A page can take half a minute, plus its place in the provider's queue. After this it hangs.
 _CALL_TIMEOUT = 300.0
 #: With the growing pauses after a block, this spans more than half a day.
-_MAX_FRUITLESS = 6
+_MAX_FRUITLESS = 8
+#: A page of the store's list stands for up to 240 products. If it fails, it gets this many more
+#: tries, with pauses of one minute, two minutes and so on.
+_LIST_TRIES, _LIST_PAUSE = 5, 60.0
+#: How often the log says how far the scan is.
+_REPORT_EVERY = 300.0
 #: So long the browser stays open for the user to answer a site's question, before the next
 #: store gets it.
 _PATIENCE = 300.0
@@ -221,6 +227,8 @@ class ScanRun:
         self._active: set[asyncio.Task[None]] = set()
         #: Whether listings were put back because of trouble that passes.
         self._deferred = False
+        #: Listings whose page failed once. They get another try at the end, but only one.
+        self._failed_once: set[int] = set()
         #: Rounds in a row that got nowhere.
         self._fruitless = 0
         self._searched_before = -1
@@ -244,15 +252,12 @@ class ScanRun:
         )
 
     def _reuse_rules(self) -> Reuse:
-        settings = asdict(self._config.matching)
-        for name in ("device", "image_batch_size"):  # these change the speed, not the result
-            del settings[name]
         asked = [self._scan.mode, *sorted(gate.name for gate in self._gates)]
         if self._scan.mode is SearchMode.CASCADE and self._config.search.read_item_pages:
             asked.append("item_pages_if_needed")
         return Reuse(
             source=self._scan.source,
-            rules=" ".join([self._matcher.version, *(f"{k}={v}" for k, v in settings.items())]),
+            rules=rules_of(self._matcher.version, self._config.matching),
             search="+".join(asked),
             no_match_after=time.time() - self._config.engine.reuse_no_match_days * _DAY,
         )
@@ -375,6 +380,7 @@ class ScanRun:
     async def _discover(self) -> None:
         if self._discovery_done:
             return
+        failures, pages = 0, self._pages
         while True:
             try:
                 await self._read_store(await self._seller())
@@ -384,6 +390,14 @@ class ScanRun:
                     await self._back([self._source_gate])
                     continue
                 self._discovery_suspended = exc
+            except PageFailed as exc:
+                failures = failures + 1 if self._pages == pages else 1
+                pages = self._pages
+                if failures <= _LIST_TRIES:
+                    log.info("The store's list is tried again in %d min", failures)
+                    await asyncio.sleep(_LIST_PAUSE * failures)
+                    continue
+                self._discovery_error = exc
             except ProviderError as exc:
                 log.warning("Discovery ended early: %s", exc)
                 self._discovery_error = exc
@@ -491,7 +505,7 @@ class ScanRun:
                 last_row = items[-1].row
                 for item in items:
                     await self._running.wait()
-                    await self._search_possible(item.listing)
+                    await self._search_possible()
                     await slots.acquire()
                     slot = _Slot(slots)
                     task = workers.create_task(self._process(item, slot))
@@ -517,12 +531,10 @@ class ScanRun:
         # ``retry_failed`` may have queued listings during the scan as well.
         return bool(await self._in(self._reader, self._store.pending, self.scan_id, 0, 1))
 
-    async def _search_possible(self, listing: Listing) -> None:
-        """Hold a listing back while every way to search for it is out of reach."""
+    async def _search_possible(self) -> None:
+        """Hold the listings back while every search site is out of reach."""
         since = time.monotonic()
-        while (self._details_first(listing) and self._source_gate.suspended_for_now) or (
-            self._gates and all(g.suspended_for_now for g in self._gates)
-        ):
+        while self._gates and all(g.suspended_for_now for g in self._gates):
             await self._step_aside(self._gates, since)
             await asyncio.sleep(_POLL)
 
@@ -548,7 +560,9 @@ class ScanRun:
             or self._discovery_suspended is not None
             or self._source_gate.suspended is not None
             or len(away) < len(gates)
-            or any(s.issue is not Issue.BLOCKED or s.until is None for s in away)
+            or any(
+                s.issue not in (Issue.BLOCKED, Issue.RATE_LIMITED) or s.until is None for s in away
+            )
             or not self._others_ready()
         ):
             return
@@ -578,6 +592,13 @@ class ScanRun:
             if self._details_first(listing):
                 listing = await self._enricher.submit(listing)
             listing, result, searched = await self._find(item, listing, slot)
+        except PageFailed as exc:
+            if item.row in self._failed_once:
+                result = _error(item.listing.listing_id, str(exc))
+            else:  # the others go first, and it gets another try at the end
+                self._failed_once.add(item.row)
+                self._deferred, searched = True, False
+                result = _not_found(item.listing.listing_id, str(exc))
         except ProviderError as exc:
             result = _error(item.listing.listing_id, str(exc))
         except Suspend as exc:
@@ -660,14 +681,20 @@ class ScanRun:
                         raise
                     postpone(exc)
                     details = listing
+                except ProviderUnavailable as exc:
+                    if isinstance(exc, PageFailed) and item.row not in self._failed_once:
+                        raise
+                    details = listing  # it has to do without
                 if details != listing:
+                    before = set(self._matcher.queries(listing))
                     listing = details
                     if candidates:
                         result = await self._decide(listing, list(candidates.values()))
                     if not is_exact():
                         await search(self._by_code(listing, since, asked))
                     if is_open():
-                        await search(self._by_title(listing, since, asked))
+                        again = self._another_title(listing, before, asked, bool(candidates))
+                        await search(self._by_title(listing, since, asked, again))
         self._text_done += 1
 
         if is_open() and (requests := list(self._image_requests(listing, since))):
@@ -690,14 +717,34 @@ class ScanRun:
     def _by_code(self, listing: Listing, since: float, asked: set[str]) -> Iterator[_Request]:
         codes = [c for c in self._matcher.identifiers(listing) if c not in asked]
         asked.update(codes)
-        if codes:
+        # One code after another: with most products the first one is enough.
+        for code in codes:
             for gate in self._with(CAP_IDENTIFIER):
-                yield partial(self._by_codes, gate, codes, since)
+                yield partial(self._by_codes, gate, [code], since)
 
-    def _by_title(self, listing: Listing, since: float, asked: set[str]) -> Iterator[_Request]:
+    def _another_title(
+        self, listing: Listing, before: set[str], asked: set[str], found: bool
+    ) -> list[str]:
+        """What is worth asking after the listing's own page, at most one query.
+
+        The same words in another order or a few of them less bring the same products again. So
+        it takes a word that only the page has told, such as the brand or the part number. A
+        broader query is worth it only if nothing was ``found`` so far.
+        """
+        queries = [q for q in self._matcher.queries(listing) if q not in asked]
+        known = {word for query in before | asked for word in query.casefold().split()}
+        news = [q for q in queries if not known.issuperset(q.casefold().split())]
+        if news:
+            return [min(news, key=lambda q: len(q.split()))]
+        return [] if found else queries[-1:]
+
+    def _by_title(
+        self, listing: Listing, since: float, asked: set[str], queries: list[str] | None = None
+    ) -> Iterator[_Request]:
         engine = self._config.engine
         limit = engine.max_candidates
-        queries = self._matcher.queries(listing)[: engine.max_keyword_queries]
+        if queries is None:
+            queries = self._matcher.queries(listing)[: engine.max_keyword_queries]
         for query in [q for q in queries if q not in asked]:
             asked.add(query)
             for gate in self._with(CAP_KEYWORD):
@@ -824,11 +871,34 @@ class ScanRun:
             await self._flush()
 
     async def _publish_loop(self) -> None:
+        reported = -_REPORT_EVERY
         while True:
             started = time.monotonic()
-            self._publish(await self.progress())
+            self._publish(progress := await self.progress())
+            if started - reported >= _REPORT_EVERY:
+                reported = started
+                self._report(progress)
             # Counting takes longer in very large stores: never spend more than a tenth on it.
             await asyncio.sleep(max(_PUBLISH_EVERY, 10 * (time.monotonic() - started)))
+
+    def _report(self, p: ScanProgress) -> None:
+        """A line for the log, from which the course of a scan can be told afterwards."""
+        pages = ", ".join(f"{g.name} {g.provider.usage().requests}" for g in self._all_gates)
+        log.info(
+            "Scan %d: %s, %d of %d products done, %d matches, %d to review, %d errors, %d put back;"
+            " %d in work, %d went on to pictures; requests: %s",
+            p.scan_id,
+            p.state,
+            p.scanned,
+            p.discovered,
+            p.matches,
+            p.review,
+            p.errors,
+            p.unsearched,
+            len(self._active),
+            self._to_pictures,
+            pages,
+        )
 
     async def progress(self) -> ScanProgress:
         counts = await self._in(self._reader, self._store.counts, [self.scan_id])

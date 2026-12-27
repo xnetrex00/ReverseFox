@@ -56,7 +56,8 @@ def scan_notices(
         stopped = progress.state.is_resumable
         actions = []
         # One blocked website does not stop the others, so a scan can be blocked and running.
-        waits = progress.state is ScanState.WAITING or progress.issue is Issue.BLOCKED
+        away = progress.issue in (Issue.BLOCKED, Issue.RATE_LIMITED)
+        waits = progress.state is ScanState.WAITING or away
         paused = progress.state is ScanState.PAUSED  # the main button says "Resume Scan" then
         if progress.issue is Issue.BLOCKED and progress.resumes_at is not None and not stopped:
             actions.append(Action.BROWSER)
@@ -64,7 +65,7 @@ def scan_notices(
             actions.append(Action.RESUME)
         text = progress.message or ISSUE_TEXT.get(progress.issue, ISSUE_TEXT[Issue.UNKNOWN])
         if progress.resumes_at is not None and not stopped:
-            goes_on = progress.issue is Issue.BLOCKED and progress.state is ScanState.RUNNING
+            goes_on = away and progress.state is ScanState.RUNNING
             meanwhile = " Everything else continues meanwhile." if goes_on else ""
             text = f"{text.rstrip('. ')}.{meanwhile} The next try is {moment(progress.resumes_at)}."
         result.append(

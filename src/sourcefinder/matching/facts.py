@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from ..models import Candidate, Listing
+from ..models import VERSIONS, Candidate, Listing
 from . import codes, vocab
 from .text import UNIT_WORDS, Dims, Facts, content_tokens, fold, normalize_size, parse
 
@@ -56,6 +56,7 @@ class Product:
     soft_measures: dict[str, frozenset[float]] = field(default_factory=dict)  # from attributes
     soft_dims: tuple[Dims, ...] = ()
     cut: bool = False  # the title ends in "..."
+    versions: tuple[str, ...] | None = None  # what the buyer can choose; None if there is no choice
 
 
 #: Sources whose ``gtins`` hold the code that was searched for, not codes from the product data.
@@ -132,7 +133,14 @@ def describe(item: Listing | Candidate) -> Product:
         soft_measures={k: frozenset(v) for k, v in soft.items()},
         soft_dims=tuple(soft_dims),
         cut=cut,
+        versions=_versions(attributes.get(fold(VERSIONS))),
     )
+
+
+def _versions(text: str | None) -> tuple[str, ...] | None:
+    if not text:
+        return None
+    return tuple(c for part in text.split(",") if (c := fold(part)) and c != "ja")
 
 
 def _counts(
@@ -159,6 +167,8 @@ def _colors(
         folded = fold(text)
         found = parse(text).colors
         options = len(re.split(r"\s?[,;/|]\s?", folded)) >= 3
+        if found == {"multicolor"} and title.colors:
+            found = title.colors  # sellers also use it for "several colours available"
         if found:
             return found, "", options
         return frozenset(), re.sub(r"[^a-z ]", " ", folded).strip(), options

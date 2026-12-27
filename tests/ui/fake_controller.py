@@ -653,5 +653,6 @@ def fake_services(**changes: object) -> Services:
         "search_links": links,
         "copied_asin": asin_from_url,
         "self_test": fake_self_test,
+        "save_log": lambda config: Path("log.zip"),
     }
     return Services(**{**values, **changes})  # type: ignore[arg-type]

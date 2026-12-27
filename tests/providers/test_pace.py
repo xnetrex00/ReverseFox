@@ -50,3 +50,18 @@ def test_the_next_start_remembers_a_block(tmp_path):
     for site in ("Amazon", "eBay", "Google"):
         PaceFile(path).restore(site, new := Pace(1.0, 1.0))
         assert new.seconds == 1.0
+
+
+def test_a_first_sign_of_trouble_slows_down_for_a_while():
+    pace = Pace(3.0, 3.0)
+    pace.strained()
+    assert pace.seconds == 4.5
+    for _ in range(20):
+        pace.went_well()
+    assert pace.seconds == 4.5
+    for _ in range(100):
+        pace.went_well()
+    assert pace.seconds < 3.2
+    for _ in range(3):
+        pace.strained()
+    assert 9.0 < pace.seconds < 12.0  # far from a standstill

@@ -45,8 +45,12 @@ _FIELDS = {
 _GTIN_NAMES = ("ean", "gtin", "upc", "isbn-13", "globale handelsidentifikationsnummer")
 
 
-def read_results(html: str, source: str, *, adverts_too: bool = True) -> list[Candidate]:
-    """Products of a result page in Amazon's order, advertisements last or not at all."""
+def read_results(html: str, source: str, *, for_code: bool = False) -> list[Candidate]:
+    """Products of a result page in Amazon's order, advertisements last.
+
+    If nothing contains all the words, Amazon shows products for some of them. They spare a second
+    search. ``for_code``: such products and advertisements say nothing about a code, so without.
+    """
     root = parse(html).root
     organic: dict[str, Candidate] = {}
     adverts: dict[str, Candidate] = {}
@@ -67,15 +71,14 @@ def read_results(html: str, source: str, *, adverts_too: bool = True) -> list[Ca
             source=source,
         )
         (adverts if advert else organic).setdefault(asin, candidate)
-    if not cards or _NOTHING.search(_messages(root)):
-        # Below "no results" Amazon shows products for a different, shorter search.
-        if cards or _NOTHING.search(root.text()):
+    if not cards:
+        if _NOTHING.search(root.text()):
             return []
         raise InvalidResponse(
             "Amazon's result page could not be read. Amazon may have changed its pages."
         )
-    if not adverts_too:
-        return list(organic.values())
+    if for_code:
+        return [] if _NOTHING.search(_messages(root)) else list(organic.values())
     return [*organic.values(), *(c for a, c in adverts.items() if a not in organic)]
 
 
@@ -182,18 +185,17 @@ class AmazonSearchProvider:
         self._base = base
         self._requests = 0
 
-    async def _search(self, query: str, *, adverts_too: bool = True) -> list[Candidate]:
+    async def _search(self, query: str, *, for_code: bool = False) -> list[Candidate]:
         self._requests += 1
         url = f"{self._base}/s?{urlencode({'k': query})}"
         page = await self._pages.load(AMAZON, url, _READY)
-        return read_results(page.html, self.name, adverts_too=adverts_too)
+        return read_results(page.html, self.name, for_code=for_code)
 
     async def by_identifiers(self, codes: Sequence[str]) -> list[Candidate]:
         """Products Amazon returns for a code. The code is not confirmed by the product itself."""
         found: list[Candidate] = []
         for code in codes:
-            # An advertisement says nothing about the code.
-            results = await self._search(code.lstrip("0").zfill(12), adverts_too=False)
+            results = await self._search(code.lstrip("0").zfill(12), for_code=True)
             if len(results) <= MAX_PER_CODE:
                 found += [replace(c, gtins=(code,)) for c in results]
         return found

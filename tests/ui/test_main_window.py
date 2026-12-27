@@ -504,3 +504,24 @@ def test_failing_controller_is_reported_and_the_window_recovers(harness: Harness
     assert window.model.rowCount() == 50
     row = window.model.row_at(0)
     assert row is not None and isinstance(row.status, MatchStatus)
+
+
+def test_only_browsers_that_are_there_can_be_chosen(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "sourcefinder.ui.settings_dialog.installed", lambda: {"edge": Path("e"), "brave": Path("b")}
+    )
+    dialog = SettingsDialog(AppConfig())
+    box = dialog.browser
+    assert [box.itemText(i) for i in range(box.count())] == ["Automatic", "Microsoft Edge", "Brave"]
+    assert dialog.collect().browser == AppConfig().browser
+    box.setCurrentIndex(2)
+    config = dialog.collect()
+    assert config.browser.program == "brave"
+
+    # Uninstalled since then: the choice stays visible until the user changes it.
+    monkeypatch.setattr("sourcefinder.ui.settings_dialog.installed", dict)
+    dialog = SettingsDialog(config)
+    assert dialog.browser.currentText() == "Brave (not found)"
+    assert dialog.collect() == config

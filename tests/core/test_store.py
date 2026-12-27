@@ -2,6 +2,7 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -24,7 +25,7 @@ from sourcefinder.models import (
     Verdict,
 )
 
-A, B, C = "B08N5WRWNW", "B07PGL2ZSL", "B09B8V1LZ3"
+A, B, C, D = "B08N5WRWNW", "B07PGL2ZSL", "B09B8V1LZ3", "B0BDJ7RQ2X"
 PAGE = Partition("all")
 
 
@@ -163,6 +164,28 @@ def test_approve_reject_and_undo(store: Store) -> None:
     store.clear_decision(two)
     assert store.link_asins(None) == [C]
     assert store.results(ResultQuery(), 0, 10)[0].decision is Decision.NONE
+
+
+def test_settle_all_reviews_and_undo(store: Store) -> None:
+    scan_id = new_scan(store, *(listing(n) for n in range(1, 5)))
+    exact, unsure = match(1, C), [match(2, A, MatchStatus.REVIEW), match(3, B, MatchStatus.REVIEW)]
+    finish(store, scan_id, exact, *unsure)
+    before = time.time()
+    finish(store, scan_id, match(4, D, MatchStatus.REVIEW))  # came in while the user was asked
+    review = ResultQuery(view=ResultView.REVIEW)
+
+    count, key = store.decide_all([scan_id], Decision.REJECTED, before)
+    assert (count, store.link_asins(None), store.result_count(review)) == (2, [C], 1)
+    assert store.undo_all(key) == 2
+    assert store.result_count(review) == 3
+
+    count, key = store.decide_all([scan_id], Decision.APPROVED, before)
+    assert (count, store.link_asins(None)) == (2, [C, A, B])
+    store.decide("v1|2|0", A, Decision.REJECTED)  # looked at this one afterwards
+    assert store.undo_all(key) == 1
+    assert store.link_asins(None) == [C]
+    assert store.results(ResultQuery(), 1, 1)[0].decision is Decision.REJECTED
+    assert store.decide_all([], Decision.APPROVED, before)[0] == 0
 
 
 def test_only_known_candidates_can_be_approved(store: Store) -> None:

@@ -36,15 +36,22 @@ again, not as "Not Found".
 ## Rules the browser follows
 
 `providers/browser.py` controls the installed Microsoft Edge, or Google Chrome if there is no Edge.
+Settings can name one of Edge, Chrome and Brave instead. If it is missing, the scan pauses and says so.
 
 - It never signs in and uses a profile of its own, not the user's.
 - Pages of a site start one after another in two or three tabs. The pause between two starts adapts to the site
-  (`providers/pace.py`): it begins at 2 s on eBay, 2.5 s on Amazon and 8 s on Google, and gets shorter while the site
-  answers, down to 1 s, 1 s and 5 s (Settings). After a block it is much longer, stays so for 100 pages, and
-  the pause that led to the block is remembered for three days.
-- At a CAPTCHA, a block page or HTTP 403, 429 or 503 it stops asking that site. The window comes to the
-  front, the app says what happened, and the engine tries again after 30 minutes, then after longer waits.
-  Work that does not need the site goes on. Check pages that let the browser through by themselves get 8 s.
+  (`providers/pace.py`): it begins at 5 s on eBay and Amazon and 12 s on Google, and gets shorter while the site
+  answers, down to 3 s, 3 s and 10 s (Settings; shorter ones led to many blocks). After a block it is much longer, stays
+  so for 100 pages, and the pause that led to the block is remembered for three days. A first sign of trouble (an error
+  page, a page that does not load, a check that passes by itself) makes it half as long again for 20 pages.
+- **A question, such as a CAPTCHA**: it stops asking that site. The window comes to the front, the app says what
+  happened, and the engine tries one page after 5 minutes, then after 10, 20 and so on, up to 6 hours. Work that does not
+  need the site goes on. Check pages that let the browser through by themselves get 8 s.
+- **A refusal** (HTTP 403 or 429): one minute of rest, or as long as the site says. At the second one in a row
+  10 minutes, then 20 and so on.
+- **An error page** (HTTP 500 and above, or a page that says so): a few seconds of rest, then the page is tried again,
+  three times at most. The other products go on meanwhile, and the failed one gets one more round at the end. After four
+  in a row, on different pages, the whole site rests for 5 minutes, then 10 and so on.
 - When the user has answered the question in the window, the scan goes on by itself. To notice that, the app looks
   only at the page that is open and sends nothing to the site.
 - It does not get around blocks: no solving of CAPTCHAs, no proxies, no hiding that it is automated.
@@ -66,8 +73,8 @@ under these terms.
 ## Limits
 
 - **Speed.** The slowest site sets the pace. A product takes one or two pages on Amazon, so the shortest pauses allow
-  at most 1,800 to 3,600 products per hour in Text First, fewer if more than about a quarter of them need Google Lens,
-  and 720 in Image Search. These are calculated ceilings, not measurements. A block slows a scan down a lot.
+  at most 600 to 1,200 products per hour in Text First, fewer if more than about a quarter of them need Google Lens,
+  and 360 in Image Search. These are calculated ceilings, not measurements. A block slows a scan down a lot.
 - **Large shops.** eBay shows at most 10,000 results per search. Larger shops are read in price slices. A slice
   that is still too large, or for which eBay reports more products than it shows, is marked as incomplete.
 - **Auctions** are left out, only "Sofort-Kaufen" is read.

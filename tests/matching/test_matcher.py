@@ -99,10 +99,22 @@ def test_same_picture_with_a_different_title_is_not_exact():
     assert result.status is not MatchStatus.EXACT
 
 
-def test_two_equally_good_products_need_a_review():
+def test_of_several_pages_for_one_product_the_first_is_taken():
     result = match(Pictures(ours=RED, theirs=RED), listing(), candidate(), candidate("B000000002"))
-    assert result.status is MatchStatus.REVIEW
+    assert (result.status, result.candidate.asin) == (MatchStatus.EXACT, "B000000001")
     assert len(result.alternatives) == 1
+
+
+def test_two_versions_that_fit_equally_well_need_a_review():
+    """The listing does not mention the diameter, but Amazon's pages show that there are two."""
+    small, large = f"{TITLE} 30 cm", f"{TITLE} 50 cm"
+    pictures = Pictures(ours=RED, theirs=RED)
+    result = match(pictures, listing(), candidate(title=small))
+    assert result.status is MatchStatus.EXACT
+    result = match(
+        pictures, listing(), candidate(title=small), candidate("B000000002", title=large)
+    )
+    assert result.status is MatchStatus.REVIEW
 
 
 def test_pictures_are_downloaded_once():

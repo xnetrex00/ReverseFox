@@ -77,7 +77,9 @@ def test_amazon_results():
     assert drill.image_urls == ("https://m.media-amazon.com/images/I/71abc.jpg",)
     assert shirt.title == "Jack & Jones Herren T-Shirt Rundhals Schwarz L"
     assert (advert.asin, advert.title) == ("B0ADVERT01", "Fremder Schrauber 18V")
-    assert amazon.read_results(html.AMAZON_NOTHING, "x") == []
+    assert amazon.read_results(html.AMAZON_NOTHING, "x", for_code=True) == []
+    empty = '<div class="s-no-outline"><span>Keine Ergebnisse für</span> x</div>'
+    assert amazon.read_results(empty, "x") == []
     with pytest.raises(InvalidResponse):
         amazon.read_results("<html><body>Neues Layout</body></html>", "x")
 

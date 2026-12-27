@@ -8,6 +8,7 @@ import hashlib
 import io
 import ipaddress
 import logging
+import re
 import socket
 import warnings
 from collections.abc import Sequence
@@ -53,6 +54,12 @@ class HttpImageFetcher:
         self._slots = asyncio.Semaphore(concurrency)
 
     async def fetch(self, url: str) -> bytes | None:
+        smaller = _smaller(url)
+        if smaller != url and (data := await self._get(smaller)) is not None:
+            return data
+        return await self._get(url)
+
+    async def _get(self, url: str) -> bytes | None:
         async with self._slots:
             try:
                 for _ in range(4):
@@ -87,6 +94,16 @@ class HttpImageFetcher:
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+
+_EBAY_SIZE = re.compile(r"(?<=^https://i\.ebayimg\.com/)(.+)/s-l1600(\.\w+)$")
+_AMAZON_FULL = re.compile(r"^(https://m\.media-amazon\.com/images/I/[\w+%-]+)(\.\w+)$")
+
+
+def _smaller(url: str) -> str:
+    """The same picture at 640 px. That is more than the comparison uses, and a fraction of the size."""
+    url = _EBAY_SIZE.sub(r"\1/s-l640\2", url)
+    return _AMAZON_FULL.sub(r"\1._SL640_\2", url)
 
 
 def _host(url: str) -> str:
@@ -381,13 +398,18 @@ def aligned_picture(a: Picture, b: Picture) -> Likeness | None:
     if inliers.sum() < 16 or inliers.mean() < 0.4:
         return None
     # A shared logo also yields keypoints. The agreement has to cover most of both products.
-    if _spread(src[inliers], points_a) < 0.45 or _spread(dst[inliers], points_b) < 0.45:
+    shared = min(_spread(src[inliers], points_a), _spread(dst[inliers], points_b))
+    if shared < 0.45:
         return None
     colors_a, colors_b = _colors_at(a.work, src[inliers]), _colors_at(b.work, dst[inliers])
     shift = float(np.median(np.linalg.norm(colors_a[:, 1:] - colors_b[:, 1:], axis=1)))
     if shift > _CHROMA_LIMIT:
         return Likeness.RECOLORED
-    return Likeness.EDITED if _differs_locally(a.work, b.work, matrix) else Likeness.SAME
+    # If one of them shows much more than the other, that may be a second item. Small copies have
+    # fewer keypoints of their own, and do not count as proof anyway.
+    more = shared < 0.7 and a.legible and b.legible
+    changed = more or _differs_locally(a.work, b.work, matrix)
+    return Likeness.EDITED if changed else Likeness.SAME
 
 
 def _spread(points: np.ndarray, everything: np.ndarray) -> float:

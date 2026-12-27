@@ -14,7 +14,7 @@ from ..config import AppConfig, MatchingConfig
 from ..interfaces import ImageFetcher
 from ..models import Candidate, Evidence, Listing, MatchJob, MatchResult, MatchStatus, Verdict
 from . import score
-from .compare import Level
+from .compare import Level, compare
 from .embedding import Embedder, create_embedder
 from .facts import Product, describe
 from .images import HttpImageFetcher, Likeness, Picture, judge, load_picture
@@ -36,7 +36,7 @@ Prepared = Mapping[str, Picture | None]
 class ProductMatcher:
     """Implements ``interfaces.Matcher``."""
 
-    version = "2"
+    version = "3"
 
     def __init__(
         self,
@@ -59,6 +59,7 @@ class ProductMatcher:
         self._pictures: OrderedDict[str, Picture | None] = OrderedDict()
         self._loading: dict[str, asyncio.Task[Picture | None]] = {}
         self._lock = Lock()
+        self._deciding = Lock()
 
     # ------------------------------------------------------------------- cheap steps
 
@@ -69,7 +70,9 @@ class ProductMatcher:
         return build_queries(listing)
 
     def _assess_all(self, listing: Product, candidates: Sequence[Candidate]) -> list[Assessment]:
-        unique = {c.asin: c for c in reversed(candidates)}
+        unique: dict[str, Candidate] = {}
+        for c in candidates:  # best first, which decides between equally good ones
+            unique.setdefault(c.asin, c)
         products = {asin: describe(c) for asin, c in unique.items()}
         hits = {
             asin for asin, p in products.items() if p.gtins_from_search and p.gtins & listing.gtins
@@ -166,6 +169,10 @@ class ProductMatcher:
     # ------------------------------------------------------------------- decision
 
     def match_batch(self, jobs: Sequence[MatchJob]) -> list[MatchResult]:
+        with self._deciding:  # a scan and the check of stored results share the matcher
+            return self._match_batch(jobs)
+
+    def _match_batch(self, jobs: Sequence[MatchJob]) -> list[MatchResult]:
         work: list[tuple[MatchJob, Product, list[Assessment]] | MatchResult] = []
         for job in jobs:
             try:
@@ -282,9 +289,10 @@ class ProductMatcher:
 
     def close(self) -> None:
         """Release models and pictures. The engine closes a fetcher that it passed in."""
-        self._pictures.clear()
-        self._embedder = None
-        self._embedder_ready = False
+        with self._deciding, self._lock:
+            self._pictures.clear()
+            self._embedder = None
+            self._embedder_ready = False
 
     async def aclose(self) -> None:
         if self._own_fetcher and self._fetcher is not None:
@@ -306,14 +314,33 @@ def _plausible(a: Assessment) -> bool:
 
 
 def _rival(best: Assessment, others: Sequence[Assessment], threshold: float) -> Assessment | None:
-    """Another product that qualifies as well. A shared GTIN means it is only a duplicate page."""
+    """Another version of the product that qualifies as well.
+
+    Amazon often has several pages for one product. If nothing tells them apart, the best one will do.
+    """
     for other in others:
         if other.way is None or other.confidence < threshold:
             continue
         if best.way == "gtin" or _WAY_RANK[best.way or "image"] > _WAY_RANK[other.way]:
             continue
-        return other
+        if _are_versions(best, other):
+            return other
     return None
+
+
+#: Open between two Amazon pages, these do not make them different versions.
+_SAME_VERSION = {"brand", "model_differs", "model_partial", "material", "part", "versions"}
+
+
+def _are_versions(a: Assessment, b: Assessment) -> bool:
+    ignored = set(_SAME_VERSION)
+    if a.image and b.image and a.image.main and b.image.main:
+        ignored.add("color")
+    return any(
+        c.level is Level.HARD
+        or (c.level is Level.BLOCK and not c.minor and c.kind not in ignored)
+        for c in compare(a.product, b.product)
+    )
 
 
 def _closest(a: Assessment) -> Evidence:

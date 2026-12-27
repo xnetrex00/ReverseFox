@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import zipfile
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -10,8 +12,8 @@ import pytest
 from PySide6.QtWidgets import QApplication, QFileDialog
 from ui_harness import Harness, wait_until
 
-from sourcefinder.app import create_controller
-from sourcefinder.config import AppConfig
+from sourcefinder.app import create_controller, setup_logging
+from sourcefinder.config import AppConfig, QueueConfig, data_dir
 from sourcefinder.interfaces import Blocked
 from sourcefinder.models import (
     Candidate,
@@ -22,6 +24,7 @@ from sourcefinder.models import (
     ScanState,
 )
 from sourcefinder.providers.demo import DemoCandidateProvider
+from sourcefinder.support import DATABASE
 from sourcefinder.ui.main_window import MainWindow
 from sourcefinder.ui.real_services import create_services
 from sourcefinder.ui.text import status_label
@@ -127,3 +130,84 @@ def test_demo_scan_from_start_to_export(
     finally:
         window.close()
         window.deleteLater()
+
+
+def test_approve_all_and_undo(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SOURCEFINDER_DATA_DIR", str(tmp_path))
+    controller = create_controller(AppConfig(), database=tmp_path / "test.db")
+    window = MainWindow(
+        controller, AppConfig(), create_services(), store_config=lambda _config: None
+    )
+    asked: list[tuple[Decision, int]] = []
+    answer = [False, True]
+
+    def confirm(decision: Decision, count: int) -> bool:
+        asked.append((decision, count))
+        return answer.pop(0)
+
+    window._confirm_all = confirm  # type: ignore[method-assign]
+    try:
+        window.show()
+        window._start(["demo:100"], demo=True)
+        wait_until(lambda: window.state_label.text().startswith("Scan complete"), 60_000)
+        Harness.settle(window)
+        assert not window.approve_all_button.isVisible()
+        scan_id = window._scans[0].scan_id
+        links, review = len(controller.links([scan_id])), window.tabs[ResultView.REVIEW]._count
+        assert review > 0
+        window.show_view(ResultView.REVIEW)
+        wait_until(lambda: window.approve_all_button.isVisible())
+        assert not window.undo_all_button.isVisible()
+
+        window.approve_all_button.click()
+        wait_until(lambda: len(asked) == 1)
+        Harness.settle(window)
+        assert len(controller.links([scan_id])) == links  # Cancel changes nothing
+        window.approve_all_button.click()
+        wait_until(lambda: window.tabs[ResultView.REVIEW]._count == 0)
+        assert asked == [(Decision.APPROVED, review)] * 2
+        assert len(controller.links([scan_id])) > links
+        wait_until(lambda: window.undo_all_button.isVisible())
+        assert not window.approve_all_button.isVisible()
+
+        window.undo_all_button.click()
+        wait_until(lambda: window.tabs[ResultView.REVIEW]._count == review)
+        assert len(controller.links([scan_id])) == links
+    finally:
+        window.close()
+        window.deleteLater()
+
+
+def test_the_log_is_saved_as_one_file(
+    app: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SOURCEFINDER_DATA_DIR", str(tmp_path / "Käufer"))
+    opened: list[str] = []
+    monkeypatch.setattr(
+        "sourcefinder.ui.main_window.QDesktopServices.openUrl",
+        lambda url: opened.append(url.toLocalFile()),
+    )
+    config = AppConfig(queue=QueueConfig(folder="C:/Users/Somebody"))
+    setup_logging()
+    controller = create_controller(config, database=data_dir() / DATABASE)
+    window = MainWindow(controller, config, create_services(), store_config=lambda _config: None)
+    try:
+        window.show()
+        window._start(["demo:30"], demo=True)
+        wait_until(lambda: window.state_label.text().startswith("Scan complete"), 60_000)
+        window.log_action.trigger()
+        wait_until(lambda: bool(opened))
+        [path] = Path(opened[0]).glob("*.zip")
+        with zipfile.ZipFile(path) as archive:
+            assert archive.namelist() == ["summary.txt", "sourcefinder.log"]
+            summary = archive.read("summary.txt").decode()
+            log = archive.read("sourcefinder.log").decode()
+        assert "30 products" in summary and "exact, decision none: " in summary
+        assert "requests to " in summary and "Somebody" not in summary
+        assert "Scan 1: running, 0 of" in log
+    finally:
+        window.close()
+        window.deleteLater()
+        logging.basicConfig(handlers=[logging.NullHandler()], force=True)

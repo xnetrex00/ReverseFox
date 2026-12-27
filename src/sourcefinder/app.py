@@ -16,10 +16,9 @@ from .db import Store
 from .engine import Components, Controller
 from .interfaces import Matcher
 from .models import Source
+from .support import DATABASE
 
 log = logging.getLogger(__name__)
-
-DATABASE = "sourcefinder.db"
 
 
 def create_controller(

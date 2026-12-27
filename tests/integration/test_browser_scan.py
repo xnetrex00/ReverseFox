@@ -262,8 +262,8 @@ def test_text_first(controller: Controller, sites: Sites, tmp_path: Path) -> Non
     controller.export(tmp_path / "links.csv")
     assert set((tmp_path / "links.csv").read_text("utf-8").split()) == expected_links()
     # Every title once. Page and code of the seven that have no exact match then. The picture of
-    # the two that are still open.
-    assert sites.loads == {"shop": 1, "item": 7, "Amazon": COUNT + 7, "Google": 2}
+    # the two that are still open. For them Amazon had nothing, so it got one broader search each.
+    assert sites.loads == {"shop": 1, "item": 7, "Amazon": COUNT + 7 + 2, "Google": 2}
 
 
 def test_image_search(controller: Controller, sites: Sites) -> None:
@@ -275,6 +275,37 @@ def test_image_search(controller: Controller, sites: Sites) -> None:
     uncertain = end.review
     assert found <= expected_links()
     assert len(found) + uncertain == len(ON_AMAZON)
+
+
+def test_error_pages_do_not_stop_a_scan(
+    controller: Controller,
+    sites: Sites,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Every sixth page of Amazon and eBay fails, the shop's list first of all."""
+    monkeypatch.setattr("sourcefinder.providers.browser._REST_AFTER_ERROR", 0.05)
+    monkeypatch.setattr("sourcefinder.engine.gate._MAX_BACKOFF", 0.05)
+    answer, asked = sites.answer, Counter[str]()
+
+    def sometimes(address: str) -> tuple[int, str]:
+        site = (
+            "Amazon" if address.startswith("/s?") else "Google" if "upload" in address else "eBay"
+        )
+        asked[site] += 1
+        if site != "Google" and asked[site] % 6 == 1:
+            return 503, "<h1>Tut uns leid! Ein Fehler ist aufgetreten.</h1>"
+        return answer(address)
+
+    monkeypatch.setattr(sites, "answer", sometimes)
+    seen: list[ScanState] = []
+    caplog.set_level("INFO")
+    controller.start(["nordwick_shop"])
+    end = wait(controller, lambda p: bool(seen.append(p.state)) or finished(p))
+    assert (end.scanned, end.errors, end.unsearched) == (COUNT, 0, 0)
+    assert set(controller.links()) == expected_links()
+    assert ScanState.WAITING not in seen
+    assert "Amazon: error page instead of a list (HTTP 503" in caplog.text
 
 
 def test_captcha_in_the_middle(controller: Controller, sites: Sites) -> None:
@@ -332,7 +363,7 @@ def test_two_stores_overnight(
         ids = controller.start(["nordwick_shop", "second_shop"])
         wait(controller, lambda p: p.state is ScanState.WAITING and p.scanned == 20)
         assert sites.loads.pop("Google") <= 2  # one page in each tab
-        assert sites.loads == {"shop": 2, "item": 2 * 7, "Amazon": 2 * (COUNT + 7)}
+        assert sites.loads == {"shop": 2, "item": 2 * 7, "Amazon": 2 * (COUNT + 7 + 2)}
         assert len(started) >= 2
 
         sites.block = lambda site: False

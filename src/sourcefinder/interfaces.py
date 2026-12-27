@@ -11,6 +11,7 @@ from .config import AppConfig
 from .models import (
     Candidate,
     DataPolicy,
+    Decision,
     ExportFormat,
     ExportReport,
     Listing,
@@ -56,7 +57,15 @@ class QuotaExceeded(ProviderError):
 
 
 class ProviderUnavailable(ProviderError):
-    """Network failure, timeout or 5xx. The engine retries with backoff."""
+    """Network failure or timeout. The engine retries with backoff."""
+
+
+class PageFailed(ProviderUnavailable):
+    """The site answers, but with an error page.
+
+    That may be because of this one request: after a few tries the engine goes on with the next
+    one, while a dead line would hold back all of them.
+    """
 
 
 class Blocked(ProviderError):
@@ -65,7 +74,7 @@ class Blocked(ProviderError):
     The engine leaves the provider alone for ``retry_after`` seconds, longer each time it
     happens again, and carries on with work that does not need it. ``answered`` tells whether
     the user has dealt with the site's question meanwhile, without asking the site: then the wait
-    is over.
+    is over. ``asks`` is False if there is no question, so the user can do nothing but wait.
     """
 
     def __init__(
@@ -74,10 +83,12 @@ class Blocked(ProviderError):
         message: str = "",
         retry_after: float = 1800,
         answered: Callable[[], Awaitable[bool]] | None = None,
+        asks: bool = True,
     ) -> None:
         super().__init__(message or f"{site} asks for a CAPTCHA or refuses access.")
         self.site = site
         self.retry_after = retry_after
+        self.asks = asks
         self.answered = answered
 
 
@@ -308,6 +319,19 @@ class ScanController(Protocol):
 
     def clear_decision(self, listing_id: str) -> None:
         """Undo approve, reject, assign and skip."""
+        ...
+
+    def decide_all(
+        self, scan_ids: Sequence[int] | None, decision: Decision, before: float
+    ) -> tuple[int, float]:
+        """Approve or skip every result in REVIEW that was there at ``before`` (``time.time``).
+
+        Returns how many, and the key that ``undo_all`` needs.
+        """
+        ...
+
+    def undo_all(self, key: float) -> int:
+        """Undo one ``decide_all``. Later decisions on single results stay."""
         ...
 
     def remove(self, scan_id: int) -> None:

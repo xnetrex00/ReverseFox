@@ -2,7 +2,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
-from sourcefinder.config import AppConfig, load_config, save_config
+from sourcefinder.config import AppConfig, BrowserConfig, load_config, save_config
 
 
 def test_round_trip(tmp_path: Path) -> None:
@@ -34,3 +34,19 @@ def test_unknown_and_mistyped_values_are_ignored(tmp_path: Path) -> None:
     assert config.engine.max_attempts == AppConfig().engine.max_attempts
     assert config.engine.max_candidates == 5
     assert config.matching.exact_threshold == 95.0
+
+
+def test_old_default_pauses_make_way_for_the_new_ones(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+
+    def loaded(**browser: object) -> BrowserConfig:
+        path.write_text(json.dumps({"browser": browser, "export_header": True}), "utf-8")
+        config = load_config(path)
+        assert config.export_header
+        return config.browser
+
+    old = {"ebay_pause": 1.0, "amazon_pause": 1.0, "google_pause": 5.0}
+    assert loaded(**old) == BrowserConfig()
+    # What the user has chosen stays, before and after the update.
+    assert loaded(**{**old, "amazon_pause": 2.0}).ebay_pause == 1.0
+    assert loaded(**old, program="brave").google_pause == 5.0

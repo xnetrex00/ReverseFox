@@ -23,12 +23,14 @@ _MAX_REJECTED = 30.0
 _MAX_CONTRADICTION = 75.0
 _SEEN = 60.0  # what an image search found and nothing contradicts deserves a look
 
-# Open questions that each way to an exact match settles by itself.
+# Open questions that each way to an exact match settles by itself. Minor ones (see ``Check.minor``) are
+# settled by every way but the last two. A pack count that only one side states is settled by none.
 _SETTLED_BY_GTIN = {
     "measure",
     "dimensions",
     "size",
     "color",
+    "color_differs",
     "variant",
     "material",
     "flavor",
@@ -40,6 +42,7 @@ _SETTLED_BY_GTIN = {
     "bundle",
     "target",
     "part",
+    "versions",
 }
 # Weaker: Amazon's search returned only this product for the EAN.
 _SETTLED_BY_SEARCH = {
@@ -47,12 +50,22 @@ _SETTLED_BY_SEARCH = {
     "dimensions",
     "size",
     "color",
+    "color_differs",
     "variant",
+    "material",
+    "flavor",
     "number",
+    "edition",
+    "model_partial",
     "bundle",
     "thin",
+    "versions",
 }
-_SETTLED_BY_MPN = {"number", "model_partial", "bundle"}
+_SETTLED_BY_MPN = {"number", "model_partial", "bundle", "versions"}
+_SETTLED_BY_MODEL = {"thin", "versions"}
+# The same photo shows the same product. It does not show which size, length or pack count is sold.
+_SETTLED_BY_PICTURE = {"thin", "bundle"}
+_SETTLED_BY_MAIN_PICTURE = _SETTLED_BY_PICTURE | {"color", "material", "flavor", "model_partial"}
 
 
 @dataclass
@@ -165,10 +178,12 @@ def decide(a: Assessment) -> None:
         1.5,
         sum(c.weight for c in a.checks if c.verdict is Verdict.SUPPORT and c.kind not in _IDENTITY),
     )
+    if a.only_hit and "gtin_search" in a.kinds:
+        log_odds += 1.5
     if a.image:
         log_odds += {
-            Likeness.SAME: 3.0 if a.image.strong else 1.5,
-            Likeness.EDITED: 1.0,
+            Likeness.SAME: (5.0 if a.image.main else 4.0) if a.image.strong else 1.5,
+            Likeness.EDITED: 2.0,
             Likeness.RECOLORED: -2.0,
             Likeness.SIMILAR: 1.0,
             Likeness.UNCLEAR: 0.0,
@@ -209,70 +224,61 @@ _IDENTITY = {"gtin", "gtin_search", "mpn", "model", "model_weak", "brand", "titl
 
 
 def _way(a: Assessment) -> tuple[str | None, list[Check]]:
+    """The way that leads to an exact match, or None and what is still open."""
     blocks = [c for c in a.checks if c.level is Level.BLOCK]
     if a.rejected or a.contradictory:
         return None, blocks
-    kinds = a.kinds
-    same_image = a.image is not None and a.image.likeness is Likeness.SAME and a.image.strong
-    image_objects = a.image is not None and a.image.likeness in (
-        Likeness.DIFFERENT,
-        Likeness.RECOLORED,
-    )
-    if image_objects:
-        assert a.image is not None
+    kinds, title = a.kinds, a.title_score
+    likeness = a.image.likeness if a.image else None
+    same_image = a.image is not None and likeness is Likeness.SAME and a.image.strong
+    main_image = a.image is not None and same_image and a.image.main
+    if a.image and likeness in (Likeness.DIFFERENT, Likeness.RECOLORED):
         blocks.append(Check("image", "Pictures", a.image.detail, level=Level.BLOCK))
+    colour = {"color"} if main_image else set()
 
-    def left(settled: set[str]) -> list[Check]:
-        return [c for c in blocks if c.kind not in settled]
+    def left(settled: set[str], *, minor: bool = True) -> list[Check]:
+        return [c for c in blocks if c.kind not in settled and not (minor and c.minor)]
 
+    brand = "brand" in kinds
     # Sellers copy wrong EANs, so the code needs a second witness.
-    witness = (
-        a.title_score >= 0.45
-        or kinds & {"mpn", "model"}
-        or same_image
-        or ("brand" in kinds and a.title_score >= 0.25)
-    )
+    witness = title >= 0.45 or kinds & {"mpn", "model"} or same_image or (brand and title >= 0.25)
     if "gtin" in kinds and witness and not left(_SETTLED_BY_GTIN | {"thin", "cut"}):
         return "gtin", []
-    colour = (
-        {"color"} if same_image and a.image and a.image.main else set()
-    )  # the picture shows the colour
-    if (
-        "gtin_search" in kinds
-        and a.only_hit
-        and "brand" in kinds
-        and a.title_score >= 0.5
-        and not left(_SETTLED_BY_SEARCH)
-    ):
-        return "search", []
-    if (
-        "mpn" in kinds
-        and "brand" in kinds
-        and a.title_score >= 0.4
-        and not left(_SETTLED_BY_MPN | colour)
-    ):
+    if "gtin_search" in kinds and a.only_hit:
+        witness = title >= (0.3 if same_image else 0.5 if brand else 0.6)
+        if witness and not left(_SETTLED_BY_SEARCH):
+            return "search", []
+    if "mpn" in kinds and brand and title >= 0.4 and not left(_SETTLED_BY_MPN | colour):
         return "mpn", []
-    if (
-        "model" in kinds
-        and "brand" in kinds
-        and a.title_score >= 0.6
-        and not left(colour | {"thin"})
-    ):
+    if "model" in kinds and brand and title >= 0.6 and not left(_SETTLED_BY_MODEL | colour):
         return "model", []
-    if same_image and a.title_score >= 0.72 and a.title_coverage >= 0.75:
-        # Without structured data nothing confirms the variant, so the title has to agree almost completely.
-        enough = a.title_score >= 0.85 or ("brand" in kinds and a.title_score >= 0.8)
-        if not left(colour | ({"thin"} if enough else set())):
+
+    # Sellers word their titles freely, so with the same photo they only have to be about the same thing.
+    if main_image:
+        if title >= (0.4 if brand else 0.5) and not left(_SETTLED_BY_MAIN_PICTURE):
             return "image", []
-    details = kinds & {"number", "measure", "dimensions", "size", "quantity", "variant", "edition"}
-    if (
-        "brand" in kinds
-        and details
-        and a.title_score >= 0.92
-        and a.title_reverse >= 0.9
-        and not left({"thin"})
-    ):
-        return "title", []  # both titles say the same, down to version, size and quantity
+    elif same_image and title >= 0.65 and not left(_SETTLED_BY_PICTURE):
+        return "image", []
+    details = kinds & {
+        "number",
+        "measure",
+        "dimensions",
+        "size",
+        "quantity",
+        "variant",
+        "edition",
+        "model",
+        "model_weak",
+    }
+    # A badge, or perhaps another number on the pack: every detail in the titles has to agree.
+    if likeness is Likeness.EDITED and (brand or details) and title >= 0.75 and not left({"thin"}, minor=False):
+        return "image", []
+    if brand and details and not left({"thin", "versions"}, minor=False):
+        # Both titles say the same, down to version, size and quantity.
+        if title >= 0.92 and a.title_reverse >= 0.9:
+            return "title", []
+        if likeness is Likeness.SIMILAR and title >= 0.85 and a.title_coverage >= 0.9:
+            return "title", []
     return None, left(colour)
 
 

@@ -75,8 +75,13 @@ def make_rig(store: Store, monkeypatch: pytest.MonkeyPatch) -> Iterator[MakeRig]
     monkeypatch.setattr(scan_module, "_LOOK_EVERY", 0.02)
     rigs: list[Rig] = []
 
-    def make(listings: Sequence[Listing], amazon: FakeAmazon, *more: FakeAmazon) -> Rig:
-        rigs.append(Rig(store, Shop(listings), amazon, ByTitleOrCode(), more=more))
+    def make(
+        listings: Sequence[Listing],
+        amazon: FakeAmazon,
+        *more: FakeAmazon,
+        matcher: FakeMatcher | None = None,
+    ) -> Rig:
+        rigs.append(Rig(store, Shop(listings), amazon, matcher or ByTitleOrCode(), more=more))
         rigs[-1].shop.enrich_batch_size = 1
         return rigs[-1]
 
@@ -108,6 +113,48 @@ def test_the_product_page_is_opened_only_if_the_title_is_not_enough(make_rig: Ma
     ]
     asked = [c.split(":")[0] for c in rig.amazon.calls]  # type: ignore[union-attr]
     assert asked.count("keyword") == 10  # the same words are not asked twice
+
+
+class Words(ByTitleOrCode):
+    """Queries as the real matcher builds them: all words, brand and part number, fewer words."""
+
+    def queries(self, listing: Listing) -> list[str]:
+        words = f"{listing.brand} {listing.title}" if listing.brand else listing.title
+        part = [f"{listing.brand} {listing.mpn}"] if listing.mpn else []
+        return [words, *part, listing.title.split()[0]]
+
+
+@pytest.mark.parametrize(
+    ("details", "known", "asked"),
+    [
+        # Amazon had nothing: fewer words, unless the page has told something new.
+        ({}, 0, ["Product 1", "Product"]),
+        ({"brand": "Acme", "mpn": "X1"}, 0, ["Product 1", "Acme X1"]),
+        # Amazon had other products. The same words would bring them again.
+        ({}, 9, ["Product 1"]),
+        ({"brand": "Acme"}, 9, ["Product 1", "Acme Product 1"]),
+    ],
+)
+def test_a_second_search_needs_a_reason(
+    make_rig: MakeRig, details: dict[str, str], known: int, asked: list[str]
+) -> None:
+    class Amazon(FakeAmazon):
+        async def by_keywords(self, query: str, limit: int = 10):  # type: ignore[no-untyped-def]
+            self.calls.append(query)
+            return await FakeAmazon(known).by_keywords("Product 1", limit)
+
+    class Nothing(Words):
+        def match_batch(self, jobs: Sequence[MatchJob]) -> list[MatchResult]:
+            return [MatchResult(j.listing.listing_id, MatchStatus.NOT_FOUND) for j in jobs]
+
+    rig = make_rig([make_listing(1)], amazon := Amazon(known), matcher=Nothing())
+
+    async def enrich(listings: Sequence[Listing]) -> list[Listing]:
+        return [replace(x, enriched=True, **details) for x in listings]  # type: ignore[arg-type]
+
+    rig.shop.enrich = enrich  # type: ignore[method-assign]
+    rig.scan()
+    assert amazon.calls == asked
 
 
 def test_several_versions_need_the_page_first(make_rig: MakeRig) -> None:

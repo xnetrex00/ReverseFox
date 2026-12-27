@@ -14,20 +14,23 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from sourcefinder import identifiers
-from sourcefinder.config import AppConfig
+from sourcefinder.config import AppConfig, BrowserConfig
 from sourcefinder.interfaces import (
     Blocked,
     CandidateProvider,
     InvalidResponse,
     ListingProvider,
+    NotConfigured,
+    PageFailed,
     ProviderUnavailable,
+    RateLimited,
     SellerNotFound,
 )
 from sourcefinder.models import PartitionStatus
 from sourcefinder.providers import browser as browser_module
 from sourcefinder.providers import ebay
 from sourcefinder.providers.amazon import AmazonSearchProvider
-from sourcefinder.providers.browser import Browser, looks_blocked
+from sourcefinder.providers.browser import Answer, Browser, judge
 from sourcefinder.providers.ebay import EbayShopProvider, parse_shop_input
 from sourcefinder.providers.lens import GoogleLensProvider
 
@@ -277,17 +280,83 @@ async def test_results_that_arrive_in_steps_are_all_read(pages):
         ]
 
 
-async def test_a_block_stops_and_nothing_is_retried(pages):
+async def test_a_question_stops_and_nothing_is_retried(pages):
     captcha = "<h4>Geben Sie die angezeigten Zeichen im Bild ein:</h4>"
-    answers = {"/captcha": captcha, "/limit": (429, "slow down"), "/ok": "<h1>Gut</h1>"}
+    answers = {"/captcha": captcha, "/ok": "<h1>Gut</h1>"}
     async with Site(lambda path, _: answers[path]) as site:
-        for path in ("/captcha", "/limit"):
-            with pytest.raises(Blocked, match="Amazon wants to check"):
-                await pages.load("Amazon", site.base + path, "h1")
-        assert len(site.requests) == 2
+        with pytest.raises(Blocked, match="Amazon wants to check") as blocked:
+            await pages.load("Amazon", site.base + "/captcha", "h1")
+        assert blocked.value.asks and len(site.requests) == 1
         # Once the user has dealt with it, the same tab goes on.
         page = await pages.load("Amazon", site.base + "/ok", "h1")
         assert page.status == 200 and "Gut" in page.html
+
+
+async def test_a_refusal_rests_and_a_second_one_rests_longer(pages, monkeypatch):
+    monkeypatch.setattr(browser_module, "_REST_AFTER_REFUSAL", 0.3)
+    good = [False]
+    async with Site(lambda *_: "<h1>Gut</h1>" if good[0] else (429, "slow down")) as site:
+        with pytest.raises(RateLimited) as refused:
+            await pages.load("Amazon", site.base + "/1", "h1")
+        assert refused.value.retry_after == 0.3
+        with pytest.raises(Blocked, match="nothing you need to do") as blocked:
+            await pages.load("Amazon", site.base + "/2", "h1")
+        assert (blocked.value.asks, blocked.value.answered) == (False, None)
+        first, second = (t for *_, t in site.requests)
+        assert second - first >= 0.3
+        assert pages._sites["Amazon"].question is None
+        good[0] = True
+        assert (await pages.load("Amazon", site.base + "/3", "h1")).status == 200
+        assert pages._sites["Amazon"].refusals == 0
+
+
+async def test_error_pages_are_not_a_block_until_they_pile_up(pages, monkeypatch):
+    pause = asyncio.sleep
+    monkeypatch.setattr(browser_module.asyncio, "sleep", lambda _: pause(0))
+    down = {"/1", "/broken"}
+    page = "<title>Fehlerseite | eBay</title><h1>Leider geht das nicht</h1>"
+
+    def answer(path, _):
+        # Chromium loads nothing at all if an error comes without a page.
+        broken = (503, "<p>Dienst nicht verfügbar</p>" if path == "/1" else "")
+        return page if path == "/broken" else broken if path in down else "<h1>Gut</h1>"
+
+    async def load(path):
+        pages._site("eBay").next_start = 0.0
+        return await pages.load("eBay", site.base + path, "h1")
+
+    async with Site(answer) as site:
+        for _ in range(2):
+            with pytest.raises(PageFailed, match="HTTP 503"):
+                await load("/1")
+        slow = pages._site("eBay").pace.seconds
+        assert (await load("/2")).status == 200
+        # One page that never works says nothing about the site.
+        for _ in range(8):
+            with pytest.raises(PageFailed):
+                await load("/broken")
+        assert (await load("/2")).status == 200
+        assert pages._site("eBay").pace.seconds >= slow
+
+        down |= {f"/{n}" for n in range(10, 14)}
+        for n in range(10, 13):
+            with pytest.raises(PageFailed):
+                await load(f"/{n}")
+        with pytest.raises(Blocked, match="only error pages") as blocked:
+            await load("/13")
+        assert not blocked.value.asks
+
+
+async def test_pages_that_fail_together_count_once(pages):
+    async def answer(*_):
+        await asyncio.sleep(0.3)
+        return 503, "Service Unavailable"
+
+    async with Site(answer) as site:
+        loads = (pages.load("Amazon", f"{site.base}/{n}", "h1") for n in range(3))
+        results = await asyncio.gather(*loads, return_exceptions=True)
+    assert [type(r) for r in results] == [PageFailed] * 3
+    assert pages._sites["Amazon"].errors == 1
 
 
 async def test_a_waiting_call_does_not_replace_the_question(pages, monkeypatch):
@@ -307,13 +376,25 @@ async def test_a_waiting_call_does_not_replace_the_question(pages, monkeypatch):
         assert "Gut" in (await pages.load("Amazon", site.base + "/next", "h1")).html
 
 
-def test_block_detection():
-    assert looks_blocked(200, "https://www.google.com/sorry/index?q=x", "")
-    assert looks_blocked(200, "https://www.ebay.de/splashui/captcha", "")
-    assert looks_blocked(503, "https://www.amazon.de/s", "")
-    assert looks_blocked(200, "https://www.amazon.de/", "Klicke hier\nWeiter shoppen")
-    assert not looks_blocked(200, "https://www.amazon.de/s?k=x", "Kartenspiel Captcha " * 300)
-    assert not looks_blocked(404, "https://www.ebay.de/itm/1", "Angebot beendet")
+@pytest.mark.parametrize(
+    ("status", "url", "text", "title", "expected"),
+    [
+        (200, "https://www.google.com/sorry/index?q=x", "", "", Answer.QUESTION),
+        (200, "https://www.ebay.de/splashui/captcha", "", "", Answer.QUESTION),
+        (200, "https://www.amazon.de/", "Klicke hier\nWeiter shoppen", "", Answer.QUESTION),
+        (503, "https://www.amazon.de/s", "Bitte das Captcha eingeben", "", Answer.QUESTION),
+        (429, "https://www.amazon.de/s", "", "", Answer.REFUSAL),
+        (200, "https://www.ebay.de/itm/1", "Access Denied", "", Answer.REFUSAL),
+        (503, "https://www.amazon.de/s", "", "", Answer.ERROR),
+        (200, "https://www.ebay.de/itm/1", "Hilfe " * 999, "Fehlerseite | eBay", Answer.ERROR),
+        (200, "https://www.amazon.de/s", "Ein Fehler ist aufgetreten.", "", Answer.ERROR),
+        (404, "https://www.ebay.de/itm/1", "Angebot beendet", "Fehlerseite | eBay", Answer.PAGE),
+        (200, "https://www.amazon.de/s?k=x", "Kartenspiel Captcha " * 300, "", Answer.PAGE),
+        (200, "https://www.amazon.de/s?k=captcha+spiel", "", "", Answer.PAGE),
+    ],
+)
+def test_kinds_of_answers(status, url, text, title, expected):
+    assert judge(status, url, text, title)[0] is expected
 
 
 async def test_pace_and_failures(tmp_path):
@@ -329,6 +410,27 @@ async def test_pace_and_failures(tmp_path):
             await browser.load("eBay", "http://127.0.0.1:9/", "h1")
     finally:
         await browser.close()
+
+
+async def test_opening_a_tab_is_not_part_of_the_pause(tmp_path, monkeypatch):
+    """A slow tab delays its own page only. The next one still comes a full pause later."""
+    browser = Browser({"eBay": 0.6}, profile=tmp_path, executable=_executable(), headless=True)
+    open_tab, slow = browser._tab, [0.4]
+
+    async def tab(site):
+        await asyncio.sleep(slow.pop() if slow else 0)
+        return await open_tab(site)
+
+    monkeypatch.setattr(browser, "_tab", tab)
+    try:
+        async with Site(lambda path, _: "<h1>x</h1>") as site:
+            await asyncio.gather(
+                *(browser.load("eBay", f"{site.base}/{n}", "h1") for n in range(2))
+            )
+            first, second = (t for _, _, t in site.requests)
+    finally:
+        await browser.close()
+    assert second - first >= 0.5
 
 
 async def test_pages_of_one_site_load_side_by_side(pages):
@@ -423,3 +525,33 @@ def test_shop_input(text, expected):
 def test_wrong_shop_input(text):
     with pytest.raises(SellerNotFound):
         parse_shop_input(text)
+
+
+def test_the_chosen_browser_is_used(tmp_path, monkeypatch):
+    for folder in browser_module._PROGRAM_FOLDERS:
+        monkeypatch.delenv(folder, raising=False)
+    monkeypatch.setenv("SOURCEFINDER_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(browser_module, "_shared", None)
+    monkeypatch.setattr(browser_module, "_users", 0)
+    config = AppConfig(browser=BrowserConfig(program="brave"))
+    with pytest.raises(NotConfigured, match="Brave is chosen in Settings, but"):
+        browser_module.acquire(config)
+    assert not browser_module.in_use()
+
+    program = tmp_path / browser_module.PROGRAMS["brave"].path
+    program.parent.mkdir(parents=True)
+    program.touch()
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert browser_module.installed() == {"brave": program}
+    assert browser_module.acquire(config)._programs == ("brave",)
+
+
+async def test_every_browser_has_a_profile_of_its_own(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOURCEFINDER_DATA_DIR", str(tmp_path))
+    browser = Browser({}, executable=_executable(), headless=True, program="brave")
+    try:
+        assert await browser.version()
+        assert (tmp_path / "browser-brave" / "Default").exists()
+        assert not (tmp_path / "browser").exists()
+    finally:
+        await browser.close()

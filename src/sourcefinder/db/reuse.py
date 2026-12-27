@@ -4,10 +4,20 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import Enum, auto
 
+from ..config import MatchingConfig
 from ..models import Decision, MatchStatus, Source
+
+#: Settings that change the speed, not the result.
+_SPEED_ONLY = ("device", "image_batch_size")
+
+
+def rules_of(version: str, config: MatchingConfig) -> str:
+    """How the matcher decides: its version and the settings that change its decisions."""
+    settings = {k: v for k, v in asdict(config).items() if k not in _SPEED_ONLY}
+    return " ".join([version, *(f"{k}={v}" for k, v in settings.items())])
 
 
 class Step(Enum):
@@ -29,7 +39,7 @@ class Reuse:
     """The conditions under which earlier results count for a scan."""
 
     source: Source
-    #: How the matcher decides: its version and the settings that change its decisions.
+    #: See ``rules_of``.
     rules: str
     #: What is asked: search mode and providers. "Not found" says something only about these.
     search: str

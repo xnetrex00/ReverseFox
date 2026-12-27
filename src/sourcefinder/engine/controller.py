@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..config import AppConfig
+from ..db.reuse import rules_of
 from ..db.store import ScanRecord, Store
 from ..export import write_links
 from ..identifiers import amazon_url, asin_from_url, normalize_asin
@@ -47,6 +48,7 @@ from ..models import (
 from .awake import Awake
 from .gate import Outage
 from .queue_file import QueueFile
+from .recheck import recheck
 from .scan import Outcome, ScanRun
 
 log = logging.getLogger(__name__)
@@ -117,6 +119,8 @@ class Controller:
         self._store.purge_expired()
         self._loop = asyncio.new_event_loop()
         self._wake = asyncio.Event()
+        #: Set when stored results may need another look.
+        self._look_again = asyncio.Event()
         self._thread = threading.Thread(target=self._main, name="scan-engine", daemon=True)
         self._thread.start()
 
@@ -131,6 +135,34 @@ class Controller:
             self._loop.close()
 
     async def _serve(self) -> None:
+        checks = asyncio.create_task(self._check_reviews())
+        try:
+            await self._serve_queue()
+        finally:
+            checks.cancel()
+            await asyncio.gather(checks, return_exceptions=True)
+
+    async def _check_reviews(self) -> None:
+        """Beside the scans: bring stored Review results in line with the present rules."""
+        while True:
+            self._look_again.clear()
+            config = self._config
+            try:
+                # Any matcher says what its version is without loading a model.
+                matcher = await asyncio.to_thread(self._components.matcher, Source.EBAY, config)
+                await recheck(
+                    self._store, rules_of(matcher.version, config.matching), matcher, self._show
+                )
+            except Exception:
+                log.exception("Checking the Review list failed")
+            await self._look_again.wait()
+
+    def _show(self, scan_ids: set[int]) -> None:
+        """Let the window know of new matches. A running scan reports its figures by itself."""
+        if self._run is None and (progress := self.progress(sorted(scan_ids)[-1:])) is not None:
+            self._publish(progress)
+
+    async def _serve_queue(self) -> None:
         while not self._closed:
             if self._queue and not self._held:
                 await self._run_scan(self._next())
@@ -200,6 +232,7 @@ class Controller:
         if scan_id in self._queue or outcome.state not in (ScanState.PAUSED, ScanState.QUEUED):
             self._set_state(scan_id, outcome)
         self._current = None
+        self._look_again.set()
 
     def _gets_second_try(self, scan_id: int, outcome: Outcome) -> bool:
         """Whether a failed store is worth another try once the others are done."""
@@ -459,6 +492,14 @@ class Controller:
     def clear_decision(self, listing_id: str) -> None:
         self._store.clear_decision(listing_id)
 
+    def decide_all(
+        self, scan_ids: Sequence[int] | None, decision: Decision, before: float
+    ) -> tuple[int, float]:
+        return self._store.decide_all(scan_ids, decision, before)
+
+    def undo_all(self, key: float) -> int:
+        return self._store.undo_all(key)
+
     def remove(self, scan_id: int) -> None:
         if self._store.scan(scan_id).state.is_active:
             raise ValueError("Stop the scan before you remove it.")
@@ -466,6 +507,7 @@ class Controller:
 
     def apply_config(self, config: AppConfig) -> None:
         self._config = config
+        self._post(self._look_again.set)
 
     # ----------------------------------------------------------------- queries
 

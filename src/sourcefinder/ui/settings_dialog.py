@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from sourcefinder.config import AppConfig, default_csv_folder
+from sourcefinder.providers.browser import PROGRAMS, installed
 from sourcefinder.ui.widgets import (
     CheckBox,
     ComboBox,
@@ -177,6 +178,17 @@ class SettingsDialog(QDialog):
             "Searches per store",
             zero="No limit",
         )
+        self.browser = ComboBox()
+        self.browser.addItem("Automatic", "auto")
+        found, chosen = installed(), config.browser.program
+        for name, program in PROGRAMS.items():
+            if name in found:
+                self.browser.addItem(program.title, name)
+            elif name == chosen:
+                self.browser.addItem(f"{program.title} (not found)", name)
+        self.browser.setCurrentIndex(max(self.browser.findData(chosen), 0))
+        self.browser.setAccessibleName("Browser")
+        self.browser.setFixedWidth(230)
         self.pauses = {
             site: NumberField(round(seconds), floor, 300, f"Pause on {site}", suffix=" s")
             for site, seconds, floor in (
@@ -231,6 +243,12 @@ class SettingsDialog(QDialog):
                 ("Searches per store", self.search_limit),
             ),
             _section(
+                "Browser",
+                "Opens the pages of a scan, from the next scan on. It uses a profile of its own."
+                " Automatic takes Microsoft Edge, or Google Chrome if Edge is missing.",
+                ("Scan with", self.browser),
+            ),
+            _section(
                 "Shortest pause between two pages",
                 "A scan starts slower, gets faster while a website answers, and slows down after a"
                 " block. Raise these if a website keeps stopping the scan.",
@@ -276,6 +294,7 @@ class SettingsDialog(QDialog):
                 ebay_pause=float(self.pauses["eBay"].value()),
                 amazon_pause=float(self.pauses["Amazon"].value()),
                 google_pause=float(self.pauses["Google"].value()),
+                program=self.browser.currentData(),
             ),
             engine=replace(config.engine, reuse_no_match_days=self.retry_days.value()),
             export_new_only=self.new_only.isChecked(),

@@ -118,6 +118,18 @@ class FinishedListing:
     searched: bool = True
 
 
+@dataclass(frozen=True, slots=True)
+class StoredReview:
+    """A result that is open for review, with what is needed to judge it again."""
+
+    row: int
+    listing_id: str
+    fingerprint: str
+    matcher_version: str
+    listing: Listing
+    result: MatchResult
+
+
 def _marks(values: Sequence[Any]) -> str:
     return ",".join("?" * len(values))
 
@@ -510,6 +522,67 @@ class Store:
                     (payload, f.row),
                 )
 
+    def reviews_of_other_rules(self, rules: str, after_row: int, limit: int) -> list[StoredReview]:
+        """Results open for review, in the latest scans, that were not judged by ``rules``."""
+        where, values = self._where(ResultQuery(None, ResultView.REVIEW))
+        rows = self._read.execute(
+            "SELECT m.*, l.payload, l.fingerprint, l.title, l.url FROM matches m"
+            f" JOIN listings l ON l.id = m.listing_row WHERE {where} AND m.id > ?"
+            " AND substr(m.matcher_version, 1, ?) != ? ORDER BY m.id LIMIT ?",
+            (*values, after_row, len(rules) + 1, f"{rules}|", limit),
+        )
+        return [
+            StoredReview(
+                row=r["id"],
+                listing_id=r["listing_id"],
+                fingerprint=r["fingerprint"],
+                matcher_version=r["matcher_version"],
+                listing=codec.load_listing(r["payload"]),
+                result=self._result(r),
+            )
+            for r in rows
+        ]
+
+    def save_rechecked(
+        self, rules: str, judged: Sequence[tuple[StoredReview, MatchResult]]
+    ) -> set[int]:
+        """Replace results that ``rules`` have judged again. Returns the scans with new links.
+
+        What was open for review never becomes "not found" this way. Results that a scan or the
+        user has changed in the meantime stay as they are.
+        """
+        scans: set[int] = set()
+        with self._write(edit=True) as db:
+            decisions = self._decisions(db, [old.listing_id for old, _ in judged])
+            for old, new in judged:
+                kept = new if new.status in (MatchStatus.EXACT, MatchStatus.REVIEW) else old.result
+                asin, title, decision, link = _effective(
+                    kept, decisions.get(old.listing_id, ()), old.fingerprint
+                )
+                version = f"{rules}|{old.matcher_version.partition('|')[2]}"
+                saved = db.execute(
+                    "UPDATE matches SET status = ?, confidence = ?, asin = ?, amazon_title = ?,"
+                    " result = ?, decision = ?, link_asin = ?, matcher_version = ?, matched_at = ?"
+                    " WHERE id = ? AND matcher_version = ? AND status = 'review'"
+                    " AND decision = 'none' RETURNING scan_id",
+                    (
+                        kept.status,
+                        kept.confidence,
+                        asin,
+                        title,
+                        codec.dump_result(kept),
+                        decision,
+                        link,
+                        version,
+                        time.time(),
+                        old.row,
+                        old.matcher_version,
+                    ),
+                ).fetchone()
+                if saved is not None and link is not None:
+                    scans.add(saved["scan_id"])
+        return scans
+
     def requeue(self, scan_id: int, errors: bool = True) -> int:
         """Queue unsearched and failed listings again, unless the user has settled them."""
         unfinished = "(searched = 0 AND link_asin IS NULL)"
@@ -613,6 +686,43 @@ class Store:
         with self._write(edit=True) as db:
             self._record(db, self._last_match(db, listing_id), _ANY_ASIN, Decision.REJECTED, None)
 
+    def decide_all(
+        self, scan_ids: Sequence[int] | None, decision: Decision, before: float
+    ) -> tuple[int, float]:
+        """Settle every uncertain result that was there at the time ``before``.
+
+        Rejecting means that nothing fits, which holds until the listing changes. Returns the
+        number of listings and the key for ``undo_all``.
+        """
+        scope = None if scan_ids is None else tuple(scan_ids)
+        where, values = self._where(ResultQuery(scope, ResultView.REVIEW))
+        with self._write(edit=True) as db:
+            rows = db.execute(
+                "SELECT m.listing_id, m.asin, m.amazon_title, l.fingerprint FROM matches m"
+                f" JOIN listings l ON l.id = m.listing_row WHERE {where} AND m.asin IS NOT NULL"
+                " AND m.matched_at <= ? ORDER BY m.id",
+                (*values, before),
+            ).fetchall()
+            latest = {r["listing_id"]: r for r in rows}
+            now = time.time()
+            for match in latest.values():
+                if decision is Decision.APPROVED:
+                    self._record(db, match, match["asin"], decision, match["amazon_title"], now)
+                else:
+                    self._record(db, match, _ANY_ASIN, decision, None, now)
+        return len(latest), now
+
+    def undo_all(self, key: float) -> int:
+        """Take back what one ``decide_all`` did, except where the user has decided anew."""
+        with self._write(edit=True) as db:
+            rows = db.execute(
+                "SELECT listing_id FROM decisions WHERE decided_at = ?", (key,)
+            ).fetchall()
+            db.execute("DELETE FROM decisions WHERE decided_at = ?", (key,))
+            for r in rows:
+                self._apply_decisions(db, r["listing_id"])
+        return len(rows)
+
     def _last_match(self, db: sqlite3.Connection, listing_id: str) -> sqlite3.Row:
         if not (matches := self._matches_of(db, listing_id)):
             raise ValueError("This listing has no result yet.")
@@ -625,6 +735,7 @@ class Store:
         asin: str,
         decision: Decision,
         title: str | None,
+        now: float | None = None,
     ) -> None:
         listing_id = match["listing_id"]
         # One approval at a time, and a new choice replaces an earlier "nothing fits".
@@ -634,7 +745,7 @@ class Store:
         )
         db.execute(
             "INSERT OR REPLACE INTO decisions VALUES (?,?,?,?,?,?)",
-            (listing_id, asin, decision, title, match["fingerprint"], time.time()),
+            (listing_id, asin, decision, title, match["fingerprint"], now or time.time()),
         )
         self._apply_decisions(db, listing_id)
 
