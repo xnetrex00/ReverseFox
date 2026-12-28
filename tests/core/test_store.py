@@ -184,6 +184,7 @@ def test_settle_all_reviews_and_undo(store: Store) -> None:
 
     count, key = store.decide_all([scan_id], Decision.APPROVED, before)
     assert (count, store.link_asins(None)) == (2, [C, A, B])
+    time.sleep(0.03)
     store.decide("v1|2|0", A, Decision.REJECTED)  # looked at this one afterwards
     assert store.undo_all(key) == 1
     assert store.link_asins(None) == [C]

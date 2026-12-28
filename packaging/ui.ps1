@@ -66,6 +66,11 @@ function Click-Control($Control) {
     Start-Sleep -Milliseconds 300
 }
 
+# Without the mouse, for a control that another window may cover.
+function Invoke-Control($Control) {
+    $Control.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+
 function Install-App([string]$Setup, [string[]]$More = @()) {
     $installer = Start-Process $Setup -PassThru -ArgumentList (
         @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') + $More)

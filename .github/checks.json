@@ -1,1 +1,1 @@
-{"jobs": ["browsers", "update"], "old_run": 52176044686, "new_run": 52196421142, "hours": 0.2}
+{"jobs": ["update", "app_soak", "browser_soak"], "old_run": 52176044686, "new_run": 52196421142, "hours": 0.15}

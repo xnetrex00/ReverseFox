@@ -73,7 +73,9 @@ Get-ChildItem (Join-Path $Output 'log') | ForEach-Object { Write-Host "$($_.Name
 Get-Content (Join-Path $Output 'log\summary.txt') | Write-Host
 $title = Select-String -Path (Join-Path $Output 'log\*') -Pattern 'BDEMO|Thermobecher' -List
 if ($title) { throw "The log names products: $title" }
-Click-Control (Wait-AppControl $app 'OK' 10)
+# The folder that the app has opened may lie over the message.
+Invoke-Control (Wait-AppControl $app 'OK' 10)
+Start-Sleep -Seconds 1
 
 [void]$app.CloseMainWindow()
 $code = Wait-Exit $app 20 'Closing the app'

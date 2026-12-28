@@ -66,6 +66,11 @@ jobs:
       - name: Update in the middle of a scan
         shell: pwsh
         run: ./packaging/check_update.ps1 -Old (Get-Item old/*.exe).FullName -New (Get-Item new/*.exe).FullName
+      # Artifacts need a sign-in, the log does not.
+      - name: Show the results
+        if: always()
+        shell: bash
+        run: bash packaging/show_results.sh dist/update
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with: { name: update, path: dist/update, retention-days: 7 }
@@ -90,6 +95,11 @@ jobs:
       - name: Scan for hours
         shell: pwsh
         run: ./packaging/soak_app.ps1 -Setup (Get-Item new/*.exe).FullName -Hours ${{ fromJSON(needs.plan.outputs.plan).hours }}
+      # Artifacts need a sign-in, the log does not.
+      - name: Show the results
+        if: always()
+        shell: bash
+        run: bash packaging/show_results.sh dist/soak
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with: { name: app-soak, path: dist/soak, retention-days: 7 }
@@ -107,6 +117,11 @@ jobs:
       - run: uv sync --locked --extra onnx --extra dev
       - run: uv pip install psutil==7.1.0
       - run: uv run --no-sync python tests/load/browser_soak.py ${{ fromJSON(needs.plan.outputs.plan).hours }} dist/soak
+      # Artifacts need a sign-in, the log does not.
+      - name: Show the results
+        if: always()
+        shell: bash
+        run: bash packaging/show_results.sh dist/soak
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with: { name: browser-soak, path: dist/soak, retention-days: 7 }
