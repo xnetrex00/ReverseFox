@@ -148,7 +148,31 @@ def test_close_in_the_middle_and_go_on_the_next_day(app: QApplication, harness: 
     assert before.state is ScanState.INTERRUPTED and before.scanned > 50
     assert row.resume.isVisible()
     row.resume.click()
-    wait_until(lambda: row.share.text() == "100%", 60_000)
+    wait_until(lambda: controller.scans()[0].progress.state is ScanState.COMPLETED, 60_000)
     end = controller.scans()[0].progress
     assert (end.state, end.scanned) == (ScanState.COMPLETED, 600)
     assert len(controller.scans()) == 1 and scan_id == controller.scans()[0].scan_id
+
+
+def test_all_unfinished_stores_go_on_with_one_click(harness: Harness) -> None:
+    controller = next_day()
+    controller.add("demo", 50, 10, state=ScanState.STOPPED, demo=True)
+    window = harness.open(controller)
+    page = window.stores_page
+    assert page.resume_all.isVisible()
+    page.resume_all.click()
+    wait_until(lambda: any(call[0] == "resume" for call in controller.calls))
+    asked = next(call[1] for call in controller.calls if call[0] == "resume")
+    assert set(asked) == {2, 3}
+    wait_until(lambda: not page.resume_all.isVisible())
+
+
+def test_a_finished_store_is_scanned_again_from_the_list(harness: Harness) -> None:
+    controller = next_day()
+    window = harness.open(controller)
+    page = window.stores_page
+    assert page.rows[1].again.isVisible() and not page.rows[2].again.isVisible()
+    page.rows[1].again.click()
+    wait_until(lambda: any(call[0] == "start" for call in controller.calls))
+    harness.settle(window)
+    assert page.isVisible() and names(window)[0] == "finished"

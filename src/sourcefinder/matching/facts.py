@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from ..models import VERSIONS, Candidate, Listing
+from ..models import ONE_VERSION, VERSIONS, Candidate, Listing
 from . import codes, vocab
 from .text import UNIT_WORDS, Dims, Facts, content_tokens, fold, normalize_size, parse
 
@@ -62,6 +62,8 @@ class Product:
     soft_dims: tuple[Dims, ...] = ()
     cut: bool = False  # the title ends in "..."
     versions: tuple[str, ...] | None = None  # what the buyer can choose; None if there is no choice
+    #: Its own page offers no other version.
+    one_version: bool = False
 
 
 #: Sources whose ``gtins`` hold the code that was searched for, not codes from the product data.
@@ -96,6 +98,10 @@ def describe(item: Listing | Candidate) -> Product:
         if _GENDER_KEYS.match(key) or _SIDE_KEYS.match(key):
             for axis, sides in parse(value).axes.items():
                 axes.setdefault(axis, sides)
+        elif _COLOR_KEYS.match(key) and (shade := parse(value).axes.get("shade")):
+            axes.setdefault("shade", shade)
+    if item.color and (shade := parse(item.color).axes.get("shade")):
+        axes.setdefault("shade", shade)
 
     soft: dict[str, set[float]] = {}
     soft_dims = list(size_facts.dims) + list(parse(item.dimensions or "").dims)
@@ -138,12 +144,15 @@ def describe(item: Listing | Candidate) -> Product:
         soft_measures={k: frozenset(v) for k, v in soft.items()},
         soft_dims=tuple(soft_dims),
         cut=cut,
-        versions=_versions(attributes.get(fold(VERSIONS))),
+        versions=_versions(item, attributes.get(fold(VERSIONS))),
+        one_version=attributes.get(fold(VERSIONS)) == ONE_VERSION,
     )
 
 
-def _versions(text: str | None) -> tuple[str, ...] | None:
-    if not text:
+def _versions(item: Listing | Candidate, text: str | None) -> tuple[str, ...] | None:
+    if isinstance(item, Listing) and item.variation_id is not None and not item.enriched:
+        return ()  # one of several, and its own page would tell which
+    if not text or text == ONE_VERSION:
         return None
     return tuple(c for part in text.split(",") if (c := fold(part)) and c != "ja")
 

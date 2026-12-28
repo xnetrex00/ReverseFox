@@ -64,10 +64,13 @@ def test_block_is_shown_and_resume_goes_on(
     try:
         window.show()
         window._start(["demo:40"], demo=True)
-        wait_until(lambda: window.state_label.text().startswith("Waiting,"), 20_000)
+        wait_until(lambda: window.state_label.text().startswith("Waiting for you"), 20_000)
         notice = window.notices.notices["issue"]
         assert notice.text.startswith("Amazon.de is asking for a check. The next try is ")
-        assert [action.value for action in notice.actions] == ["Open Browser Window", "Resume Scan"]
+        assert [action.value for action in notice.actions] == [
+            "Open Browser Window",
+            "Try Again Now",
+        ]
         assert window.pause_button.text() == "Pause Scan" and window.pause_button.isEnabled()
 
         wait_until(lambda: window.model.rowCount() > 0, 20_000)
@@ -201,7 +204,11 @@ def test_the_log_is_saved_as_one_file(
         wait_until(lambda: bool(opened))
         [path] = Path(opened[0]).glob("*.zip")
         with zipfile.ZipFile(path) as archive:
-            assert archive.namelist() == ["summary.txt", "sourcefinder.log"]
+            assert archive.namelist() == [
+                "summary.txt",
+                "products.csv",
+                "sourcefinder.log",
+            ]
             summary = archive.read("summary.txt").decode()
             log = archive.read("sourcefinder.log").decode()
         assert "30 products" in summary and "exact, decision none: " in summary

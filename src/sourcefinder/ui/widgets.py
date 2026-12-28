@@ -70,6 +70,42 @@ def set_tone(widget: QWidget, tone: str) -> None:
         theme.refresh_style(widget)
 
 
+class Elided(QLabel):
+    """One line that gives way when there is no room, so that the row always fits.
+
+    ``text()`` stays whole, and so does what a screen reader gets.
+    """
+
+    def __init__(self, tone: str = "", size: int = 13, weight: QFont.Weight | None = None) -> None:
+        super().__init__()
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setFont(theme.font(size, weight or QFont.Weight.Normal))
+        if tone:
+            self.setProperty("tone", tone)
+
+    def show_text(self, text: str, tip: str = "") -> None:
+        if text != self.text():
+            self.setText(text)
+        self.setToolTip(tip or text)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, super().minimumSizeHint().height())
+
+    def paintEvent(self, _event: Any) -> None:
+        area = self.contentsRect()
+        text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, area.width())
+        painter = QPainter(self)
+        self.style().drawItemText(
+            painter,
+            area,
+            int(Qt.AlignmentFlag.AlignVCenter),
+            self.palette(),
+            self.isEnabled(),
+            text,
+            self.foregroundRole(),
+        )
+
+
 #: Room for the title bar, whose real height is unknown before the window is shown.
 TITLE_BAR = 34
 
@@ -252,6 +288,34 @@ class Figure(QWidget):
     def value(self) -> str:
         return self._value.text()
 
+    def name_width(self) -> int:
+        return self._name.sizeHint().width()
+
+
+class FigureRow(QWidget):
+    """Numbers side by side. Without room for their names, beside an open panel, they step aside."""
+
+    def __init__(self, figures: Sequence[Figure]) -> None:
+        super().__init__()
+        self._figures = tuple(figures)
+        self._inner = QWidget()
+        line = QHBoxLayout(self._inner)
+        line.setContentsMargins(0, 16, 0, 0)
+        line.setSpacing(16)
+        for figure in figures:
+            line.addWidget(figure, 1)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._inner)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, super().minimumSizeHint().height())
+
+    def resizeEvent(self, _event: Any) -> None:
+        needed = sum(figure.name_width() for figure in self._figures)
+        self._inner.setVisible(self.width() >= needed + 16 * (len(self._figures) - 1))
+
 
 class FilterTab(QAbstractButton):
     """Filter with a colored mark, a name and a live count. Doubles as the legend of the bar."""
@@ -264,7 +328,9 @@ class FilterTab(QAbstractButton):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._color = color
         self._count = 0
+        self._compact = False
         self.setFont(theme.font(13, QFont.Weight.Medium))
+        self.toggled.connect(lambda _on: self.updateGeometry())
 
     def set_count(self, count: int) -> None:
         if count != self._count:
@@ -273,16 +339,24 @@ class FilterTab(QAbstractButton):
             self.updateGeometry()
             self.update()
 
-    def sizeHint(self) -> QSize:
+    def set_compact(self, compact: bool) -> None:
+        """Without its count, unless it is the chosen one."""
+        if compact != self._compact:
+            self._compact = compact
+            self.updateGeometry()
+            self.update()
+
+    def _counts(self) -> bool:
+        return self.isChecked() or not self._compact
+
+    def full_width(self) -> int:
         metrics = self.fontMetrics()
-        mark = 14 if self._color else 0
-        width = (
-            metrics.horizontalAdvance(self.text())
-            + metrics.horizontalAdvance(f"{self._count:,}")
-            + mark
-            + 28
-        )
-        return QSize(width, 32)
+        words = metrics.horizontalAdvance(self.text()) + (14 if self._color else 0)
+        return words + metrics.horizontalAdvance(f"{self._count:,}") + 28
+
+    def sizeHint(self) -> QSize:
+        count = self.fontMetrics().horizontalAdvance(f"{self._count:,}") + 6
+        return QSize(self.full_width() - (0 if self._counts() else count), 32)
 
     minimumSizeHint = sizeHint
 
@@ -309,6 +383,8 @@ class FilterTab(QAbstractButton):
         painter.setFont(self.font())
         painter.setPen(QColor(theme.TEXT if self.isChecked() else theme.MUTED))
         painter.drawText(area.adjusted(x, 0, 0, 0), middle, self.text())
+        if not self._counts():
+            return
         x += metrics.horizontalAdvance(self.text()) + 6
         painter.setPen(QColor(theme.MUTED if self.isChecked() else theme.FAINT))
         painter.drawText(area.adjusted(x, 0, 0, 0), middle, f"{self._count:,}")
@@ -337,7 +413,9 @@ class ComboBox(QComboBox):
         )
         return QSize(min(width, 420), 34)
 
-    minimumSizeHint = sizeHint
+    def minimumSizeHint(self) -> QSize:
+        # a long store name gives way before the buttons beside it do
+        return QSize(min(self.sizeHint().width(), 110 if self._heading else 420), 34)
 
     def wheelEvent(self, event: Any) -> None:
         event.ignore()  # scrolling past must not change a setting or the selected store
@@ -401,3 +479,22 @@ class CheckBox(QCheckBox):
         painter.drawText(
             self.rect().adjusted(28, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter, self.text()
         )
+
+
+class WithPanel(QWidget):
+    """A page and a panel on its right, which takes a share of the width while it is shown."""
+
+    SHARE, LEAST, MOST = 0.34, 360, 520
+
+    def __init__(self, page: QWidget, panel: QWidget) -> None:
+        super().__init__()
+        self._panel = panel
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(page, 1)
+        layout.addWidget(panel)
+
+    def resizeEvent(self, _event: Any) -> None:
+        share = int(self.width() * self.SHARE)
+        self._panel.setFixedWidth(min(max(share, self.LEAST), self.MOST))

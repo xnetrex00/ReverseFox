@@ -3,18 +3,24 @@
 The database is the work queue. Discovery writes pages into it, workers read unprocessed
 listings from it, and a listing counts as done only when its result is stored. Closing the app
 or losing power therefore costs at most the listings that were in flight.
+
+Every listing is searched on Amazon first, with what the store's list says about it. eBay and
+Google let the app in for a few dozen pages at a time, so they only get the listings that this
+search has not settled. That second look takes place beside the search and never holds it up.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import sqlite3
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from concurrent.futures import Executor, ThreadPoolExecutor
-from contextlib import AsyncExitStack
-from dataclasses import dataclass, replace
+from contextlib import AsyncExitStack, suppress
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any
 from weakref import WeakValueDictionary
@@ -22,7 +28,7 @@ from weakref import WeakValueDictionary
 from ..config import AppConfig
 from ..db.codec import picture_key
 from ..db.reuse import Reuse, rules_of
-from ..db.store import Counts, FinishedListing, PendingListing, Store
+from ..db.store import Counts, FinishedListing, Look, PendingListing, Store
 from ..identifiers import normalize_gtin
 from ..interfaces import (
     CAP_IDENTIFIER,
@@ -34,7 +40,6 @@ from ..interfaces import (
     InvalidResponse,
     ListingProvider,
     Matcher,
-    PageFailed,
     ProviderError,
     ProviderUnavailable,
     SellerNotFound,
@@ -71,23 +76,38 @@ _RATE_WINDOW = 300.0
 _POLL = 0.5
 #: How often to look whether the user has answered a site's question.
 _LOOK_EVERY = 2.0
-#: Products that wait for the picture search, at most. It is the slowest site by far, so they
-#: do not hold up the text search of the others.
-_PICTURE_QUEUE = 2000
 #: A page can take half a minute, plus its place in the provider's queue. After this it hangs.
 _CALL_TIMEOUT = 300.0
-#: With the growing pauses after a block, this spans more than half a day.
-_MAX_FRUITLESS = 8
+#: With the growing pauses after a block, this spans half a day.
+_MAX_FRUITLESS = 14
+#: A listing whose page fails so often is given up, even if nothing else shows that the line works.
+#: Unless more than a few of them fail: then it is the line.
+_MOST_FAILURES, _FEW_FAILING = 4, 3
 #: A page of the store's list stands for up to 240 products. If it fails, it gets this many more
 #: tries, with pauses of one minute, two minutes and so on.
 _LIST_TRIES, _LIST_PAUSE = 5, 60.0
+#: The database may be locked by a virus scanner or a backup, or the disk may be full for a while.
+_WRITE_PAUSES = (1.0, 5.0, 15.0, 60.0, 300.0)
 #: How often the log says how far the scan is.
 _REPORT_EVERY = 300.0
 #: So long the browser stays open for the user to answer a site's question, before the next
 #: store gets it.
 _PATIENCE = 300.0
 #: Amazon pages opened for one listing to settle its size, colour or pack count, at most.
-_PRODUCT_PAGES = 2
+_PRODUCT_PAGES = 3
+#: So many products versions before 0.4 kept of a result page.
+_OLD_RESULTS = 10
+#: Once everything has been searched, a site that turns the app away so often in a row gets no
+#: more second looks in this run. With the growing pauses these are about three hours.
+_MOST_REFUSALS = 5
+#: How many tries a second look gets if a page fails, and the first pause, which doubles. Others go
+#: first.
+_SECOND_LOOK_TRIES, _ANOTHER_TRY = 4, 15.0
+#: How often the second look asks again for listings if there were none.
+_LOOK_FOR_WORK = 2.0
+#: Listings that the second look reads from the database at once: few, as the best ones may
+#: still come, but more if they are gone within ``_LOOK_FOR_WORK`` seconds.
+_FEW, _MANY = 16, 1024
 
 _CAPABILITIES = {
     SearchMode.CASCADE: {CAP_IDENTIFIER, CAP_KEYWORD, CAP_IMAGE, CAP_PRODUCT},
@@ -96,18 +116,6 @@ _CAPABILITIES = {
 
 
 type _Request = Callable[[], Awaitable[list[Candidate]]]
-
-
-class _Slot:
-    """A listing's place among those being searched. Given back once, early or at the end."""
-
-    def __init__(self, slots: asyncio.Semaphore) -> None:
-        self._slots: asyncio.Semaphore | None = slots
-
-    def release(self, _task: object = None) -> None:
-        slots, self._slots = self._slots, None
-        if slots is not None:
-            slots.release()
 
 
 class _Pace:
@@ -138,14 +146,40 @@ class Outcome:
     issue: Issue | None = None
     #: For QUEUED: when it is worth going on with this scan (``time.monotonic``).
     again_at: float = 0.0
+    #: For QUEUED: whether only second looks are left, so that other stores come first.
+    searched: bool = False
+
+
+_NAMES = {Look.TITLE: "Amazon", Look.PAGE: "eBay", Look.PICTURE: "Google"}
 
 
 class _StepAside(Exception):
-    """Only a blocked search site is missing here, and another store has work to do."""
+    """Another store has work to do that comes first."""
 
-    def __init__(self, block: Suspend) -> None:
-        super().__init__(str(block))
-        self.until = block.until or 0.0
+    def __init__(self, outcome: Outcome) -> None:
+        super().__init__(outcome.message)
+        self.outcome = outcome
+
+
+@dataclass(slots=True)
+class _SecondLook:
+    """The listings that one site may still settle."""
+
+    look: Look
+    gate: ProviderGate[Any]
+    #: So many at the same time.
+    limit: int
+    waiting: deque[PendingListing] = field(default_factory=deque)
+    active: int = 0
+    #: How many listings to read from the database, and when they were read last.
+    batch: int = _FEW
+    read_at: float = 0.0
+    #: The site's last refusal, how many came in a row, and its last answer.
+    refusal: Suspend | None = None
+    refusals: int = 0
+    answered: float = 0.0
+    #: Why there are no more looks in this run.
+    closed: Suspend | None = None
 
 
 class ScanRun:
@@ -187,6 +221,12 @@ class ScanRun:
         self._gates = [self._gate(p, limit) for p in candidate_providers if p.capabilities & used]
         self._all_gates: list[ProviderGate[Any]] = [self._source_gate, *self._gates]
         self._reuse = self._reuse_rules()
+        text = [g for g in self._gates if g.provider.capabilities & {CAP_KEYWORD, CAP_IDENTIFIER}]
+        #: Whether the picture search is the only one there is.
+        self._by_picture_only = self._scan.mode is SearchMode.IMAGE or not text
+        #: The sites of the first search, which every listing gets.
+        self._first_gates = self._gates if self._by_picture_only else text
+        self._sites = [] if self._by_picture_only else self._second_looks()
 
         #: SQLite and GPU work each get one thread; reads for progress must not wait for writes.
         self._writer = ThreadPoolExecutor(1, "db-writer")
@@ -232,23 +272,39 @@ class ScanRun:
         self._finished: list[FinishedListing] = []
         self._paces = {gate.name: _Pace() for gate in self._all_gates}
         self._used_before = {g.name: g.provider.usage().requests for g in self._all_gates}
-        #: Listings whose text search is over, and those of them that went on to pictures.
-        self._text_done = self._to_pictures = 0
+        #: Listings whose first search is over.
+        self._text_done = 0
         #: Products behind hidden results of the picture search, by picture address.
         self._opened: dict[str, list[Candidate]] = {}
-        #: Listings that are being searched by their picture or wait for that.
-        self._at_pictures = 0
         #: Listings whose product was on a result page that had been loaded for another one.
         self._already_loaded = 0
-        self._picture_queue = asyncio.Semaphore(_PICTURE_QUEUE)
+        #: Set while no listing waits for its first search.
+        self._all_searched = asyncio.Event()
+        #: Set whenever a second look is over.
+        self._looked = asyncio.Event()
+        #: The second looks that this run has taken, by listing row.
+        self._taken: dict[int, Look] = {}
+        #: Listings that are getting a second look, until its result is stored.
+        self._busy: set[int] = set()
+        #: When the result of a second look was stored. Whoever has read the listing before that
+        #: knows an old state.
+        self._renewed: dict[int, float] = {}
+        #: Second looks that have to wait, and until when.
+        self._later: dict[tuple[int, Look], float] = {}
+        #: Whether only second looks are left, and no site lets the app in.
+        self._shut_out = False
         self._expected: int | None = None
         self._active: set[asyncio.Task[None]] = set()
         #: Whether listings were put back because of trouble that passes.
         self._deferred = False
-        #: Listings whose page failed once. They get another try at the end, but only one.
-        self._failed_once: set[int] = set()
+        #: Listings whose page failed: how often, and since when others might have got through.
+        self._failed: dict[int, tuple[int, float]] = {}
+        #: Why the last listing was put back.
+        self._trouble: Suspend | None = None
         #: Rounds in a row that got nowhere.
         self._fruitless = 0
+        #: Set at the end, when there is no time left for second tries.
+        self._closing = False
         self._searched_before = -1
         self._searched_total = 0
 
@@ -282,11 +338,38 @@ class ScanRun:
             no_match_after=time.time() - self._config.engine.reuse_no_match_days * _DAY,
         )
 
+    def _second_looks(self) -> list[_SecondLook]:
+        sites = []
+        if titles := self._with(CAP_KEYWORD):
+            gate = titles[0]
+            sites.append(_SecondLook(Look.TITLE, gate, gate.provider.concurrency + 1))
+        if self._config.search.read_item_pages:
+            source = self._listings
+            limit = source.concurrency * source.enrich_batch_size + 1
+            sites.append(_SecondLook(Look.PAGE, self._source_gate, limit))
+        if pictures := self._with(CAP_IMAGE):
+            gate = pictures[0]
+            sites.append(_SecondLook(Look.PICTURE, gate, gate.provider.concurrency + 1))
+        return sites
+
     def _with(self, capability: str) -> list[ProviderGate[CandidateProvider]]:
         return [g for g in self._gates if capability in g.provider.capabilities]
 
     async def _in[T](self, executor: Executor, work: Callable[..., T], *args: object) -> T:
         return await asyncio.get_running_loop().run_in_executor(executor, work, *args)
+
+    async def _write[T](self, work: Callable[..., T], *args: object) -> T:
+        """Change the database. Every change is made completely or not at all, so it can be
+        repeated."""
+        for pause in _WRITE_PAUSES:
+            try:
+                return await self._in(self._writer, work, *args)
+            except sqlite3.OperationalError as exc:
+                if self._closing:
+                    raise
+                log.warning("The database cannot be written (%s), again in %.0f s", exc, pause)
+                await asyncio.sleep(pause)
+        return await self._in(self._writer, work, *args)
 
     # ----------------------------------------------------------------- control
 
@@ -303,6 +386,11 @@ class ScanRun:
         """Continue after a pause, and end every wait for a provider."""
         for gate in self._all_gates:
             gate.retry_now()
+        self._later.clear()
+        for site in self._sites:
+            site.refusals = 0
+            if site.closed is not None and site.closed.until is not None:
+                site.closed = None
         self._running.set()
 
     def live_usage(self) -> list[Usage]:
@@ -317,15 +405,17 @@ class ScanRun:
         ]
         try:
             # What an earlier run could not search gets its turn now.
-            await self._in(self._writer, self._store.requeue, self.scan_id, False)
+            await self._write(self._store.requeue, self.scan_id, False)
             async with asyncio.TaskGroup() as group:
                 group.create_task(self._discover())
                 group.create_task(self._work())
+                if self._sites:
+                    group.create_task(self._look_twice())
             return await self._conclude()
         except ExceptionGroup as errors:
             cause = _first(errors)
             if isinstance(cause, _StepAside):
-                return Outcome(ScanState.QUEUED, str(cause), Issue.BLOCKED, cause.until)
+                return cause.outcome
             if not isinstance(cause, Suspend):
                 raise cause from None
             return Outcome(ScanState.PAUSED, str(cause), cause.issue)
@@ -339,7 +429,8 @@ class ScanRun:
         while True:
             await asyncio.sleep(_LOOK_EVERY)
             for gate in self._all_gates:
-                await gate.notice_answer()
+                if await gate.notice_answer():
+                    self._later.clear()
 
     async def _conclude(self) -> Outcome:
         await self._flush()
@@ -365,13 +456,23 @@ class ScanRun:
             notes.append(f"{counts.unsearched:,} products were not searched. {reason}")
         if counts.errors:
             notes.append(f"{counts.errors:,} products failed and can be tried again.")
+        if counts.second_look:
+            closed = [s for s in self._sites if s.closed is not None]
+            names = " and ".join(_NAMES[s.look] for s in closed)
+            notes.append(
+                f"{counts.second_look:,} uncertain products got no second look, because"
+                f" {names or 'the scan'} {'did not let the app in' if names else 'ended early'}."
+            )
+            log.info("Scan %d: %s", self.scan_id, " ".join(str(s.closed) for s in closed))
         return Outcome(ScanState.COMPLETED, " ".join(notes), reason.issue if reason else None)
 
     def _search_off(self) -> Suspend:
         """Why listings were left unsearched."""
-        for gate in self._gates:
+        for gate in self._first_gates:
             if gate.suspended is not None:
                 return gate.suspended
+        if self._trouble is not None:
+            return self._trouble
         return Suspend(Issue.NOT_CONFIGURED, "No search is turned on for this mode.", None)
 
     async def _close(self) -> None:
@@ -380,8 +481,12 @@ class ScanRun:
             self._decider,
             *self._code_lookups.values(),
         ]
+        self._closing = True
         await asyncio.gather(*(b.aclose() for b in batchers))
-        await self._flush()
+        try:
+            await self._flush()
+        except sqlite3.Error:
+            log.exception("The last results could not be stored")
         providers: list[ListingProvider | CandidateProvider] = [
             self._listings,
             *(g.provider for g in self._gates),
@@ -410,10 +515,12 @@ class ScanRun:
                     await self._back([self._source_gate])
                     continue
                 self._discovery_suspended = exc
-            except PageFailed as exc:
+            except (ProviderUnavailable, InvalidResponse) as exc:
                 failures = failures + 1 if self._pages == pages else 1
                 pages = self._pages
-                if failures <= _LIST_TRIES:
+                # If not even the first page can be read, the user should learn that soon.
+                patient = pages > 0 or isinstance(exc, ProviderUnavailable)
+                if patient and failures <= _LIST_TRIES:
                     log.info("The store's list is tried again in %d min", failures)
                     await asyncio.sleep(_LIST_PAUSE * failures)
                     continue
@@ -423,8 +530,7 @@ class ScanRun:
                 self._discovery_error = exc
             break
         partitions = await self._in(self._reader, self._store.partitions, self.scan_id)
-        await self._in(
-            self._writer,
+        await self._write(
             partial(
                 self._store.update_scan,
                 self.scan_id,
@@ -446,9 +552,7 @@ class ScanRun:
                 partial(self._listings.resolve_seller, text), _CALL_TIMEOUT
             )
             self._scan = replace(self._scan, seller_ref=seller)
-            await self._in(
-                self._writer, partial(self._store.update_scan, self.scan_id, seller_ref=seller)
-            )
+            await self._write(partial(self._store.update_scan, self.scan_id, seller_ref=seller))
         return seller
 
     async def _read_store(self, seller: str) -> None:
@@ -472,8 +576,7 @@ class ScanRun:
             if (close := getattr(pages, "aclose", None)) is not None:
                 cleanup.push_async_callback(close)
             async for listings, partition in pages:
-                await self._in(
-                    self._writer,
+                await self._write(
                     self._store.save_page,
                     self.scan_id,
                     listings,
@@ -483,9 +586,7 @@ class ScanRun:
                 )
                 if not known.keys() - {partition.key} and listings and listings[0].seller:
                     label = listings[0].seller
-                    await self._in(
-                        self._writer, partial(self._store.update_scan, self.scan_id, label=label)
-                    )
+                    await self._write(partial(self._store.update_scan, self.scan_id, label=label))
                 known[partition.key] = partition
                 self._expected = _expected_total(known.values())
                 self._pages += 1
@@ -496,7 +597,7 @@ class ScanRun:
     # ----------------------------------------------------------------- work
 
     async def _work(self) -> None:
-        """Feed unprocessed listings to a bounded number of workers.
+        """The first search: feed unprocessed listings to a bounded number of workers.
 
         New and changed ones come first. Those that were searched without success a while ago
         get their next try once the whole store has been read and nothing else is waiting.
@@ -518,6 +619,8 @@ class ScanRun:
                     elif self._active:
                         await asyncio.wait(self._active)
                     elif not await self._another_round():
+                        self._all_searched.set()
+                        self._looked.set()
                         return
                     else:
                         last_row, due = 0, False
@@ -527,11 +630,10 @@ class ScanRun:
                     await self._running.wait()
                     await self._search_possible()
                     await slots.acquire()
-                    slot = _Slot(slots)
-                    task = workers.create_task(self._process(item, slot))
+                    task = workers.create_task(self._process(item))
                     self._active.add(task)
                     task.add_done_callback(self._active.discard)
-                    task.add_done_callback(slot.release)
+                    task.add_done_callback(lambda _: slots.release())
 
     async def _another_round(self) -> bool:
         """At the end of the queue: whether listings that were put back can be tried again."""
@@ -541,38 +643,22 @@ class ScanRun:
                 0 if self._searched_total > self._searched_before else (self._fruitless + 1)
             )
             self._searched_before = self._searched_total
-            away = [g for g in self._all_gates if g.suspended_for_now]
+            away = [g for g in self._first_gates if g.suspended_for_now]
             # A site that has refused every store so far does not get as many tries from each.
             hopeless = bool(away) and all(g.blocks > _MAX_FRUITLESS for g in away)
             if self._fruitless < _MAX_FRUITLESS and not hopeless:
                 await self._back(away)
                 self._deferred = False
-                await self._in(self._writer, self._store.requeue, self.scan_id, False)
+                await self._write(self._store.requeue, self.scan_id, False)
         # ``retry_failed`` may have queued listings during the scan as well.
         return bool(await self._in(self._reader, self._store.pending, self.scan_id, 0, 1))
 
     async def _search_possible(self) -> None:
-        """Hold the listings back while every search site is out of reach."""
+        """Hold the listings back while the sites of the first search are out of reach."""
         since = time.monotonic()
-        while self._gates and (
-            all(g.suspended_for_now for g in self._gates)
-            or (self._text_is_away() and self._pictures_busy())
-        ):
-            await self._step_aside(self._gates, since)
+        while self._first_gates and all(g.suspended_for_now for g in self._first_gates):
+            await self._step_aside(self._first_gates, since)
             await asyncio.sleep(_POLL)
-
-    def _text_is_away(self) -> bool:
-        text = [*self._with(CAP_KEYWORD), *self._with(CAP_IDENTIFIER)]
-        return bool(text) and all(g.suspended_for_now for g in text)
-
-    def _pictures_busy(self) -> bool:
-        """Whether the picture search has enough to do for the next minute.
-
-        It is by far the slowest search. While the text search is out of reach, it takes listings
-        that the text search might settle, but only as many as it needs to stay busy. Otherwise
-        thousands of them would line up for it within a minute.
-        """
-        return self._at_pictures >= sum(g.provider.concurrency for g in self._with(CAP_IMAGE)) + 2
 
     async def _back(self, gates: Sequence[ProviderGate[Any]]) -> None:
         """Wait until one of the suspended ``gates`` may be tried again."""
@@ -591,6 +677,7 @@ class ScanRun:
             time.monotonic() - since < _PATIENCE
             or not self._running.is_set()
             or self._active
+            or any(site.active for site in self._sites)
             or not self._discovery_done
             or self._discovery_error is not None
             or self._discovery_suspended is not None
@@ -604,16 +691,14 @@ class ScanRun:
             return
         await self._flush()
         if self._deferred:
-            await self._in(self._writer, self._store.requeue, self.scan_id, False)
-        raise _StepAside(min(away, key=lambda s: s.until or 0.0))
+            await self._write(self._store.requeue, self.scan_id, False)
+        first = min(away, key=lambda s: s.until or 0.0)
+        raise _StepAside(
+            Outcome(ScanState.QUEUED, str(first), Issue.BLOCKED, again_at=first.until or 0.0)
+        )
 
     def _needs_details(self, listing: Listing) -> bool:
-        return not listing.enriched and self._scan.mode is SearchMode.CASCADE
-
-    def _details_first(self, listing: Listing) -> bool:
-        """Whether title and picture cannot say which of several versions is sold."""
-        several = listing.variation_id is not None or VERSIONS in listing.attributes
-        return several and self._needs_details(listing)
+        return not listing.enriched and any(s.look is Look.PAGE for s in self._sites)
 
     def _oldest_answer(self, item: PendingListing) -> float:
         """An answer from the cache counts for this listing if it was given after this time."""
@@ -622,33 +707,58 @@ class ScanRun:
         # A known listing needs another decision, not another search.
         return 0.0 if item.known else self._reuse.no_match_after
 
-    async def _process(self, item: PendingListing, slot: _Slot) -> None:
-        listing, searched = item.listing, True
+    async def _process(self, item: PendingListing) -> None:
+        """The first search for a listing. Its result counts, whatever may come after it.
+
+        A search service that is out of quota does not end the scan: the listing stays open for
+        the user, or for a later retry.
+        """
+        started = time.monotonic()
+        search = _Search(self, item, lenient=item.row in self._failed)
+        searched, looks = bool(self._gates), Look.NONE
+        result = _not_found(item.listing.listing_id, "")
         try:
-            if self._details_first(listing):
-                listing = await self._enricher.submit(listing)
-            listing, result, searched = await self._find(item, listing, slot)
-        except PageFailed as exc:
-            if item.row in self._failed_once:
+            if self._by_picture_only:
+                await search.search_picture()
+            else:
+                await search.search_title()
+            if (missing := search.missing) is not None and not search.exact:
+                searched, self._trouble = False, missing
+                self._deferred |= missing.until is not None
+            result = search.conclude(str(missing or self._search_off()) if not searched else None)
+            looks = search.looks_left()
+        except (ProviderUnavailable, InvalidResponse) as exc:
+            if self._is_at_fault(item.row, started, exc):
                 result = _error(item.listing.listing_id, str(exc))
             else:  # the others go first, and it gets another try at the end
-                self._failed_once.add(item.row)
                 self._deferred, searched = True, False
+                self._trouble = Suspend(Issue.OFFLINE, str(exc), None)
                 result = _not_found(item.listing.listing_id, str(exc))
         except ProviderError as exc:
             result = _error(item.listing.listing_id, str(exc))
-        except Suspend as exc:
-            if exc.until is None:
-                raise
-            self._deferred, searched = True, False
-            result = _not_found(item.listing.listing_id, str(exc))
         except Exception as exc:
             log.exception("Listing %s failed", item.listing.listing_id)
             result = _error(item.listing.listing_id, f"Unexpected error: {type(exc).__name__}")
-        self._save(item, listing, result, searched)
+        self._text_done += 1
+        self._save(item, search.listing, result, searched, looks)
+
+    def _is_at_fault(self, row: int, started: float, exc: ProviderError) -> bool:
+        """Whether a listing is the trouble, not the line: it fails while others get through."""
+        times, since = self._failed.get(row, (0, math.inf))
+        # An answer that cannot be read is no matter of the line, so only the listing counts.
+        now = started if isinstance(exc, InvalidResponse) else time.monotonic()
+        self._failed[row] = times + 1, min(since, now)
+        answered = max((gate.last_success for gate in self._first_gates), default=0.0)
+        failing = sum(since > answered for _, since in self._failed.values())
+        return answered > since or (times + 1 >= _MOST_FAILURES and failing <= _FEW_FAILING)
 
     def _save(
-        self, item: PendingListing, listing: Listing, result: MatchResult, searched: bool
+        self,
+        item: PendingListing,
+        listing: Listing,
+        result: MatchResult,
+        searched: bool,
+        looks: Look,
     ) -> None:
         self._finish(
             FinishedListing(
@@ -658,132 +768,163 @@ class ScanRun:
                 result=result,
                 listing=listing if listing is not item.listing else None,
                 searched=searched,
+                looks=looks,
             )
         )
 
-    async def _find(
-        self, item: PendingListing, listing: Listing, slot: _Slot
-    ) -> tuple[Listing, MatchResult, bool]:
-        """The search cascade, cheapest step first. Stops at the first exact match.
+    # ----------------------------------------------------------------- second look
 
-        Title and picture from the shop's list often suffice. The listing's own page is opened
-        only if they do not. The picture search comes last and does not hold up other listings.
+    async def _look_twice(self) -> None:
+        """Take second looks wherever a site lets the app in, until nothing is left to do.
 
-        Returns the listing with what was learned about it, and whether the search took place. A
-        search service that is out of quota does not end the scan: the listing stays open for the
-        user, or for a later retry.
+        This runs beside the first search. What it has not got to at the end of that goes on
+        alone, unless another store still waits for its first search.
         """
-        since = self._oldest_answer(item)
-        candidates: dict[str, Candidate] = {}
-        result: MatchResult | None = None
-        searched, later = bool(self._gates), False
-        asked: set[str] = set()
-
-        def is_exact() -> bool:
-            return result is not None and result.status is MatchStatus.EXACT
-
-        def is_open() -> bool:
-            return result is None or result.status is MatchStatus.NOT_FOUND
-
-        def postpone(reason: Suspend) -> None:
-            nonlocal searched, later
-            searched = False
-            if reason.until is not None:
-                self._deferred = later = True
-
-        async def search(requests: Iterable[_Request]) -> None:
-            nonlocal result
-            for request in requests:
-                try:
-                    found = await request()
-                except Suspend as exc:
-                    postpone(exc)
-                    continue
-                if new := _news(candidates, found):
-                    candidates.update(new)
-                    result = await self._decide(listing, list(candidates.values()))
-                if is_exact():
+        checked = 0.0
+        async with asyncio.TaskGroup() as group:
+            while True:
+                self._looked.clear()
+                await self._running.wait()
+                searched = self._all_searched.is_set()
+                if searched and (self._discovery_error or self._discovery_suspended):
+                    if not any(site.active for site in self._sites):
+                        return  # the user has to know now
+                    aside = True
+                else:
+                    aside = searched and self._others_ready()
+                at_rest = searched and not self._busy
+                left = [await self._keep_busy(s, group, searched, aside) for s in self._sites]
+                at_rest = at_rest and not self._busy
+                if at_rest or time.monotonic() - checked >= _LOOK_FOR_WORK:
+                    checked = time.monotonic()
+                    if searched and await self._more_to_search():
+                        self._all_searched.clear()
+                        group.create_task(self._work())
+                        continue
+                if at_rest and not any(left):
                     return
+                if at_rest and aside:
+                    raise _StepAside(Outcome(ScanState.QUEUED, searched=True))
+                self._shut_out = at_rest
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self._looked.wait(), _POLL)
 
-        opened: set[str] = set()
+    async def _more_to_search(self) -> bool:
+        """Whether ``retry_failed`` has queued listings meanwhile."""
+        return bool(await self._in(self._reader, self._store.pending, self.scan_id, 0, 1))
 
-        async def look_closer() -> None:
-            """Amazon showed the right product, but perhaps in another size, colour or pack.
+    async def _keep_busy(
+        self, site: _SecondLook, group: asyncio.TaskGroup, searched: bool, aside: bool
+    ) -> bool:
+        """Give ``site`` as many listings as it takes. Returns whether any are left for it."""
+        if site.closed is not None:
+            return False
+        # The rest of the store's list and the first search come first on their sites.
+        if (
+            not self._discovery_done
+            if site.look is Look.PAGE
+            else (not searched and site.look is Look.TITLE)
+        ):
+            return True
+        if not await self._find_work(site, last=searched and not self._busy):
+            return False
+        if aside or not self._lets_in(site, searched):
+            return site.closed is None
+        while site.waiting and site.active < site.limit:
+            item = site.waiting.popleft()
+            if item.row in self._busy or self._renewed.get(item.row, 0.0) >= site.read_at:
+                continue
+            self._busy.add(item.row)
+            site.active += 1
+            group.create_task(self._look_again(item, site))
+        return True
 
-            Its own page lists them all. That is one page instead of up to three: the listing's
-            own page, the search for its code and the picture search.
-            """
-            while result is not None and not is_exact() and len(opened) < _PRODUCT_PAGES:
-                asin = result.look_at
-                if asin is None or asin in opened:
-                    return
-                opened.add(asin)
-                try:
-                    await search(self._by_product(asin, since))
-                except InvalidResponse:
-                    return
-                except ProviderUnavailable as exc:
-                    if isinstance(exc, PageFailed) and item.row not in self._failed_once:
-                        raise
-                    return  # it has to do without
+    async def _find_work(self, site: _SecondLook, *, last: bool) -> bool:
+        """Read listings for ``site`` if it has none. Returns whether there are any or may be.
 
-        if self._scan.mode is SearchMode.CASCADE:
-            await search([partial(self._among_loaded, listing, since)])
-            if not is_exact():
-                await search(self._by_code(listing, since, asked))
-            if not is_exact():
-                await search(self._by_title(listing, since, asked))
-            await look_closer()
-            # If the title could not be searched, nobody knows yet whether the page is needed.
-            if not is_exact() and searched and self._needs_details(listing):
-                try:
-                    details = await self._enricher.submit(listing)
-                except Suspend as exc:
-                    if exc.until is None:
-                        raise
-                    postpone(exc)
-                    details = listing
-                except ProviderUnavailable as exc:
-                    if isinstance(exc, PageFailed) and item.row not in self._failed_once:
-                        raise
-                    details = listing  # it has to do without
-                if details != listing:
-                    before = set(self._matcher.queries(listing))
-                    listing = details
-                    if candidates:
-                        result = await self._decide(listing, list(candidates.values()))
-                    if not is_exact():
-                        await search(self._by_code(listing, since, asked))
-                    if is_open():
-                        again = self._another_title(listing, before, asked, bool(candidates))
-                        await search(self._by_title(listing, since, asked, again))
-                    await look_closer()
-        self._text_done += 1
+        ``last`` says that nothing else is going on, so the answer has to be right.
+        """
+        now = time.monotonic()
+        if site.waiting or (now - site.read_at < _POLL and site.batch == _FEW and not last):
+            return True
+        site.batch = min(site.batch * 2, _MANY) if now - site.read_at < _LOOK_FOR_WORK else _FEW
+        site.read_at = now
+        limit = site.batch + len(self._busy) + len(self._later)
+        rows = await self._in(self._reader, self._store.open_looks, self.scan_id, site.look, limit)
+        for item in rows:
+            if item.row not in self._busy and self._later.get((item.row, site.look), 0.0) <= now:
+                site.waiting.append(item)
+        if not site.waiting:
+            site.batch = _FEW
+        return bool(rows)
 
-        # What the text search could not settle for now comes back later. See ``_pictures_busy``.
-        enough = later and self._pictures_busy()
-        if is_open() and not enough and (requests := list(self._image_requests(listing, since))):
-            self._to_pictures += 1
-            if self._scan.mode is SearchMode.CASCADE:
-                async with self._picture_queue:
-                    slot.release()
-                    # The details are kept even if the app closes before its turn comes.
-                    waiting = result or _not_found(listing.listing_id, "Waits for its turn.")
-                    self._save(item, listing, waiting, False)
-                    self._at_pictures += 1
-                    try:
-                        await search(requests)
-                    finally:
-                        self._at_pictures -= 1
-            else:
-                await search(requests)
+    def _lets_in(self, site: _SecondLook, searched: bool) -> bool:
+        """Whether ``site`` can be asked now. Gives it up if that has been in vain for hours."""
+        if site.gate.last_success > site.answered:
+            site.answered, site.refusals = site.gate.last_success, 0
+        refusal = site.gate.suspended
+        if refusal is None and site.look is not Look.PICTURE:
+            refusal = self._no_text_search()
+        if refusal is None:
+            return True
+        if refusal is not site.refusal:
+            site.refusal = refusal
+            site.refusals += 1
+        if refusal.until is None or (searched and site.refusals > _MOST_REFUSALS):
+            site.closed = refusal
+        return False
 
-            await look_closer()
+    def _no_text_search(self) -> Suspend | None:
+        """Without Amazon, eBay's page of a listing is of no use."""
+        away = [gate.suspended for gate in self._first_gates]
+        return away[0] if all(away) else None
 
-        if result is None:
-            reason = "No Amazon.de product was found." if searched else str(self._search_off())
-            result = _not_found(listing.listing_id, reason)
-        return listing, result, searched
+    async def _look_again(self, item: PendingListing, site: _SecondLook) -> None:
+        """Ask ``site`` about a listing that the first search has not settled.
+
+        The answers of the first search are stored, so they cost no page. What has been found
+        so far stays in the running.
+        """
+        failures, _ = self._failed.get(item.row, (0, 0.0))
+        last = failures >= _SECOND_LOOK_TRIES - 1
+        search, look, later = _Search(self, item, lenient=last), site.look, 0.0
+        try:
+            await search.start_with_result()
+            await search.search_title(new=look is Look.TITLE)
+            if not search.exact and search.missing is None:
+                if look is Look.PAGE:
+                    await search.read_page()
+                elif look is Look.PICTURE and search.nothing:
+                    await search.search_picture()
+            if search.missing is None or search.exact:
+                self._taken[item.row] = look | self._taken.get(item.row, Look.NONE)
+                looks = search.looks_left()
+                self._save(item, search.listing, search.conclude(), True, looks)
+                return
+            later = search.missing.until or math.inf
+        except (ProviderUnavailable, InvalidResponse) as exc:
+            self._failed[item.row] = failures + 1, time.monotonic()
+            # A page that cannot be read twice is hardly better at the third try.
+            if not last and not (failures and isinstance(exc, InvalidResponse)):
+                later = time.monotonic() + _ANOTHER_TRY * 2**failures
+            log.info("Second look at %s failed: %s", item.listing.listing_id, exc)
+        except Suspend as exc:
+            later = exc.until or math.inf
+        except Exception:
+            log.exception("Second look at %s failed", item.listing.listing_id)
+        finally:
+            site.active -= 1
+            self._looked.set()
+        # The result of the first search stays as it is.
+        if later:
+            self._later[item.row, look] = later
+            if search.listing is not item.listing:
+                await self._write(self._store.save_details, item.row, search.listing)
+        else:
+            await self._write(self._store.close_look, item.row, look)
+        self._busy.discard(item.row)
+
+    # ----------------------------------------------------------------- questions
 
     async def _among_loaded(self, listing: Listing, since: float) -> list[Candidate]:
         """Products of result pages loaded for other listings, if one is an exact match.
@@ -831,6 +972,19 @@ class ScanRun:
             return [min(news, key=lambda q: len(q.split()))]
         return [] if found else queries[-1:]
 
+    async def _older_answer(self, listing: Listing, since: float) -> list[Candidate] | None:
+        """Ten products, from a version before 0.4 that did not keep more of them."""
+        engine = self._config.engine
+        for gate in self._with(CAP_KEYWORD):
+            for query in self._matcher.queries(listing)[: engine.max_keyword_queries]:
+                keys = [f"{engine.results_per_search}:{query}", f"{_OLD_RESULTS}:{query}"]
+                known = await self._in(
+                    self._reader, self._store.cached_candidates, gate.name, "keyword", keys, since
+                )
+                if keys[0] not in known:
+                    return known.get(keys[1])
+        return None
+
     def _by_title(
         self, listing: Listing, since: float, asked: set[str], queries: list[str] | None = None
     ) -> Iterator[_Request]:
@@ -862,10 +1016,12 @@ class ScanRun:
             return isinstance(provider, HidesResults) and provider.unopened(url)
 
         async def ask() -> list[Candidate]:
-            if unopened():
-                return []  # Google has answered, only Amazon was out of reach since then
+            if unopened():  # Google has answered, only Amazon was out of reach since then
+                return self._opened.get(url, [])
             found = await gate.call(partial(provider.by_image, url), _CALL_TIMEOUT)
-            if not unopened():
+            if unopened():
+                self._opened[url] = list(found)
+            else:
                 await self._remember(gate, "image", {key: found})
             return found
 
@@ -886,6 +1042,16 @@ class ScanRun:
         await self._remember(gate, "image", {picture_key(url): self._opened[url]})
         if not provider.unopened(url):
             del self._opened[url]
+        return found
+
+    async def _pages_read(self, asins: list[str], since: float) -> list[Candidate]:
+        """The versions on those product pages that are still stored."""
+        found: list[Candidate] = []
+        for gate in self._with(CAP_PRODUCT) if asins else ():
+            pages = await self._in(
+                self._reader, self._store.cached_candidates, gate.name, "product", asins, since
+            )
+            found += [version for page in pages.values() for version in page]
         return found
 
     def _by_product(self, asin: str, since: float) -> Iterator[_Request]:
@@ -960,16 +1126,10 @@ class ScanRun:
         """
         lock = self._asking.setdefault((gate.name, kind, key), asyncio.Lock())
         async with lock:
-            keys = [key]
-            if kind == "keyword" and not since:
-                # Up to version 0.4 answers had ten products. They do for another decision.
-                keys.append(f"10:{key.partition(':')[2]}")
             known = await self._in(
-                self._reader, self._store.cached_candidates, gate.name, kind, keys, since
+                self._reader, self._store.cached_candidates, gate.name, kind, [key], since
             )
-            return next((known[k] for k in keys if k in known), None) or (
-                [] if known else await ask()
-            )
+            return known[key] if key in known else await ask()
 
     async def _remember(
         self, gate: ProviderGate[CandidateProvider], kind: str, found: dict[str, list[Candidate]]
@@ -1015,26 +1175,40 @@ class ScanRun:
     async def _flush(self) -> None:
         while self._finished:
             batch, self._finished = self._finished[:_FLUSH_SIZE], self._finished[_FLUSH_SIZE:]
-            await self._in(
-                self._writer, self._store.save_results, self.scan_id, batch, self._reuse.version
-            )
+            try:
+                await self._write(
+                    self._store.save_results, self.scan_id, batch, self._reuse.version
+                )
+            except sqlite3.Error:
+                self._finished = batch + self._finished
+                raise
+            for item in batch:
+                if item.row in self._busy:
+                    self._busy.remove(item.row)
+                    self._renewed[item.row] = time.monotonic()
         for gate in self._all_gates:
             requests, tokens = gate.unrecorded_usage()
             if requests or tokens:
-                await self._in(
-                    self._writer, self._store.add_usage, gate.name, self.scan_id, requests, tokens
-                )
+                await self._write(self._store.add_usage, gate.name, self.scan_id, requests, tokens)
 
     async def _flush_loop(self) -> None:
         while True:
             await asyncio.sleep(_FLUSH_EVERY)
-            await self._flush()
+            try:
+                await self._flush()
+            except sqlite3.Error:
+                log.exception("Results could not be stored yet")
 
     async def _publish_loop(self) -> None:
         reported = -_REPORT_EVERY
         while True:
             started = time.monotonic()
-            self._publish(progress := await self.progress())
+            try:
+                self._publish(progress := await self.progress())
+            except sqlite3.Error:
+                log.exception("The progress could not be read")
+                await asyncio.sleep(_POLL)
+                continue
             if started - reported >= _REPORT_EVERY:
                 reported = started
                 self._report(progress)
@@ -1046,8 +1220,8 @@ class ScanRun:
         pages = ", ".join(f"{g.name} {g.provider.usage().requests}" for g in self._all_gates)
         log.info(
             "Scan %d: %s, %d of %d products done, %d matches, %d to review, %d errors, %d put back;"
-            " %d in work, %d answered from pages already loaded, %d went on to pictures;"
-            " requests: %s",
+            " %d in work, %d answered from pages already loaded;"
+            " second looks: %d taken, %s left; requests: %s",
             p.scan_id,
             p.state,
             p.scanned,
@@ -1058,23 +1232,35 @@ class ScanRun:
             p.unsearched,
             len(self._active),
             self._already_loaded,
-            self._to_pictures,
+            len(self._taken),
+            p.second_look,
             pages,
         )
 
     async def progress(self) -> ScanProgress:
         counts = await self._in(self._reader, self._store.counts, [self.scan_id])
         scan = await self._in(self._reader, self._store.scan, self.scan_id)
-        state, trouble = ScanState.RUNNING, None
+        state, trouble, message = ScanState.RUNNING, None, ""
         if not self._running.is_set():
             state = ScanState.PAUSED
         else:
             self._measure()
             source = self._source_gate.trouble()
-            search = [gate.trouble() for gate in self._gates]
-            trouble = next(filter(None, [source, *search]), None)
+            search = [gate.trouble() for gate in self._first_gates]
+            found = [t for t in (source, *(g.trouble() for g in self._gates)) if t is not None]
+            # What the user can do something about comes first.
+            found.sort(key=lambda t: t.issue is not Issue.BLOCKED)
+            if found:
+                trouble = found[0]
+                message = " ".join(dict.fromkeys(t.message for t in found))
             reading = not self._discovery_done and source is None
-            if trouble and not reading and (not self._active or (search and all(search))):
+            if self._all_searched.is_set() and self._sites:
+                stuck = self._shut_out
+            else:
+                stuck = not reading and bool(
+                    (search and all(search)) or (not self._active and (source or any(search)))
+                )
+            if trouble and stuck:
                 state = ScanState.WAITING
         return ScanProgress(
             scan_id=self.scan_id,
@@ -1091,11 +1277,12 @@ class ScanRun:
             eta_seconds=self._eta(counts) if state is ScanState.RUNNING else None,
             discovery_done=scan.discovery_done,
             coverage_complete=scan.coverage_complete,
-            message=trouble.message if trouble else "",
+            message=message,
             issue=trouble.issue if trouble else None,
             resumes_at=trouble.resumes_at if trouble else None,
             reused=counts.reused,
             new_links=counts.new_links,
+            second_look=counts.second_look,
         )
 
     def _eta(self, counts: Counts) -> float | None:
@@ -1110,21 +1297,21 @@ class ScanRun:
             # The rest of the store probably has as many known listings as the part read so far.
             to_search = 1 - counts.reused / counts.discovered
             to_start += max(0, self._expected - counts.discovered) * to_search
-        if self._text_done < 10:
+        if self._all_searched.is_set() and to_start < 1:
+            sites = [(s.gate, float(counts.looks.get(s.look, 0))) for s in self._sites]
+        elif self._text_done < 10:
             return None
+        else:
+            # The second look goes on beside the first search, and may go on after it.
+            sites = []
+            for gate in self._first_gates:
+                used = gate.provider.usage().requests - self._used_before[gate.name]
+                sites.append((gate, used / self._text_done * to_start))
         longest = 0.0
-        for gate in self._all_gates:
-            used = gate.provider.usage().requests - self._used_before[gate.name]
-            if CAP_IMAGE in getattr(gate.provider, "capabilities", ()):
-                share = self._to_pictures / self._text_done
-                pages = share * to_start + counts.unsearched
-            else:
-                reading = self._pages if gate is self._source_gate else 0
-                pages = max(0, used - reading) / self._text_done * to_start
-            pace = self._paces[gate.name].seconds
+        for gate, pages in sites:
             if pages < 1:
                 continue
-            if pace is None:
+            if (pace := self._paces[gate.name].seconds) is None:
                 return None
             wait = 0.0
             if (suspended := gate.suspended) is not None and suspended.until is not None:
@@ -1139,6 +1326,169 @@ class ScanRun:
                 pace.interrupt()
             else:
                 pace.measure(gate.provider.usage().requests)
+
+
+class _Search:
+    """The search for one listing, as far as it has got. It ends at the first exact match."""
+
+    def __init__(self, run: ScanRun, item: PendingListing, *, lenient: bool) -> None:
+        """``lenient``: a page that fails is done without."""
+        self._run = run
+        self._item = item
+        #: With what was learned about it on the way.
+        self.listing = item.listing
+        self._since = run._oldest_answer(item)
+        self._lenient = lenient
+        self._candidates: dict[str, Candidate] = {}
+        self._result: MatchResult | None = None
+        self._asked: set[str] = set()
+        self._opened: set[str] = set()
+        #: Whether the title search has only an old, short answer.
+        self._short = False
+        #: Why a part of the search did not take place.
+        self.missing: Suspend | None = None
+
+    @property
+    def exact(self) -> bool:
+        return self._result is not None and self._result.status is MatchStatus.EXACT
+
+    @property
+    def nothing(self) -> bool:
+        return self._result is None or self._result.status is MatchStatus.NOT_FOUND
+
+    def conclude(self, missing: str | None = None) -> MatchResult:
+        """``missing`` says why the search did not take place, or not in full."""
+        reason = missing or "No Amazon.de product was found."
+        return self._result or _not_found(self.listing.listing_id, reason)
+
+    def looks_left(self) -> Look:
+        """What could still settle the listing after this."""
+        run, before = self._run, self._item
+        looks = Look.NONE
+        if self.exact:
+            return looks
+        if self._short:
+            looks |= Look.TITLE
+        if run._needs_details(self.listing) and (
+            before.result is None or Look.PAGE in before.looks
+        ):
+            looks |= Look.PAGE
+            if self._result is not None and self._result.ask_listing:
+                looks |= Look.URGENT
+        if (
+            self.nothing
+            and self.listing.image_urls
+            and (
+                before.result is None
+                or before.result.status is not MatchStatus.NOT_FOUND
+                or Look.PICTURE in before.looks
+            )
+        ):
+            looks |= Look.PICTURE
+        # Those that this run knows how to take, and has not taken yet.
+        possible = Look.URGENT
+        for site in run._sites:
+            possible |= site.look
+        return looks & possible & ~run._taken.get(before.row, Look.NONE)
+
+    async def start_with_result(self) -> None:
+        """Judge what earlier searches have found, now with all that is known."""
+        if (result := self._item.result) is not None:
+            stored = (result.candidate, *result.alternatives)
+            found = {c.asin: c for c in stored if c is not None}
+            # Only a few versions are stored with a result. The page that was read has all.
+            read = [asin for asin, c in found.items() if _has_details(c)]
+            for version in await self._run._pages_read(read, self._since):
+                found.setdefault(version.asin, version)
+            await self._judge(list(found.values()))
+
+    async def search_title(self, new: bool = False) -> None:
+        """Amazon alone, with what is known about the listing. ``new`` rules out old answers."""
+        run = self._run
+        await self._ask([partial(run._among_loaded, self.listing, self._since)])
+        if not self.exact:
+            await self._ask(run._by_code(self.listing, self._since, self._asked))
+        if not self.exact and not new:
+            older = await run._older_answer(self.listing, self._since)
+            if older is not None:
+                self._short = True
+                await self._judge(older)
+        if not self.exact and not self._short:
+            await self._ask(run._by_title(self.listing, self._since, self._asked))
+        await self._look_closer()
+        if self.nothing and not self._short and self.missing is None:
+            broadest = run._matcher.queries(self.listing)[-1:]
+            await self._ask(run._by_title(self.listing, self._since, self._asked, broadest))
+            await self._look_closer()
+
+    async def read_page(self) -> None:
+        """The listing's own page, and what to ask Amazon with it."""
+        run = self._run
+        if not run._needs_details(self.listing):
+            return  # it was read before, so the search has used it already
+        before = set(run._matcher.queries(self.listing))
+        try:
+            details = await run._enricher.submit(self.listing)
+        except (ProviderUnavailable, InvalidResponse):
+            if not self._lenient:
+                raise
+            return
+        if details == self.listing:
+            return
+        self.listing = details
+        if self._candidates:
+            self._result = await run._decide(details, list(self._candidates.values()))
+        if not self.exact:
+            await self._ask(run._by_code(details, self._since, self._asked))
+        if self.nothing:
+            again = run._another_title(details, before, self._asked, bool(self._candidates))
+            await self._ask(run._by_title(details, self._since, self._asked, again))
+        await self._look_closer()
+
+    async def search_picture(self) -> None:
+        try:
+            await self._ask(self._run._image_requests(self.listing, self._since))
+        except (ProviderUnavailable, InvalidResponse):
+            if not self._lenient or self._run._by_picture_only:
+                raise
+        await self._look_closer()
+
+    async def _ask(self, requests: Iterable[_Request]) -> None:
+        for request in requests:
+            try:
+                found = await request()
+            except Suspend as exc:
+                if self.missing is None or exc.until is not None:
+                    self.missing = exc
+                continue
+            await self._judge(found)
+            if self.exact:
+                return
+
+    async def _judge(self, found: list[Candidate]) -> None:
+        if new := _news(self._candidates, found):
+            self._candidates.update(new)
+            self._result = await self._run._decide(self.listing, list(self._candidates.values()))
+
+    async def _look_closer(self) -> None:
+        """Amazon showed the right product, but perhaps in another size, colour or pack.
+
+        Its own page lists them all. That is one page instead of up to three: the listing's
+        own page, the search for its code and the picture search.
+        """
+        while self._result is not None and not self.exact and len(self._opened) < _PRODUCT_PAGES:
+            asin = self._result.look_at
+            if asin is None or asin in self._opened:
+                return
+            self._opened.add(asin)
+            try:
+                await self._ask(self._run._by_product(asin, self._since))
+            except InvalidResponse:
+                return
+            except ProviderUnavailable:
+                if not self._lenient:
+                    raise
+                return  # it has to do without
 
 
 def _first(errors: ExceptionGroup) -> Exception:

@@ -194,7 +194,8 @@ def _total(root: Node) -> int | None:
             found = _TOTAL.search(text) if len(text) < 200 else None
             if found:
                 return parse_count(found[1])
-    return None
+    # What eBay shows below "no results" are other sellers' items.
+    return 0 if root.find(lambda n: n.has_class("srp-save-null-search")) else None
 
 
 def _has_next(root: Node) -> bool | None:

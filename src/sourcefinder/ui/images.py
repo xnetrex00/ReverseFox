@@ -16,9 +16,9 @@ from sourcefinder.interfaces import ImageFetcher
 
 log = logging.getLogger(__name__)
 
-EDGE = 360
+EDGE = 480
 MAX_SOURCE_EDGE = 12_000
-CACHED = 80
+CACHED = 120
 
 
 def decode(data: bytes) -> QImage | None:

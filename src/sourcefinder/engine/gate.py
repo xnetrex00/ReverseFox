@@ -18,6 +18,7 @@ from ..interfaces import (
     InvalidResponse,
     ListingProvider,
     NotConfigured,
+    Offline,
     PageFailed,
     ProviderUnavailable,
     QuotaExceeded,
@@ -37,10 +38,21 @@ _MAX_BACKOFF = 60.0
 #: After this many failures in a row, roughly ten minutes, the line counts as down.
 _MAX_FAILURES = 15
 _OUTAGE_PAUSE = 600.0
-#: Repeated blocks double the pause up to this.
-_LONGEST_BLOCK = 21_600.0
+#: How often to look whether the connection to the internet is back, and how many times. After that
+#: the pauses grow as with any other failure: perhaps only this site cannot be found.
+_OFFLINE_PAUSE, _OFFLINE_LOOKS = 10.0, 90
+#: Repeated blocks double the pause up to this: one page per hour is no burden for a site.
+_LONGEST_BLOCK = 3600.0
 #: A browser may not start while the last one is still closing or an update is being installed.
 _START_PAUSES = (10.0, 60.0, 300.0)
+#: If it has worked before, it is tried again this often. Nobody may be there to help.
+_RESTART_PAUSE = 1200.0
+#: A request that fails this often is put back, even if nothing else shows that the line works.
+_MOST_ATTEMPTS = 6
+#: An answer that cannot be read is hardly better at the third try.
+_READ_ATTEMPTS = 2
+#: Requests in a row without a readable answer that count as trouble of the site.
+_MAX_UNREADABLE = 5
 
 
 class Suspend(Exception):
@@ -121,6 +133,8 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
         self._outage = outage or Outage()
         self._suspended = self._outage.suspended
         self._failures = 0
+        self._unreadable = 0
+        self._offline = 0
         self._failed_starts = 0
         self._last_success = 0.0
         self._recorded = Usage(provider.name)
@@ -143,6 +157,11 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
         return (s := self.suspended) is not None and s.until is not None
 
     @property
+    def last_success(self) -> float:
+        """When the provider answered last (``time.monotonic``), 0 if it never did."""
+        return self._last_success
+
+    @property
     def blocks(self) -> int:
         """How often in a row the site has refused access, also in earlier scans."""
         return self._outage.blocks
@@ -155,8 +174,9 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
         Raises ``Suspend`` when the provider is out of service, and the provider's own error
         when only this request is at fault. A request that hangs counts as unavailable.
         """
-        attempts = 0
-        first_failure: float | None = None
+        attempts = failures = unreadable = 0
+        #: When this request failed for the last time.
+        failed: float | None = None
         while True:
             await self.ready()
             async with self._slots:
@@ -180,21 +200,24 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
                     self._outage.blocks += 1
                     issue = Issue.BLOCKED if exc.asks else Issue.RATE_LIMITED
                     self._suspend(issue, str(exc), pause, exc.answered)
+                except Offline as exc:
+                    self._no_connection(started, str(exc))
                 except (ProviderUnavailable, TimeoutError) as exc:
                     # If the site answers or others got through meanwhile, the request may be the
                     # problem, not the line.
-                    others = first_failure is not None and self._last_success > first_failure
-                    if others or isinstance(exc, PageFailed):
-                        attempts += 1
-                        if attempts >= self._max_attempts:
-                            if isinstance(exc, ProviderUnavailable):
-                                raise
-                            raise ProviderUnavailable(f"{self.name} did not answer") from exc
-                    first_failure = first_failure or time.monotonic()
+                    others = self._last_success > (started if failed is None else failed)
+                    failed = time.monotonic()
+                    attempts += others or isinstance(exc, PageFailed)
+                    failures += 1
+                    if attempts >= self._max_attempts or failures >= _MOST_ATTEMPTS:
+                        if isinstance(exc, ProviderUnavailable):
+                            raise
+                        raise ProviderUnavailable(f"{self.name} did not answer") from exc
                     self._back_off(started, str(exc) or f"{self.name} did not answer")
-                except InvalidResponse:
-                    attempts += 1
-                    if attempts >= self._max_attempts:
+                except InvalidResponse as exc:
+                    unreadable += 1
+                    if unreadable >= _READ_ATTEMPTS:
+                        self._cannot_read(str(exc))
                         raise
                     await asyncio.sleep(1.0)
                 except AuthError as exc:
@@ -220,7 +243,8 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
 
     def succeeded(self) -> None:
         self._last_success = time.monotonic()
-        self._failures = self._failed_starts = self._outage.blocks = 0
+        self._failures = self._unreadable = self._offline = self._failed_starts = 0
+        self._outage.blocks = 0
 
     def retry_now(self) -> None:
         """The user wants no more waiting."""
@@ -228,19 +252,21 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
         if self._suspended is not None and self._suspended.until is not None:
             self._suspended = self._outage.suspended = None
 
-    async def notice_answer(self) -> None:
-        """Go on as soon as the user has answered the site's question."""
+    async def notice_answer(self) -> bool:
+        """Go on as soon as the user has answered the site's question. Returns whether they have."""
         suspended = self.suspended
         if suspended is None or suspended.answered is None or suspended.until is None:
-            return
+            return False
         try:
             answered = await suspended.answered()
         except Exception:
             log.exception("Looking at the question of %s failed", self.name)
-            return
-        if answered and self._suspended is suspended:
-            log.info("The question of %s has been answered", self.name)
-            self.retry_now()
+            return False
+        if not answered or self._suspended is not suspended:
+            return False
+        log.info("The question of %s has been answered", self.name)
+        self.retry_now()
+        return True
 
     # ------------------------------------------------------------- trouble
 
@@ -291,10 +317,29 @@ class ProviderGate[P: ListingProvider | CandidateProvider]:
         seconds = min(_MAX_BACKOFF, 2.0 ** min(self._failures, 6)) * random.uniform(0.8, 1.0)
         self._wait(seconds, Issue.OFFLINE, message)
 
+    def _no_connection(self, started: float, message: str) -> None:
+        if started >= self._hold.since:
+            self._offline += 1
+        if self._offline > _OFFLINE_LOOKS:
+            self._back_off(started, message)
+        else:
+            self._wait(_OFFLINE_PAUSE, Issue.OFFLINE, message)
+
+    def _cannot_read(self, message: str) -> None:
+        """One page may be odd. Several in a row mean that the site sends something else now."""
+        self._unreadable += 1
+        if self._unreadable >= _MAX_UNREADABLE:
+            self._unreadable = 0
+            pause = min(_LONGEST_BLOCK, _OUTAGE_PAUSE * 2**self._outage.blocks)
+            self._outage.blocks += 1
+            self._suspend(Issue.UNKNOWN, message, pause)
+
     def _start_again(self, started: float, message: str) -> None:
         if started < self._hold.since:
             return  # a parallel request has already reported it
         if self._failed_starts >= len(_START_PAUSES):
+            if self._last_success:
+                self._suspend(Issue.NOT_CONFIGURED, message, _RESTART_PAUSE)
             self._suspend(Issue.NOT_CONFIGURED, message)
         log.warning("%s could not start: %s", self.name, message)
         self._failed_starts += 1

@@ -54,6 +54,27 @@ def test_same_shape_in_another_colour_is_a_variant():
     assert verdict and verdict.likeness is Likeness.RECOLORED
 
 
+@pytest.mark.parametrize("size", [600, 420])
+def test_a_small_part_in_another_colour_is_noticed(size):
+    """One photo for all versions, with only the handle recoloured."""
+
+    def with_handle(color):
+        rgb = product()
+        return cv2.rectangle(rgb, (400, 420), (480, 520), color, -1)
+
+    ours = picture(with_handle((30, 60, 160)))
+    for color, same in (((30, 60, 160), True), ((160, 40, 40), False), ((240, 200, 30), False)):
+        small = cv2.resize(with_handle(color), (size, size), interpolation=cv2.INTER_AREA)
+        assert (compare(ours, picture(small)) is Likeness.SAME) is same
+
+
+def test_any_picture_of_the_product_may_be_the_one_that_the_seller_shows():
+    ours = picture(product(1))
+    gallery = [picture(product(2)), picture(product(1))]
+    verdict = judge([ours], gallery, similar_from=0.9, different_below=0.45)
+    assert verdict and verdict.likeness is Likeness.SAME and verdict.strong
+
+
 def labelled(text):
     rgb = product()
     cv2.rectangle(rgb, (140, 400), (460, 500), (255, 255, 255), -1)

@@ -28,7 +28,19 @@ from ..models import MatchJob, MatchStatus, ResultQuery, ResultRow, Verdict
 from . import create_matcher
 
 TARGET = 0.98
-COLUMNS = ["correct", "ebay_title", "amazon_title", "confidence", "ebay_url", "amazon_url", "reasons", "status", "scan_id", "listing_id", "asin"]
+COLUMNS = [
+    "correct",
+    "ebay_title",
+    "amazon_title",
+    "confidence",
+    "ebay_url",
+    "amazon_url",
+    "reasons",
+    "status",
+    "scan_id",
+    "listing_id",
+    "asin",
+]
 _YES, _NO = {"y", "yes", "j", "ja", "1", "true"}, {"n", "no", "nein", "0", "false"}
 
 
@@ -53,7 +65,9 @@ def lower_bound(right: int, total: int, z: float = 1.645) -> float:
     return max(0.0, (centre - spread) / (1 + square / total))
 
 
-def draw_sample(store: Store, status: MatchStatus, count: int, seed: int, scans: Sequence[int] | None = None) -> list[ResultRow]:
+def draw_sample(
+    store: Store, status: MatchStatus, count: int, seed: int, scans: Sequence[int] | None = None
+) -> list[ResultRow]:
     """Random results with a proposed product. Demo scans are left out: they are synthetic."""
     query = ResultQuery(scan_ids=tuple(scans) if scans else None)
     picked: list[ResultRow] = []
@@ -78,11 +92,26 @@ def write_sample(store: Store, rows: Sequence[ResultRow], path: Path) -> None:
         writer.writerow(COLUMNS)
         for row in rows:
             item = store.detail(row.scan_id, row.listing_id)
-            reasons = [e for e in item.result.evidence if e.verdict is not Verdict.NEUTRAL] if item else []
-            writer.writerow([
-                "", _plain(row.ebay_title), _plain(row.amazon_title or ""), f"{row.confidence:.1f}", row.ebay_url, row.amazon_url,
-                _plain("; ".join(f"{e.name}: {e.detail}" for e in reasons)), row.status.value, row.scan_id, row.listing_id, row.asin,
-            ])
+            reasons = (
+                [e for e in item.result.evidence if e.verdict is not Verdict.NEUTRAL]
+                if item
+                else []
+            )
+            writer.writerow(
+                [
+                    "",
+                    _plain(row.ebay_title),
+                    _plain(row.amazon_title or ""),
+                    f"{row.confidence:.1f}",
+                    row.ebay_url,
+                    row.amazon_url,
+                    _plain("; ".join(f"{e.name}: {e.detail}" for e in reasons)),
+                    row.status.value,
+                    row.scan_id,
+                    row.listing_id,
+                    row.asin,
+                ]
+            )
 
 
 def _plain(text: str) -> str:
@@ -96,17 +125,28 @@ def read_checked(path: Path) -> tuple[list[Checked], int]:
     with path.open(encoding="utf-8-sig", newline="") as file:
         header = file.readline()
         file.seek(0)
-        for number, row in enumerate(csv.DictReader(file, delimiter=";" if header.count(";") else ","), start=2):
+        for number, row in enumerate(
+            csv.DictReader(file, delimiter=";" if header.count(";") else ","), start=2
+        ):
             answer = (row.get("correct") or "").strip().lower()
             if not answer:
                 open_rows += 1
                 continue
             if answer not in _YES | _NO:
-                raise ValueError(f"Line {number}: write y or n into the column 'correct', not {answer!r}")
-            checked.append(Checked(
-                answer in _YES, float(row["confidence"].replace(",", ".")), row["ebay_title"], row["amazon_title"],
-                int(row["scan_id"]), row["listing_id"], row["asin"],
-            ))
+                raise ValueError(
+                    f"Line {number}: write y or n into the column 'correct', not {answer!r}"
+                )
+            checked.append(
+                Checked(
+                    answer in _YES,
+                    float(row["confidence"].replace(",", ".")),
+                    row["ebay_title"],
+                    row["amazon_title"],
+                    int(row["scan_id"]),
+                    row["listing_id"],
+                    row["asin"],
+                )
+            )
     return checked, open_rows
 
 
@@ -115,16 +155,29 @@ def report(checked: Sequence[Checked], open_rows: int = 0) -> str:
         return "No row has been checked yet."
     right = sum(c.correct for c in checked)
     limit = lower_bound(right, len(checked))
-    lines = [f"Checked: {len(checked)}, right: {right}, wrong: {len(checked) - right}, precision {right / len(checked):.1%}"]
+    lines = [
+        f"Checked: {len(checked)}, right: {right}, wrong: {len(checked) - right}, precision {right / len(checked):.1%}"
+    ]
     lines.append(f"With 95 % confidence the true precision is at least {limit:.1%}")
     if open_rows:
-        lines.append(f"{open_rows} rows are unchecked. Skipping hard cases makes the result look better than it is.")
-    lines.append(f"Target of more than {TARGET:.0%}: " + ("shown by this sample" if limit > TARGET else "NOT shown by this sample"))
+        lines.append(
+            f"{open_rows} rows are unchecked. Skipping hard cases makes the result look better than it is."
+        )
+    lines.append(
+        f"Target of more than {TARGET:.0%}: "
+        + ("shown by this sample" if limit > TARGET else "NOT shown by this sample")
+    )
     for low, high in ((90, 95), (95, 99), (99, 100.1)):
         part = [c.correct for c in checked if low <= c.confidence < high]
         if part:
-            lines.append(f"  confidence {low} to {min(high, 100):.0f}: {sum(part)} of {len(part)} right")
-    lines += [f"  WRONG {c.asin} ({c.confidence:.0f}): {c.ebay_title} <> {c.amazon_title}" for c in checked if not c.correct]
+            lines.append(
+                f"  confidence {low} to {min(high, 100):.0f}: {sum(part)} of {len(part)} right"
+            )
+    lines += [
+        f"  WRONG {c.asin} ({c.confidence:.0f}): {c.ebay_title} <> {c.amazon_title}"
+        for c in checked
+        if not c.correct
+    ]
     return "\n".join(lines)
 
 
@@ -140,8 +193,16 @@ async def replay(store: Store, checked: Sequence[Checked]) -> str:
                 continue
             candidates = (item.result.candidate, *item.result.alternatives)
             prepared = await matcher.prepare(item.listing, candidates)
-            result = (await asyncio.to_thread(matcher.match_batch, [MatchJob(item.listing, candidates, prepared)]))[0]
-            exact = result.status is MatchStatus.EXACT and result.candidate is not None and result.candidate.asin == c.asin
+            result = (
+                await asyncio.to_thread(
+                    matcher.match_batch, [MatchJob(item.listing, candidates, prepared)]
+                )
+            )[0]
+            exact = (
+                result.status is MatchStatus.EXACT
+                and result.candidate is not None
+                and result.candidate.asin == c.asin
+            )
             kept += c.correct and exact
             lost += c.correct and not exact
             still_wrong += not c.correct and exact
@@ -154,16 +215,25 @@ async def replay(store: Store, checked: Sequence[Checked]) -> str:
 
 
 def main(arguments: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="benchmark", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--db", type=Path, default=None, help="database file (default: the app's own)")
+    parser = argparse.ArgumentParser(
+        prog="benchmark", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--db", type=Path, default=None, help="database file (default: the app's own)"
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     sample = commands.add_parser("sample", help="draw random matches to check by hand")
     sample.add_argument("--out", type=Path, required=True)
     sample.add_argument("--count", type=int, default=300)
     sample.add_argument("--status", choices=["exact", "review"], default="exact")
-    sample.add_argument("--scan", type=int, action="append", help="only this scan (can be repeated)")
+    sample.add_argument(
+        "--scan", type=int, action="append", help="only this scan (can be repeated)"
+    )
     sample.add_argument("--seed", type=int, default=1)
-    for name, text in (("report", "compute precision from a checked sample"), ("replay", "decide a checked sample again")):
+    for name, text in (
+        ("report", "compute precision from a checked sample"),
+        ("replay", "decide a checked sample again"),
+    ):
         commands.add_parser(name, help=text).add_argument("file", type=Path)
     args = parser.parse_args(arguments)
 
@@ -184,11 +254,16 @@ def main(arguments: Sequence[str] | None = None) -> int:
             print(asyncio.run(replay(store, read_checked(args.file)[0])))
             return 0
         if args.out.exists():
-            print(f"{args.out} exists already and may hold your answers. Choose another name.", file=sys.stderr)
+            print(
+                f"{args.out} exists already and may hold your answers. Choose another name.",
+                file=sys.stderr,
+            )
             return 1
         rows = draw_sample(store, MatchStatus(args.status), args.count, args.seed, args.scan)
         write_sample(store, rows, args.out)
-        print(f"{len(rows)} rows written to {args.out}. Write y or n into the first column of every row.")
+        print(
+            f"{len(rows)} rows written to {args.out}. Write y or n into the first column of every row."
+        )
         return 0
     finally:
         store.close()

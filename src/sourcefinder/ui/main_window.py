@@ -57,37 +57,52 @@ from sourcefinder.ui import theme
 from sourcefinder.ui.bridge import Bridge
 from sourcefinder.ui.coverage_dialog import CoverageDialog
 from sourcefinder.ui.export_bar import ExportBar
+from sourcefinder.ui.filter_row import FilterRow
 from sourcefinder.ui.garbage import GarbageCollector
 from sourcefinder.ui.images import ImageLoader
 from sourcefinder.ui.inspector import Inspector
-from sourcefinder.ui.notices import Action, NoticeArea, queue_notice, scan_notices
+from sourcefinder.ui.notices import (
+    Action,
+    NoticeArea,
+    issue_notice,
+    queue_notice,
+    scan_notices,
+)
 from sourcefinder.ui.notify import Notifier
 from sourcefinder.ui.results_model import ResultsModel
 from sourcefinder.ui.results_view import ResultsView
+from sourcefinder.ui.saved_csv import SavedCsv
 from sourcefinder.ui.scope import Scope, available_scopes, pick_scope
 from sourcefinder.ui.self_test_dialog import SelfTestDialog
 from sourcefinder.ui.services import Services
-from sourcefinder.ui.settings_dialog import SettingsDialog
+from sourcefinder.ui.settings_dialog import SettingsDialog, csv_folder
+from sourcefinder.ui.state_line import Activity, StateLine, activity
 from sourcefinder.ui.stores_page import StoresPage, can_resume, percent, unfinished_scan
 from sourcefinder.ui.text import (
     STATE_LABELS,
     eta,
     export_name,
+    in_second_look,
+    moment,
     number,
     parse_inputs,
     plural,
     scan_name,
     stamp,
+    trouble,
 )
 from sourcefinder.ui.widgets import (
     Choice,
     ComboBox,
     Figure,
+    FigureRow,
     FilterTab,
     OutcomeBar,
     StoreInput,
+    WithPanel,
     button,
     fitted,
+    hairline,
     icon_button,
     label,
 )
@@ -98,6 +113,8 @@ log = logging.getLogger(__name__)
 _TROUBLE_OVER = 120.0
 
 REFRESH_MS = 350
+#: For how many of the next products the pictures are loaded while one is being looked at.
+AHEAD = 4
 DEMO_STORE = "demo:240"
 
 TABS: tuple[tuple[ResultView, str, str | None], ...] = (
@@ -174,10 +191,22 @@ class MainWindow(QMainWindow):
         self._queue: QueueReport | None = None
         self._starting = True  # until the first snapshot is there
         self.notifier = Notifier(self)
+        self.saved_csv = SavedCsv(
+            self.bridge,
+            controller,
+            lambda: self._config,
+            self._setting("saved_csv", ""),
+            lambda text: self._set_setting("saved_csv", text),
+            self._csv_updated,
+            self._csv_not_updated,
+            self,
+        )
         self._told: set[tuple[Any, ...]] = set()  # what the user has been notified of
         self._trouble_seen: dict[str, float] = {}  # when each trouble was last there
         self._live: ScanProgress | None = None  # last event of the engine
         self._follow_row: int | None = None
+        self._place = 0  # where in the list the open product is, or was
+        self._open_first = False  # Review starts with its first product
         self._undoable: str | None = None
         self._closing = False
 
@@ -234,17 +263,21 @@ class MainWindow(QMainWindow):
         self.scope_box = ComboBox(heading=True)
         self.scope_box.setAccessibleName("Store")
         self.scope_box.activated.connect(self._scope_chosen)
-        self.state_label = label("", "muted")
+        self.state_line = StateLine()
+        self.state_label = self.state_line.label
         self.stores_button = button("Stores", self.show_stores)
         self.stores_button.setToolTip("Show all stores with their progress")
         self.stores_button.setVisible(False)
         self.pause_button = button("Pause Scan", self._pause_or_resume)
         self.stop_button = button("Stop Scan", self.stop_scan)
+        self.stop_button.setToolTip(
+            "Everything scanned so far is saved. Resume Scan goes on from there, also tomorrow."
+        )
         head = QHBoxLayout()
         head.setSpacing(8)
         head.addWidget(self.scope_box)
         head.addSpacing(4)
-        head.addWidget(self.state_label, 1)
+        head.addWidget(self.state_line, 1)
         head.addWidget(self.stores_button)
         head.addWidget(self.pause_button)
         head.addWidget(self.stop_button)
@@ -260,32 +293,28 @@ class MainWindow(QMainWindow):
                 "Estimated Time Remaining",
             )
         }
-        numbers = QHBoxLayout()
-        numbers.setSpacing(20)
-        for figure in self.figures.values():
-            numbers.addWidget(figure, 1)
 
         self.tabs: dict[ResultView, FilterTab] = {}
         group = QButtonGroup(self)
-        tab_row = QHBoxLayout()
-        tab_row.setSpacing(4)
         for view, name, color in TABS:
             tab = FilterTab(name, color)
             tab.clicked.connect(lambda _checked=False, view=view: self.show_view(view))
             group.addButton(tab)
-            tab_row.addWidget(tab)
             self.tabs[view] = tab
         self.tabs[ResultView.ALL].setChecked(True)
-        tab_row.addStretch(1)
         self.retry_button = button("Retry Failed Products", self._retry_failed)
-        self.retry_button.setVisible(False)
-        tab_row.addWidget(self.retry_button)
         self.undo_all_button = button("Undo", self._undo_all)
         self.approve_all_button = button("Approve All", lambda: self._decide_all(Decision.APPROVED))
         self.reject_all_button = button("Reject All", lambda: self._decide_all(Decision.REJECTED))
-        for bulk in (self.undo_all_button, self.reject_all_button, self.approve_all_button):
+        actions = (
+            self.retry_button,
+            self.undo_all_button,
+            self.reject_all_button,
+            self.approve_all_button,
+        )
+        for bulk in actions:
             bulk.setVisible(False)
-            tab_row.addWidget(bulk)
+        self.filter_row = FilterRow(tuple(self.tabs.values()), actions)
 
         self.model = ResultsModel(self.bridge, self)
         self.table = ResultsView(self.model)
@@ -317,19 +346,13 @@ class MainWindow(QMainWindow):
         self.inspector = Inspector(self.images, self._services)
         self.inspector.setVisible(False)
         self.inspector.closed.connect(self.close_inspector)
+        self.table.other_candidate.connect(self.inspector.step)
         self.inspector.approved.connect(self.approve)
         self.inspector.rejected.connect(self.reject)
         self.inspector.cleared.connect(self.clear_decision)
         self.inspector.assigned.connect(self.assign)
-        self.results_area = QWidget()
-        results = QHBoxLayout(self.results_area)
-        results.setContentsMargins(0, 0, 0, 0)
-        results.setSpacing(0)
-        results.addWidget(self.stack, 1)
-        results.addWidget(self.inspector)
         self.margin = QWidget()  # keeps the table in line with the rest while no panel is open
         self.margin.setFixedWidth(12)
-        results.addWidget(self.margin)
 
         self.export_bar = ExportBar(self._config.export_header)
         self.export_bar.copy_requested.connect(self.copy_links)
@@ -340,6 +363,8 @@ class MainWindow(QMainWindow):
         self.stores_page = StoresPage()
         self.stores_page.opened.connect(self.open_store)
         self.stores_page.resumed.connect(self.resume_store)
+        self.stores_page.all_resumed.connect(self.resume_all)
+        self.stores_page.rescanned.connect(self.rescan_store)
         self.stores_page.paused.connect(lambda: self._command(self._controller.pause))
         self.stores_page.removed.connect(self._drop)
         self.stores_page.closed.connect(self.show_results)
@@ -352,30 +377,37 @@ class MainWindow(QMainWindow):
         always.addWidget(self.input_hint)
         always.addSpacing(16)
         always.addWidget(self.notices)
-        upper = QVBoxLayout()
+        self.store_head = QWidget()
+        upper = QVBoxLayout(self.store_head)
         upper.setContentsMargins(24, 14, 24, 0)
         upper.setSpacing(0)
         upper.addLayout(head)
         upper.addSpacing(10)
         upper.addWidget(self.bar)
-        upper.addSpacing(16)
-        upper.addLayout(numbers)
+        upper.addWidget(FigureRow(tuple(self.figures.values())))
         upper.addSpacing(20)
-        upper.addLayout(tab_row)
+        upper.addWidget(self.filter_row)
         upper.addSpacing(6)
+        store = QWidget()
+        store_layout = QVBoxLayout(store)
+        store_layout.setContentsMargins(0, 0, 0, 0)
+        store_layout.setSpacing(0)
+        store_layout.addWidget(self.store_head)
+        middle = QHBoxLayout()
+        middle.setContentsMargins(24, 0, 0, 0)
+        middle.setSpacing(0)
+        middle.addWidget(self.stack, 1)
+        middle.addWidget(self.margin)
+        store_layout.addLayout(middle, 1)
+        # The panel gets the full height, so that both pictures fit on a small screen too.
+        self.results_area = WithPanel(store, self.inspector)
         self.results_page = QWidget()
         page = QVBoxLayout(self.results_page)
         page.setContentsMargins(0, 0, 0, 0)
         page.setSpacing(0)
-        page.addLayout(upper)
-        middle = QHBoxLayout()
-        middle.setContentsMargins(24, 0, 0, 0)
-        middle.addWidget(self.results_area)
-        page.addLayout(middle, 1)
-        line = QWidget()
-        line.setFixedHeight(1)
-        line.setStyleSheet(f"background: {theme.LINE};")
-        page.addWidget(line)
+        page.addWidget(self.results_area, 1)
+        self.export_line = hairline()
+        page.addWidget(self.export_line)
         page.addWidget(self.export_bar)
         self.pages = QStackedWidget()
         self.pages.addWidget(self.results_page)
@@ -553,8 +585,8 @@ class MainWindow(QMainWindow):
         self.figures["Amazon Matches"].set(number(progress.matches if progress else 0))
         self.figures["Unique Amazon Links"].set(number(progress.unique_links if progress else 0))
         self.figures["Estimated Time Remaining"].set(eta(progress, more_queued=queued > 0))
-        self.state_label.setText(state := self._state_text(progress, queued))
-        self.state_label.setToolTip(state)  # it may be cut off in a narrow window
+        self.state_line.show_state(activity(progress), self._state_text(progress, queued))
+        self._show_title()
         if self._starting:
             self._starting = False
             if any(can_resume(s) and not s.outdated and not s.demo for s in self._scans):
@@ -563,6 +595,7 @@ class MainWindow(QMainWindow):
         self._show_queue_state(snapshot.queue)
         self._show_notices()
         self.model.apply(snapshot.table)
+        self.table.set_view(self._view)
         self._show_empty_state()
         self._sync_inspector()
         links = progress.unique_links if progress else 0
@@ -581,11 +614,15 @@ class MainWindow(QMainWindow):
         if self._on_stores_page():
             # Every store says there how it stands. What is left is what holds up the scan now.
             active = next((s for s in self._scans if self._needs_user(s.progress)), None)
-            about = scan_notices((), (), active.progress if active else None)
+            about = [issue_notice(active.progress, resumable=True)] if active else []
         else:
+            scope_ids = self._scope.scan_ids if self._scope else ()
             about = scan_notices(
-                self._scans, self._scope.scan_ids if self._scope else (), self._progress
+                self._scans, scope_ids, self._progress, resumable=self._offers_resume()
             )
+            for scan in self._scans:  # another store than the one shown can wait for the user
+                if scan.scan_id not in scope_ids and self._needs_user(scan.progress):
+                    about.insert(0, issue_notice(scan.progress, scan_name(scan), resumable=True))
         self.notices.show_notices([*([done] if done else []), *about])
 
     @staticmethod
@@ -598,7 +635,11 @@ class MainWindow(QMainWindow):
         return stuck or blocked
 
     def _show_queue_state(self, report: QueueReport | None) -> None:
+        if report is not None and self._queue is not None and report.path == self._queue.path:
+            if report.finished_at is not None and report.finished_at == self._queue.finished_at:
+                report = replace(report, links=self._queue.links)  # with decisions made since
         self._queue = report
+        self.saved_csv.follow(report)
         self.stores_button.setVisible(bool(self._scans))
         if self._on_stores_page():
             if self._scans:
@@ -648,18 +689,30 @@ class MainWindow(QMainWindow):
                 parts[0] = f"Scanning {progress.seller}"
             if queued:
                 parts.append(f"{plural(queued, 'store')} to go after this")
+            elif in_second_look(progress):
+                products = plural(progress.second_look, "uncertain product")
+                parts.append(f"second look at {products}")
             elif progress.discovery_done and progress.discovered:
                 parts.append(f"{100 * progress.scanned // progress.discovered}%")
             else:
                 parts.append("still discovering products")
+            if away := trouble(progress):
+                parts.append(f"but {away}")
+        elif progress.state is ScanState.WAITING:
+            if progress.issue is Issue.BLOCKED:
+                parts[0] = "Waiting for you"
+            if away := trouble(progress):
+                parts.append(away)
+            if progress.issue is not Issue.BLOCKED and progress.resumes_at is not None:
+                parts.append(f"next try {moment(progress.resumes_at)}")
         elif progress.state is ScanState.QUEUED and progress.discovered:
             parts[0] = "Continues later"
-        elif progress.message and progress.issue is None:
+        elif progress.message and progress.issue is None and not progress.second_look:
             parts.append(progress.message)
         if progress.reused:
             parts.append(f"{number(progress.reused)} unchanged")
-        if progress.unsearched and progress.state.is_active:
-            parts.append(f"{plural(progress.unsearched, 'product')} to search further")
+        if progress.unsearched and progress.state is ScanState.RUNNING:
+            parts.append(f"{plural(progress.unsearched, 'product')} left for later")
         if not progress.state.is_active:
             # eBay's terms require the age of listing data to be visible
             read = min(s.updated_at for s in self._scans if s.scan_id in self._scope.scan_ids)
@@ -678,6 +731,22 @@ class MainWindow(QMainWindow):
             parts.append(f"{'waiting with' if waits else 'now scanning'} {scan_name(elsewhere)}")
         return ", ".join(parts)
 
+    def _show_title(self) -> None:
+        """How the scan stands is on the taskbar too, while the user does something else."""
+        at_work = (ScanState.RUNNING, ScanState.WAITING, ScanState.PAUSED)
+        scan = next((s for s in self._scans if s.progress.state in at_work), None)
+        words = []
+        if scan is not None:
+            doing, share = activity(scan.progress), percent(scan.progress)
+            if doing is Activity.NEEDS_USER or self._needs_user(scan.progress):
+                words.append("Needs you:")
+            elif doing is not Activity.BUSY:
+                words.append(f"{STATE_LABELS[scan.progress.state]}:")
+            if share is not None:
+                words.append(f"{share}%")
+            words += [scan_name(scan), "- "]
+        self.setWindowTitle(" ".join(words) + "SourceFinder")
+
     # scan controls
 
     def _states(self) -> set[ScanState]:
@@ -687,13 +756,20 @@ class MainWindow(QMainWindow):
         ids = self._scope.scan_ids if self._scope else ()
         return [s.scan_id for s in self._scans if s.scan_id in ids and can_resume(s)]
 
-    def _show_controls(self) -> None:
+    def _offers_resume(self) -> bool:
+        """Whether the main button goes on with a scan instead of pausing one."""
         states = self._states()
         active = any(state.is_active for state in states)
-        resume = ScanState.PAUSED in states or (not active and bool(self._resumable()))
+        return ScanState.PAUSED in states or (not active and bool(self._resumable()))
+
+    def _show_controls(self) -> None:
+        active = any(state.is_active for state in self._states())
+        resume = self._offers_resume()
         self.pause_button.setText("Resume Scan" if resume else "Pause Scan")
         self.pause_button.setEnabled(active or resume)
         self.stop_button.setEnabled(active)
+        self.pause_button.setVisible(active or resume)
+        self.stop_button.setVisible(active)
         self.self_test_action.setEnabled(not active)  # both need the one browser window
         idle = self._idle_scan() is not None and not self._on_stores_page()
         for action in (self.rescan_action, self.full_action, self.delete_action):
@@ -718,13 +794,18 @@ class MainWindow(QMainWindow):
     def stop_scan(self) -> None:
         self._command(self._controller.stop)
 
-    def _command(self, work: Callable[[], Any], done: Callable[[Any], None] | None = None) -> None:
+    def _command(
+        self,
+        work: Callable[[], Any],
+        done: Callable[[Any], None] | None = None,
+        failed: Callable[[Exception], None] | None = None,
+    ) -> None:
         def finished(value: Any) -> None:
             if done is not None:
                 done(value)
             self.refresh()
 
-        self.bridge.command(work, finished)
+        self.bridge.command(work, finished, failed)
 
     def _input_error(self, message: str | None) -> None:
         self.input_hint.setText(message or "")
@@ -760,6 +841,12 @@ class MainWindow(QMainWindow):
         if (scan := self._idle_scan()) is not None:
             self._start([scan.input_text], demo=scan.demo, mode=scan.mode)
 
+    def rescan_store(self, scan_id: int) -> None:
+        """From the list of stores, which stays open."""
+        scan = next((s for s in self._scans if s.scan_id == scan_id), None)
+        if scan is not None:
+            self._start([scan.input_text], demo=scan.demo, mode=scan.mode, stay=True)
+
     def search_all_again(self) -> None:
         if (scan := self._idle_scan()) is None:
             return
@@ -784,10 +871,11 @@ class MainWindow(QMainWindow):
         mode: SearchMode | None = None,
         full: bool = False,
         unfinished: tuple[int, ...] = (),
+        stay: bool = False,
     ) -> None:
         """``mode`` is given for a store from the list. Otherwise the user has just entered it.
 
-        ``unfinished`` are scans that go on where they stopped.
+        ``unfinished`` are scans that go on where they stopped. ``stay`` leaves the page as it is.
         """
         running = tuple(i for i in self._batch if self._is_active(i) and i not in unfinished)
         waiting = [i for i in unfinished if not self._is_going(i)]
@@ -805,6 +893,8 @@ class MainWindow(QMainWindow):
             self._save_batch()
             if not demo and mode is None:
                 self.input.clear()
+            if stay:
+                return
             self.show_results()
             self.show_view(ResultView.ALL)
             if unfinished:
@@ -830,8 +920,8 @@ class MainWindow(QMainWindow):
             box.setText("The log file is saved.")
             box.setInformativeText(
                 f"“{path.name}” is in the folder {path.parent}. It says when which website had "
-                "trouble and how far the scans got. It holds no pages of the websites and no list "
-                "of your products."
+                "trouble and how far the scans got, and lists your scanned products with what was "
+                "found for them. SourceFinder sends it nowhere."
             )
             box.open()
 
@@ -881,6 +971,8 @@ class MainWindow(QMainWindow):
         def decided(result: tuple[int, float]) -> None:
             count, self._last_bulk = result
             done = "Approved" if decision is Decision.APPROVED else "Rejected"
+            self.close_inspector()  # its product has been decided too
+            self.saved_csv.decided(scan_ids)
             self.export_bar.say(f"{done} {plural(count, 'product')}")
 
         self.bridge.query(
@@ -909,11 +1001,14 @@ class MainWindow(QMainWindow):
 
     def _undo_all(self) -> None:
         key, self._last_bulk = self._last_bulk, None
+        scan_ids = self._scope.scan_ids if self._scope else ()
+
+        def undone(count: int) -> None:
+            self.export_bar.say(f"{plural(count, 'product')} back in Review")
+            self.saved_csv.decided(scan_ids)
+
         if key is not None:
-            self._command(
-                lambda: self._controller.undo_all(key),
-                lambda count: self.export_bar.say(f"{plural(count, 'product')} back in Review"),
-            )
+            self._command(lambda: self._controller.undo_all(key), undone)
 
     def _retry(self, scan_ids: tuple[int, ...]) -> None:
         def work() -> int:
@@ -956,12 +1051,14 @@ class MainWindow(QMainWindow):
             scope = self._scopes[index]
             self._wanted = (scope.kind, scope.scan_ids)
             self.close_inspector()
+            self._open_first = self._view is ResultView.REVIEW
             self.refresh()
 
     def show_view(self, view: ResultView) -> None:
         self._view = view
         self.tabs[view].setChecked(True)
         self.close_inspector()
+        self._open_first = view is ResultView.REVIEW
         self.refresh()
 
     # list of stores
@@ -996,6 +1093,11 @@ class MainWindow(QMainWindow):
         self._wanted = ("scan", (scan_id,))
         self._command(lambda: self._controller.resume([scan_id]))
 
+    def resume_all(self) -> None:
+        """Go on with every unfinished store, one after another."""
+        ids = [s.scan_id for s in self._scans if can_resume(s) and not s.outdated and not s.demo]
+        self._command(lambda: self._controller.resume(ids))
+
     def _drop(self, scan_id: int) -> None:
         self._command(lambda: self._controller.drop(scan_id))
 
@@ -1015,7 +1117,7 @@ class MainWindow(QMainWindow):
             self._show_queue_folder()
         elif action is Action.BROWSER:
             self._services.show_browser()
-        elif action is Action.RESUME:
+        elif action in (Action.RESUME, Action.TRY_NOW):
             self._command(lambda: self._controller.resume(scan_ids))
         elif action is Action.SEARCH_AGAIN:
             self._retry(scan_ids)
@@ -1046,10 +1148,13 @@ class MainWindow(QMainWindow):
     # table and review
 
     def _show_empty_state(self) -> None:
+        first_use = not self._scans
+        self.store_head.setVisible(not first_use)  # a row of zeros tells nobody anything
+        self.export_line.setVisible(not first_use)
+        self.export_bar.setVisible(not first_use)
         if self.model.rowCount():
             self.stack.setCurrentIndex(0)
             return
-        first_use = not self._scans
         self.empty_title.setText("Paste an eBay store link to start")
         self.empty_title.setVisible(first_use)
         self.empty_text.setText(FIRST_USE if first_use else EMPTY_VIEWS[self._view])
@@ -1058,14 +1163,20 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(1)
 
     def _row_changed(self, current: Any, _previous: Any) -> None:
-        if current.isValid():
-            self._inspect_current()
+        if not current.isValid():
+            return
+        self._place = current.row()
+        row = self.table.current_row()
+        if self.inspector.isVisible() and row and row.listing_id == self.inspector.listing_id:
+            return  # the open product has moved to another place
+        self._inspect_current()
 
     def _inspect_current(self) -> None:
         row = self.table.current_row()
         if row is None:
             return
         scan_id, listing_id = row.scan_id, row.listing_id
+        self._look_ahead()
 
         def show(item: ReviewItem | None) -> None:
             current = self.table.current_row()
@@ -1079,45 +1190,75 @@ class MainWindow(QMainWindow):
 
         self.bridge.query(lambda: self._controller.detail(scan_id, listing_id), show)
 
+    def _look_ahead(self) -> None:
+        """Have the pictures of the next products ready when their turn comes."""
+        place, controller = self.table.currentIndex().row() + 1, self._controller
+        rows = [r for r in map(self.model.row_at, range(place, place + AHEAD)) if r is not None]
+
+        def prepare(items: list[ReviewItem | None]) -> None:
+            for item in items:
+                if item is not None:
+                    self.inspector.prepare(item)
+
+        self.bridge.query(
+            lambda: [controller.detail(r.scan_id, r.listing_id) for r in rows], prepare
+        )
+
     def close_inspector(self) -> None:
         self.inspector.setVisible(False)
+        self.inspector.forget()
+        self._open_first = False
         self.margin.setVisible(True)
         self._follow_row = None
         self.table.selectionModel().clear()
 
     def _sync_inspector(self) -> None:
         """After new data: go on to the next product after a decision, else keep the open one."""
+        if self._open_first:
+            self._open_first = False
+            if self.model.rowCount():
+                self.table.setFocus()  # for the keys that decide and move on
+                self._open_row(0)
+            return
         if self._follow_row is not None:
             target, self._follow_row = min(self._follow_row, self.model.rowCount() - 1), None
             if target < 0:
                 self.close_inspector()
                 return
-            if self.table.currentIndex().row() == target:
-                self._inspect_current()
-            else:
-                self.table.selectRow(target)
+            self._open_row(target)
             return
-        if not self.inspector.isVisible():
+        shown = self.inspector.listing_id
+        if not self.inspector.isVisible() or shown is None:
             return
         current = self.table.current_row()
-        if current is not None and current.listing_id != self.inspector.listing_id:
+        if current is not None and current.listing_id != shown:
             # Rows moved. Swapping the open product here could put an approval on the wrong one.
-            self.table.selectionModel().clear()
+            if (place := self.model.place_of(shown)) is not None:
+                self.table.selectRow(place)
+            else:
+                self.table.selectionModel().clear()
+
+    def _open_row(self, place: int) -> None:
+        if self.table.currentIndex().row() == place:
+            self._inspect_current()  # another product has moved up to this place
+        else:
+            self.table.selectRow(place)
 
     def _decide(
         self, work: Callable[[], None], said: str, listing_id: str, *, undo: bool = True
     ) -> None:
-        row = self.table.currentIndex().row()
-
         def done(_none: Any) -> None:
             self._decisions += 1  # an answer read before this decision must not be shown
-            self._follow_row = row if row >= 0 else None
-            if row < 0:
-                self.close_inspector()
+            self.saved_csv.decided(self._scope.scan_ids if self._scope else ())
+            self._follow_row = self._place if self.inspector.isVisible() else None
             self._undoable = listing_id if undo else None
             self.export_bar.say(said, ("Undo", self._undo) if undo else None)
 
-        self._command(work, done)
+        def failed(error: Exception) -> None:
+            self.inspector.release()
+            self._show_failure(error)
+
+        self._command(work, done, failed)
 
     def approve(self, listing_id: str, asin: str) -> None:
         self._decide(
@@ -1174,8 +1315,8 @@ class MainWindow(QMainWindow):
             new=only_new and bar.new_links < bar.links,
         )
         kind = "CSV files (*.csv)" if fmt is ExportFormat.CSV else "Text files (*.txt)"
-        folder = self._setting("export_folder", str(Path.home()))
-        path, _ = QFileDialog.getSaveFileName(self, "Export", str(Path(folder) / name), kind)
+        folder = self._export_folder()
+        path, _ = QFileDialog.getSaveFileName(self, "Export", str(folder / name), kind)
         if not path:
             return
         header = self._config.export_header and fmt is ExportFormat.CSV
@@ -1207,6 +1348,35 @@ class MainWindow(QMainWindow):
             lambda: self._controller.export(path, fmt, header, ids, only_new=only_new),
             exported,
             failed,
+        )
+
+    def _export_folder(self) -> Path:
+        """Where the last export went, else where the app saves its own CSV files."""
+        last = self._setting("export_folder", "")
+        if last and Path(last).is_dir():
+            return Path(last)
+        folder = csv_folder(self._config)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return Path.home()
+        return folder
+
+    def _csv_updated(self, report: ExportReport) -> None:
+        """The file that the app has saved by itself now holds the latest decisions."""
+        if self._queue is not None and self._queue.path == report.path:
+            self._queue = replace(self._queue, links=report.count)
+            self._show_notices()
+
+    def _csv_not_updated(self, path: Path, error: Exception) -> None:
+        reason = (
+            "it is open in another program"
+            if isinstance(error, PermissionError)
+            else str(error) or "it cannot be written"
+        )
+        self.export_bar.say(
+            f"{path.name} lacks your latest decisions, because {reason}. Use Export CSV.",
+            tone="bad",
         )
 
     def _toggle_header(self, on: bool) -> None:
@@ -1272,6 +1442,10 @@ class MainWindow(QMainWindow):
         self.hide()
         self.bridge.close()
         self.images.close()
+        try:
+            self.saved_csv.finish()
+        except Exception:  # the results are safe in the database
+            log.exception("The saved CSV could not be updated")
         self._controller.shutdown()
         event.accept()
 

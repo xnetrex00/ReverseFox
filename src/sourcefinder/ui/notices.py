@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 from sourcefinder.config import AppConfig
 from sourcefinder.models import Issue, QueueReport, ScanProgress, ScanState, ScanSummary
 from sourcefinder.ui import theme
-from sourcefinder.ui.text import moment, number, plural, scan_name
+from sourcefinder.ui.text import moment, number, plural, scan_name, still_going
 from sourcefinder.ui.widgets import button, icon_button, label
 
 ISSUE_TEXT = {
@@ -28,6 +28,7 @@ ISSUE_TEXT = {
 class Action(Enum):
     BROWSER = "Open Browser Window"
     RESUME = "Resume Scan"
+    TRY_NOW = "Try Again Now"
     SEARCH_AGAIN = "Search Again"
     COVERAGE = "Show Details"
     FOLDER = "Show in Folder"
@@ -46,38 +47,47 @@ class Notice:
     dismissable: bool = True
 
 
+def issue_notice(progress: ScanProgress, name: str = "", *, resumable: bool = False) -> Notice:
+    """Why a scan is held up, and what the user can do about it.
+
+    ``name`` is given if the notice is about another store than the one shown. ``resumable`` says
+    that a "Resume Scan" button for this scan is on the screen already.
+    """
+    assert progress.issue is not None
+    stopped = progress.state.is_resumable
+    actions = []
+    # One blocked website does not stop the others, so a scan can be blocked and running.
+    away = progress.issue in (Issue.BLOCKED, Issue.RATE_LIMITED)
+    if progress.issue is Issue.BLOCKED and progress.resumes_at is not None and not stopped:
+        actions.append(Action.BROWSER)
+    if stopped:
+        if progress.issue is not Issue.INVALID_STORE and not resumable:
+            actions.append(Action.RESUME)
+    elif progress.state is ScanState.WAITING or away:
+        actions.append(Action.TRY_NOW)
+    text = progress.message or ISSUE_TEXT.get(progress.issue, ISSUE_TEXT[Issue.UNKNOWN])
+    if progress.resumes_at is not None and not stopped:
+        text = f"{text.rstrip('. ')}. The next try is {moment(progress.resumes_at)}."
+        if away:
+            text += f" {still_going(progress)}"
+    if name:
+        text = f"{name}: {text}"
+    tone = "bad" if stopped else "warn"
+    return Notice("issue", text, tone, tuple(actions), (progress.scan_id,), dismissable=False)
+
+
 def scan_notices(
-    scans: Sequence[ScanSummary], scope: Sequence[int], progress: ScanProgress | None
+    scans: Sequence[ScanSummary],
+    scope: Sequence[int],
+    progress: ScanProgress | None,
+    *,
+    resumable: bool = False,
 ) -> list[Notice]:
     """What the user should know about the scans, most urgent first."""
     result = []
     shown = [scan for scan in scans if scan.scan_id in scope]
     if progress is not None and progress.issue is not None:
-        stopped = progress.state.is_resumable
-        actions = []
-        # One blocked website does not stop the others, so a scan can be blocked and running.
-        away = progress.issue in (Issue.BLOCKED, Issue.RATE_LIMITED)
-        waits = progress.state is ScanState.WAITING or away
-        paused = progress.state is ScanState.PAUSED  # the main button says "Resume Scan" then
-        if progress.issue is Issue.BLOCKED and progress.resumes_at is not None and not stopped:
-            actions.append(Action.BROWSER)
-        if (stopped or waits) and not paused and progress.issue is not Issue.INVALID_STORE:
-            actions.append(Action.RESUME)
-        text = progress.message or ISSUE_TEXT.get(progress.issue, ISSUE_TEXT[Issue.UNKNOWN])
-        if progress.resumes_at is not None and not stopped:
-            goes_on = away and progress.state is ScanState.RUNNING
-            meanwhile = " Everything else continues meanwhile." if goes_on else ""
-            text = f"{text.rstrip('. ')}.{meanwhile} The next try is {moment(progress.resumes_at)}."
-        result.append(
-            Notice(
-                "issue",
-                text,
-                "bad" if stopped else "warn",
-                tuple(actions),
-                (progress.scan_id,),
-                dismissable=False,
-            )
-        )
+        result.append(issue_notice(progress, resumable=resumable))
     lost = [
         scan for scan in shown if scan.progress.state is ScanState.INTERRUPTED and not scan.outdated
     ]
@@ -93,11 +103,12 @@ def scan_notices(
             Notice(
                 "interrupted",
                 f"{text} Everything scanned so far is saved.",
-                actions=(Action.RESUME,),
+                actions=() if resumable else (Action.RESUME,),
                 scan_ids=tuple(scan.scan_id for scan in lost),
             )
         )
-    left = [s for s in shown if s.progress.unsearched and not s.progress.state.is_active]
+    # A scan that has stopped early searches them when it goes on.
+    left = [s for s in shown if s.progress.unsearched and s.progress.state is ScanState.COMPLETED]
     if left:
         count = plural(sum(scan.progress.unsearched for scan in left), "product")
         result.append(
@@ -106,6 +117,20 @@ def scan_notices(
                 f"{count} could not be searched because a website was out of reach.",
                 actions=(Action.SEARCH_AGAIN,),
                 scan_ids=tuple(scan.scan_id for scan in left),
+            )
+        )
+    again = [s for s in shown if s.progress.second_look and s.progress.state is ScanState.COMPLETED]
+    if again and not left:
+        count = plural(sum(scan.progress.second_look for scan in again), "uncertain product")
+        text = f"{count} got no second look, because a website did not let the app in."
+        if len(again) == 1 and again[0].progress.message:
+            text = again[0].progress.message
+        result.append(
+            Notice(
+                "second look",
+                f"{text} Everything else is done. You can try again later.",
+                actions=(Action.SEARCH_AGAIN,),
+                scan_ids=tuple(scan.scan_id for scan in again),
             )
         )
     # Before the reading has ended, other messages say what is going on.
@@ -184,7 +209,7 @@ class NoticeArea(QWidget):
         super().__init__()
         self._act = act
         self._layout = QVBoxLayout(self)
-        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setContentsMargins(0, 0, 0, 10)
         self._layout.setSpacing(8)
         self._shown: list[tuple[Notice, QFrame]] = []
         self._dismissed: set[tuple[str, tuple[int, ...]]] = set()
@@ -225,7 +250,8 @@ class NoticeArea(QWidget):
         row.addSpacing(4)
         row.addWidget(label(notice.text, wrap=True), 1)
         for action in notice.actions:
-            row.addWidget(button(action.value, self._runner(action, notice.scan_ids)))
+            kind = "primary" if action is Action.BROWSER else ""  # the scan waits for the user
+            row.addWidget(button(action.value, self._runner(action, notice.scan_ids), kind))
         if notice.dismissable:
             close = icon_button("close", "Dismiss")
             close.clicked.connect(lambda _checked=False: self.dismiss(notice))

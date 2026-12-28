@@ -77,6 +77,7 @@ class FakeScan:
     mode: SearchMode = SearchMode.CASCADE
     issue: Issue | None = None
     unsearched: int = 0
+    second_look: int = 0
     reused: int = 0
     #: How many of the links an earlier scan's export contained.
     exported: int = 0
@@ -102,6 +103,7 @@ class FakeController:
         self.config: AppConfig | None = None
         self.report: QueueReport | None = None
         self.decisions: dict[str, tuple[Decision, str]] = {}
+        self.bulk: dict[float, list[str]] = {}
         self._scans: dict[int, FakeScan] = {}
         self._subscribers: list[Callable[[ScanProgress], None]] = []
         self._lock = threading.RLock()
@@ -256,6 +258,21 @@ class FakeController:
         self.calls.append(("clear_decision", listing_id))
         self.decisions.pop(listing_id, None)
 
+    def decide_all(
+        self, scan_ids: Sequence[int] | None, decision: Decision, before: float
+    ) -> tuple[int, float]:
+        self.calls.append(("decide_all", decision))
+        query = ResultQuery(tuple(scan_ids or ()), ResultView.REVIEW)
+        rows = self.results(query, 0, self.result_count(query))
+        self.bulk[before] = [row.listing_id for row in rows]
+        for row in rows:
+            self.decisions[row.listing_id] = (decision, row.asin or "")
+        return len(rows), before
+
+    def undo_all(self, key: float) -> int:
+        self.calls.append(("undo_all", key))
+        return sum(self.decisions.pop(i, None) is not None for i in self.bulk.pop(key))
+
     def remove(self, scan_id: int) -> None:
         self.calls.append(("remove", scan_id))
         with self._lock:
@@ -319,6 +336,7 @@ class FakeController:
             issue=lead.issue,
             resumes_at=lead.resumes_at,
             unsearched=sum(s.unsearched for s in scans),
+            second_look=sum(s.second_look for s in scans),
             reused=sum(s.reused for s in scans),
             new_links=max(len(links) - sum(s.exported for s in scans), 0),
         )

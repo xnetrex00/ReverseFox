@@ -10,10 +10,11 @@ The weights are hand-set and not calibrated. ``benchmark.py`` measures precision
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from ..models import VERSIONS, Candidate, Evidence, Verdict
-from .compare import VERSION_KINDS, Check, Level, compare, title_similarity
+from . import vocab
+from .compare import VERSION_KINDS, Check, Level, compare, title_similarity, unsaid
 from .facts import Product
 from .images import ImageVerdict, Likeness
 
@@ -44,6 +45,8 @@ _SETTLED_BY_GTIN = {
     "part",
     "versions",
     "amazon_versions",
+    "wording",
+    "swapped",
 }
 # Weaker: Amazon's search returned only this product for the EAN.
 _SETTLED_BY_SEARCH = {
@@ -62,12 +65,27 @@ _SETTLED_BY_SEARCH = {
     "thin",
     "versions",
     "amazon_versions",
+    "wording",
+    "swapped",
 }
-_SETTLED_BY_MPN = {"number", "model_partial", "bundle", "versions", "amazon_versions"}
-_SETTLED_BY_MODEL = {"thin", "versions", "amazon_versions"}
+_SETTLED_BY_MPN = {
+    "number",
+    "model_partial",
+    "bundle",
+    "versions",
+    "amazon_versions",
+    "wording",
+}
+_SETTLED_BY_MODEL = {"thin", "versions", "amazon_versions", "wording"}
 # The same photo shows the same product. It does not show which size, length or pack count is sold.
 _SETTLED_BY_PICTURE = {"thin", "bundle"}
 _SETTLED_BY_MAIN_PICTURE = _SETTLED_BY_PICTURE | {"color", "material", "flavor", "model_partial"}
+
+
+#: Stated only by Amazon, these are no open question if Amazon sells the product in one version only.
+#: Sizes and pack counts are not among them: Amazon often has another size under the same photo
+#: without saying so, and the seller may sell single pieces out of the pack.
+_ONE_VERSION_SETTLES = {"color"}
 
 
 @dataclass
@@ -78,8 +96,12 @@ class Assessment:
     title_score: float
     title_coverage: float  # share of the shorter title found in the other
     title_reverse: float  # share of the longer title found in the other
+    unsaid: int = 0  # telling words of the listing that Amazon's title does not say
+    unheard: int = 0  # and the reverse
     image: ImageVerdict | None = None
     images_missing: bool = False
+    #: Amazon shows the same photo for another version, so the photo does not tell which one it is.
+    shared_photo: bool = False
     only_hit: bool = False  # no other product came back for the EAN
     confidence: float = 0.0
     way: str | None = (
@@ -122,11 +144,18 @@ def is_other_version(a: Assessment) -> bool:
     return a.rejected and all(c.kind in VERSION_KINDS for c in a.checks if c.level is Level.HARD)
 
 
+def sold_in_one_version(product: Product) -> bool:
+    """Whether Amazon's page offers it in no other size or pack. Other colours show in the picture."""
+    return product.one_version or bool(
+        product.versions and all(vocab.IS_LOOK.search(c) for c in product.versions)
+    )
+
+
 def page_helps(a: Assessment) -> bool:
     """Whether the product's own page on Amazon could make this an exact match.
 
-    It names size, colour and pack count, and lists the product's other versions. That helps if the
-    product as such is right, and only the version is open or wrong.
+    It names size, colour and pack count, lists the product's other versions, or shows that there are
+    none, and has all pictures. That helps if the product as such is right.
     """
     if has_details(a.candidate) or (a.rejected and not is_other_version(a)):
         return False
@@ -135,6 +164,8 @@ def page_helps(a: Assessment) -> bool:
         Likeness.EDITED,
         Likeness.RECOLORED,
     )
+    if not a.rejected and _could_be_exact(a, same_photo):
+        return True
     same_model = bool(a.kinds & {"mpn", "model"}) and "brand" in a.kinds
     if not ((same_photo and a.title_score >= 0.45) or (same_model and a.title_score >= 0.5)):
         return False
@@ -151,6 +182,38 @@ def page_helps(a: Assessment) -> bool:
     return recolored or any(
         c.level is Level.HARD or c.only == "eBay" or c.kind == "color_differs" for c in open_ones
     )
+
+
+def _could_be_exact(a: Assessment, same_photo: bool) -> bool:
+    """If the page shows one version only, and also the seller's photo among its pictures."""
+    if a.image is None:  # nothing to compare the page's pictures with
+        return False
+    if any(c.kind == "amazon_versions" for c in a.checks):  # the result page said so already
+        return False
+    best = replace(a, product=replace(a.product, one_version=True))
+    if not same_photo:
+        best.image = ImageVerdict(Likeness.SAME, 1.0, "", strong=True, main=False)
+    decide(best)
+    return best.way is not None
+
+
+def listing_helps(a: Assessment) -> bool:
+    """Whether the listing's own page on eBay could make this an exact match.
+
+    It names what only Amazon's title says so far, such as the size and the pack count.
+    """
+    if a.rejected or a.contradictory or a.way:
+        return False
+    same_photo = a.image is not None and a.image.likeness is Likeness.SAME and a.image.strong
+    same_model = bool(a.kinds & {"mpn", "model"}) and "brand" in a.kinds
+    if not ((same_photo and a.title_score >= 0.5) or (same_model and a.title_score >= 0.6)):
+        return False
+    unknown = [c for c in a.open_questions if c.kind != "thin"]
+    return bool(unknown) and all(c.only == "Amazon" or c.kind in _SAID_BY_LISTING for c in unknown)
+
+
+#: Open questions that the page of the listing answers.
+_SAID_BY_LISTING = {"versions", "amazon_versions", "color", "color_differs", "cut", "wording"}
 
 
 def is_thin(candidate: Candidate) -> bool:
@@ -206,7 +269,17 @@ def assess(
     elif is_thin(candidate):
         note = "The source gives little more than an Amazon title"
         checks.append(Check("thin", "Product data", note, level=Level.BLOCK, weight=-0.3))
-    result = Assessment(candidate, product, checks, score, coverage, reverse, only_hit=only_hit)
+    result = Assessment(
+        candidate,
+        product,
+        checks,
+        score,
+        coverage,
+        reverse,
+        unsaid(listing, product),
+        unsaid(product, listing),
+        only_hit=only_hit,
+    )
     decide(result)
     return result
 
@@ -281,6 +354,9 @@ def _way(a: Assessment) -> tuple[str | None, list[Check]]:
     def left(settled: set[str], *, minor: bool = True) -> list[Check]:
         return [c for c in blocks if c.kind not in settled and not (minor and c.minor)]
 
+    if sold_in_one_version(a.product) and not a.shared_photo:
+        blocks = [c for c in blocks if c.only != "Amazon" or c.kind not in _ONE_VERSION_SETTLES]
+
     brand = "brand" in kinds
     # Sellers copy wrong EANs, so the code needs a second witness.
     witness = title >= 0.45 or kinds & {"mpn", "model"} or same_image or (brand and title >= 0.25)
@@ -315,14 +391,14 @@ def _way(a: Assessment) -> tuple[str | None, list[Check]]:
     # A badge, or perhaps another number on the pack: every detail in the titles has to agree.
     if (
         likeness is Likeness.EDITED
-        and (brand or details)
-        and title >= 0.75
+        and title >= (0.75 if brand or details else 0.9)
+        and a.unsaid == 0
         and not left({"thin"}, minor=False)
     ):
         return "image", []
     if brand and details and not left({"thin", "versions"}, minor=False):
         # Both titles say the same, down to version, size and quantity.
-        if title >= 0.92 and a.title_reverse >= 0.9:
+        if title >= 0.92 and a.title_reverse >= 0.9 and a.unsaid == a.unheard == 0:
             return "title", []
         if likeness is Likeness.SIMILAR and title >= 0.85 and a.title_coverage >= 0.9:
             return "title", []

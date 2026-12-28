@@ -38,12 +38,12 @@ def test_first_use_explains_and_offers_demo(harness: Harness) -> None:
     controller = FakeController()
     window = harness.open(controller)
     assert window.empty_demo.isVisible()
-    assert not window.export_bar.export.isEnabled()
-    assert not window.pause_button.isEnabled() and not window.stop_button.isEnabled()
+    assert not window.export_bar.isVisible() and not window.store_head.isVisible()
     window.empty_demo.click()
     wait_until(lambda: calls(controller, "start"))
     assert calls(controller, "start") == [("start", (DEMO_STORE,), True, SearchMode.CASCADE)]
     wait_until(lambda: "demo" in window.notices.notices)
+    assert window.export_bar.isVisible() and window.stop_button.isVisible()
 
 
 def test_start_passes_every_store_and_the_mode(harness: Harness) -> None:
@@ -132,7 +132,8 @@ def test_interrupted_scan_offers_to_resume(harness: Harness) -> None:
     window.show_results()
     notice = window.notices.notices["interrupted"]
     assert "612 of 1,240" in notice.text
-    window._act_on_notice(notice.actions[0], notice.scan_ids)
+    assert notice.actions == () and window.pause_button.text() == "Resume Scan"  # one is enough
+    window.pause_button.click()
     wait_until(lambda: calls(controller, "resume") == [("resume", (1,))])
     wait_until(lambda: "interrupted" not in window.notices.notices)
 
@@ -161,14 +162,19 @@ def test_block_names_the_site_and_offers_a_way_on(harness: Harness, state: ScanS
     window = harness.open(controller)
     notice = window.notices.notices["issue"]
     waits = state is not ScanState.PAUSED
-    goes_on = " Everything else continues meanwhile." if state is ScanState.RUNNING else ""
-    assert notice.text == text + goes_on + (" The next try is at 14:20." if waits else "")
+    running = state is ScanState.RUNNING
+    rest = (
+        "The search on Amazon goes on meanwhile. Only uncertain products need Google"
+        if running
+        else "Nothing else is left to do until then"
+    )
+    assert notice.text == text + (f" The next try is at 14:20. {rest}." if waits else "")
     if state is ScanState.PAUSED:
         assert notice.actions == ()
         window.pause_button.click()
         wait_until(lambda: calls(controller, "resume"))
         return
-    assert [action.value for action in notice.actions] == ["Open Browser Window", "Resume Scan"]
+    assert [action.value for action in notice.actions] == ["Open Browser Window", "Try Again Now"]
     shown: list[bool] = []
     window._services = replace(window._services, show_browser=lambda: shown.append(True))
     window._act_on_notice(notice.actions[0], notice.scan_ids)
@@ -231,6 +237,18 @@ def test_unsearched_products_can_be_searched_again(harness: Harness) -> None:
     window = harness.open(controller)
     notice = window.notices.notices["unsearched"]
     assert "23 products" in notice.text
+    window._act_on_notice(notice.actions[0], notice.scan_ids)
+    wait_until(lambda: calls(controller, "retry_failed") == [("retry_failed", 1)])
+
+
+def test_a_second_look_that_was_not_possible_can_be_taken_later(harness: Harness) -> None:
+    controller = FakeController()
+    message = "23 uncertain products got no second look, because eBay did not let the app in."
+    controller.add("shop", 500, second_look=23, message=message)
+    window = harness.open(controller)
+    notice = window.notices.notices["second look"]
+    assert notice.text.startswith(message)
+    assert message not in window.state_label.text()  # once is enough
     window._act_on_notice(notice.actions[0], notice.scan_ids)
     wait_until(lambda: calls(controller, "retry_failed") == [("retry_failed", 1)])
 
@@ -525,3 +543,62 @@ def test_only_browsers_that_are_there_can_be_chosen(
     dialog = SettingsDialog(config)
     assert dialog.browser.currentText() == "Brave (not found)"
     assert dialog.collect() == config
+
+
+def test_rarely_used_settings_are_out_of_the_way(harness: Harness) -> None:
+    config = AppConfig()
+    chosen = replace(config, matching=replace(config.matching, exact_threshold=97.0))
+    dialog = SettingsDialog(
+        replace(chosen, browser=replace(config.browser, amazon_pause=9.0)),
+        harness.open(FakeController()),
+    )
+    dialog.show()
+    assert dialog.browser.isVisible() and not dialog.pauses["Amazon"].isVisible()
+    dialog.toggle.click()
+    assert dialog.pauses["Amazon"].isVisible() and dialog.pauses["Amazon"].value() == 9
+    dialog.restore_defaults()
+    assert dialog.collect() == config
+    dialog.close()
+
+
+def test_the_first_export_starts_in_the_folder_of_the_app(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder, asked = tmp_path / "links", []
+    controller = FakeController()
+    controller.add("shop", 100)
+    config = replace(AppConfig(), queue=replace(AppConfig().queue, folder=str(folder)))
+    window = harness.open(controller, config)
+
+    def choose(_parent: object, _title: str, path: str, _kind: str) -> tuple[str, str]:
+        asked.append(Path(path))
+        return "", ""
+
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", choose)
+    window.export_bar.export.click()
+    assert asked[0].parent == folder and folder.is_dir()
+    window._set_setting("export_folder", str(tmp_path))
+    window.export_bar.export.click()
+    assert asked[1].parent == tmp_path
+
+
+def test_each_list_shows_only_columns_that_tell_something(harness: Harness) -> None:
+    controller = FakeController(rate=0)
+    controller.add("shop", 400)
+    window = harness.open(controller)
+    window.resize(1280, 820)
+    table = window.table
+
+    def headers(view: ResultView) -> list[str]:
+        window.tabs[view].click()
+        harness.settle(window)
+        shown = [c for c in range(window.model.columnCount()) if not table.isColumnHidden(c)]
+        return [window.model.headerData(c, Qt.Orientation.Horizontal) for c in shown]
+
+    assert len(headers(ResultView.ALL)) == 5
+    assert headers(ResultView.NOT_FOUND) == ["eBay product title", "Match status"]
+    assert headers(ResultView.ERROR) == ["eBay product title", "Reason", "Match status"]
+    row = window.model.row_at(0)
+    assert row is not None and row.error
+    assert window.model.index(0, 1).data() == row.error
+    assert len(headers(ResultView.LINKS)) == 5

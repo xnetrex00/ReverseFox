@@ -126,11 +126,14 @@ def test_item_pages_block_in_the_second_mode(fake):
     fake({EBAY: 3})
     image, text = selftest.run(SHOP, AppConfig(), products=8).modes
     assert image.finished == 8
-    assert text.finished <= 2 and text.unsearched >= 6
-    assert text.message == "eBay blocked access."
+    # Amazon alone has given all of them a result, but none of them is certain.
+    assert (text.finished, text.review) == (8, 8)
+    assert text.message.endswith("got no second look, because eBay did not let the app in.")
 
 
 def test_unreadable_pages_are_kept(fake, monkeypatch):
+    monkeypatch.setattr("sourcefinder.engine.scan._ANOTHER_TRY", 0.05)
+    monkeypatch.setattr(selftest, "_PATIENCE", 0.2)
     fake(answers={GOOGLE: "<html><body>Neues Layout</body></html>"})
     report = selftest.run(SHOP, AppConfig(), products=2)
     names = [p.name for p in (report.folder / "pages").iterdir()]

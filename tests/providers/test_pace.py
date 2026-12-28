@@ -26,6 +26,10 @@ def test_a_block_slows_down_and_that_lasts():
     assert 1.2 < pace.seconds < 1.5
     for _ in range(20):
         pace.refused()
+    assert pace.seconds < 5.0  # still the same block: nothing has come through in between
+    for _ in range(20):
+        pace.went_well()
+        pace.refused()
     assert pace.seconds == SLOWEST
 
 
@@ -33,6 +37,9 @@ def test_a_pause_that_the_user_has_raised_is_kept():
     pace = Pace(20.0, 2.5)
     pace.went_well()
     assert pace.seconds == 20.0
+    slow = Pace(100.0, 2.5)
+    slow.refused()
+    assert slow.seconds == slow.limit == 100.0
 
 
 def test_the_next_start_remembers_a_block(tmp_path):
@@ -45,6 +52,9 @@ def test_the_next_start_remembers_a_block(tmp_path):
     after = Pace(1.0, 1.0)
     PaceFile(path).restore("Amazon", after)
     assert (after.limit, after.seconds) == (1.5, 1.5)
+    path.write_text(json.dumps({"eBay": [60.0, time.time()]}))  # from version 0.5
+    PaceFile(path).restore("eBay", after := Pace(3.0, 5.0))
+    assert after.seconds == SLOWEST
 
     path.write_text(json.dumps({"Amazon": [30, time.time() - 30 * 86400], "eBay": "x"}))
     for site in ("Amazon", "eBay", "Google"):

@@ -130,15 +130,36 @@ def test_different_gtins_reject_equal_titles():
 
 
 def test_attributes_as_ebay_shows_them():
-    attributes = {"Marke": "Bosch", "Herstellernummer": "06019F6000", "EAN": EAN, "Farbe": "Blau", "Größe": "M", "Modell": "Nicht zutreffend"}
+    attributes = {
+        "Marke": "Bosch",
+        "Herstellernummer": "06019F6000",
+        "EAN": EAN,
+        "Farbe": "Blau",
+        "Größe": "M",
+        "Modell": "Nicht zutreffend",
+    }
     matcher = create_matcher(AppConfig())
-    assert matcher.identifiers(Listing(listing_id="1", seller="s", title="Akkuschrauber", attributes=attributes)) == ["0" + EAN]
-    assert decide("Arbeitsjacke Bosch", "Bosch Arbeitsjacke Blau Größe L", {"attributes": attributes}).status is MatchStatus.NOT_FOUND
-    assert decide("Arbeitsjacke Bosch", "Bosch Arbeitsjacke Rot Größe M", {"attributes": attributes}).status is MatchStatus.NOT_FOUND
+    assert matcher.identifiers(
+        Listing(listing_id="1", seller="s", title="Akkuschrauber", attributes=attributes)
+    ) == ["0" + EAN]
+    assert (
+        decide(
+            "Arbeitsjacke Bosch", "Bosch Arbeitsjacke Blau Größe L", {"attributes": attributes}
+        ).status
+        is MatchStatus.NOT_FOUND
+    )
+    assert (
+        decide(
+            "Arbeitsjacke Bosch", "Bosch Arbeitsjacke Rot Größe M", {"attributes": attributes}
+        ).status
+        is MatchStatus.NOT_FOUND
+    )
 
 
 def test_multicolour_listing_is_no_conflict_but_stays_open():
-    result = decide("Sony WH-1000XM4 Kopfhörer", "Sony WH-1000XM4 Kopfhörer Schwarz", {"color": "Mehrfarbig"})
+    result = decide(
+        "Sony WH-1000XM4 Kopfhörer", "Sony WH-1000XM4 Kopfhörer Schwarz", {"color": "Mehrfarbig"}
+    )
     assert result.status is MatchStatus.REVIEW
 
 
@@ -187,7 +208,12 @@ def test_ean_search_never_overrules_a_conflict(ebay, amazon):
 
 def test_cut_title_from_google_lens_goes_to_review():
     ebay = "Tefal Jamie Oliver Bratpfanne 28 cm Edelstahl Induktion"
-    result = decide(ebay, "Tefal Jamie Oliver Cook's Classics Bratpfanne 28 cm ...", None, {"source": "google_lens", "by_picture": True})
+    result = decide(
+        ebay,
+        "Tefal Jamie Oliver Cook's Classics Bratpfanne 28 cm ...",
+        None,
+        {"source": "google_lens", "by_picture": True},
+    )
     assert result.status is MatchStatus.REVIEW
 
 

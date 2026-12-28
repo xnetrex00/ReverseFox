@@ -6,11 +6,14 @@ from fakes import FakeMatcher, FakeStore, Rig, asin, make_listing
 
 from sourcefinder.config import AppConfig
 from sourcefinder.db.reuse import rules_of
-from sourcefinder.db.store import FinishedListing, Store
-from sourcefinder.engine.recheck import recheck
+from sourcefinder.db.store import FinishedListing, Store, StoredReview
+from sourcefinder.engine.recheck import _confirmed, recheck
 from sourcefinder.models import (
     Candidate,
     Decision,
+    Evidence,
+    Listing,
+    MatchJob,
     MatchResult,
     MatchStatus,
     Partition,
@@ -19,6 +22,7 @@ from sourcefinder.models import (
     ResultView,
     ScanState,
     Source,
+    Verdict,
 )
 
 RULES = "new rules"
@@ -41,7 +45,13 @@ class Judge(FakeMatcher):
         ]
 
 
-def shop_with_reviews(store: Store, titles: list[str], version="old rules|text") -> int:
+def shop_with_reviews(
+    store: Store,
+    titles: list[str],
+    version="old rules|text",
+    status=MatchStatus.REVIEW,
+    evidence=(),
+) -> int:
     scan = store.create_scan(Source.EBAY, "shop", "shop")
     listings = [make_listing(n) for n in range(len(titles))]
     store.save_page(scan, listings, Partition("all", PartitionStatus.COMPLETE))
@@ -51,7 +61,7 @@ def shop_with_reviews(store: Store, titles: list[str], version="old rules|text")
             listing_id=item.listing.listing_id,
             fingerprint=item.fingerprint,
             result=MatchResult(
-                item.listing.listing_id, MatchStatus.REVIEW, 80.0, Candidate(asin(n), title)
+                item.listing.listing_id, status, 80.0, Candidate(asin(n), title), evidence
             ),
         )
         for n, (item, title) in enumerate(zip(store.pending(scan, 0, 99), titles, strict=True))
@@ -124,3 +134,58 @@ def test_a_scan_notes_the_same_rules(store: Store):
         assert version.startswith(f"{rules_of('new', AppConfig().matching)}|")
     finally:
         rig.controller.shutdown()
+
+
+def shop_with_matches(store: Store, titles: list[str], **options) -> int:
+    return shop_with_reviews(store, titles, status=MatchStatus.EXACT, **options)
+
+
+async def test_matches_that_the_new_rules_doubt_need_a_review(store: Store):
+    scan = shop_with_matches(store, ["exact", "review", "not_found"])
+    changed: list[set[int]] = []
+    assert await recheck(store, RULES, Judge(), changed.append, doubts=True) == (0, 0)
+    assert rows(store, ResultView.LINKS) == [asin(0)]
+    # The product that was approved is still named, so that the user can approve it again.
+    assert rows(store, ResultView.REVIEW) == [asin(1), asin(2)]
+    assert changed == [{scan}]
+    again = Judge()
+    await recheck(store, RULES, again, changed.append, doubts=True)
+    assert again.batches == []
+
+
+async def test_matches_stay_if_there_is_no_reason_to_doubt_them(store: Store):
+    shop_with_matches(store, ["review", "not_found", "offline"])
+    judge = Judge()
+    await recheck(store, RULES, judge, lambda _: None)  # pictures are switched off
+    assert judge.batches == []
+    store.decide(make_listing(0).listing_id, asin(0), Decision.APPROVED)
+    store.decide(make_listing(1).listing_id, asin(1), Decision.APPROVED)
+    await recheck(store, RULES, judge, lambda _: None, doubts=True)
+    assert sum(judge.batches) == 0
+    assert rows(store, ResultView.LINKS) == [asin(0), asin(1), asin(2)]
+
+
+async def test_a_match_by_its_ean_is_not_doubted(store: Store):
+    code = Evidence("GTIN", 1.0, Verdict.SUPPORT, "Same EAN/GTIN")
+    shop_with_matches(store, ["review"], evidence=(code,))
+    await recheck(store, RULES, Judge(), lambda _: None, doubts=True)
+    assert rows(store, ResultView.LINKS) == [asin(0)]
+
+
+def test_a_missing_picture_is_no_reason_to_doubt_a_match():
+    listing = Listing("1", "shop", "Lamp", image_urls=("ours",))
+    was = Candidate(asin(1), "Lamp", ("theirs",))
+    old = StoredReview(1, "1", "f", "old", listing, MatchResult("1", MatchStatus.EXACT, 95.0, was))
+    new = MatchResult("1", MatchStatus.REVIEW, 70.0, was)
+    for theirs, expected in ((None, old.result), (object(), new)):
+        job = MatchJob(listing, (was,), {"ours": object(), "theirs": theirs})
+        assert _confirmed(old, job, new) == expected
+
+
+def test_another_product_fits_better():
+    was, better = Candidate(asin(1), "Lamp"), Candidate(asin(2), "Lamp")
+    listing = Listing("1", "shop", "Lamp")
+    old = StoredReview(1, "1", "f", "old", listing, MatchResult("1", MatchStatus.EXACT, 95.0, was))
+    new = MatchResult("1", MatchStatus.EXACT, 97.0, better, alternatives=(was,))
+    now = _confirmed(old, MatchJob(listing, (was, better)), new)
+    assert (now.status, now.candidate, now.alternatives) == (MatchStatus.REVIEW, was, (better,))

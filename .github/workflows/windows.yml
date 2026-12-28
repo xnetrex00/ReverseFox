@@ -10,6 +10,7 @@ on:
       - packaging/check_update.ps1
       - packaging/prepare_soak.py
       - packaging/scan_state.py
+      - packaging/settings-0.5.1.json
       - packaging/show_results.sh
       - packaging/soak_app.ps1
       - packaging/test_with_browser.py

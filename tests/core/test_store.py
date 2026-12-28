@@ -3,6 +3,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -77,6 +78,15 @@ def finish(store: Store, scan_id: int, *results: MatchResult) -> None:
 def test_listings_survive_a_round_trip(store: Store) -> None:
     scan_id = new_scan(store, listing(1))
     assert [p.listing for p in store.pending(scan_id, 0, 10)] == [listing(1)]
+
+
+def test_a_connection_ends_with_its_thread(store: Store) -> None:
+    """Every scan has threads of its own, and the app may stay open for many scans."""
+    store.known_products("x", ["a"], 0.0)
+    for _ in range(3):
+        with ThreadPoolExecutor(1) as thread:
+            thread.submit(store.known_products, "x", ["a"], 0.0).result()
+    assert len(store._readers) == 1
 
 
 def test_repeated_listings_are_stored_once(store: Store) -> None:

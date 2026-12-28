@@ -261,9 +261,10 @@ def test_text_first(controller: Controller, sites: Sites, tmp_path: Path) -> Non
     )
     controller.export(tmp_path / "links.csv")
     assert set((tmp_path / "links.csv").read_text("utf-8").split()) == expected_links()
-    # Every title once. Page and code of the seven that have no exact match then. The picture of
-    # the two that are still open. For them Amazon had nothing, so it got one broader search each.
-    assert sites.loads == {"shop": 1, "item": 7, "Amazon": COUNT + 7 + 2, "Google": 2}
+    # Every title once, and one broader search for the seven that have no match then. These get a
+    # second look: their page and its code, or their picture, whatever comes first.
+    assert (sites.loads["shop"], sites.loads["Amazon"]) == (1, COUNT + 7 + sites.loads["item"])
+    assert 2 <= sites.loads["item"] <= 7 and 2 <= sites.loads["Google"] <= 7
 
 
 def test_image_search(controller: Controller, sites: Sites) -> None:
@@ -305,7 +306,7 @@ def test_error_pages_do_not_stop_a_scan(
     assert (end.scanned, end.errors, end.unsearched) == (COUNT, 0, 0)
     assert set(controller.links()) == expected_links()
     assert ScanState.WAITING not in seen
-    assert "Amazon: error page instead of a list (HTTP 503" in caplog.text
+    assert "Amazon: list, error page (HTTP 503" in caplog.text  # and loaded again
 
 
 def test_captcha_in_the_middle(controller: Controller, sites: Sites) -> None:
@@ -316,7 +317,7 @@ def test_captcha_in_the_middle(controller: Controller, sites: Sites) -> None:
     assert waiting.resumes_at is not None
     # Pages that were under way in the other tabs may still arrive. Then it is left alone.
     before = sites.loads["Amazon"]
-    assert before <= 5 + 2 * 3  # there are no pauses here, so each tab may start another one
+    assert before <= 5 + 4 * 3  # there are no pauses here, so each tab may start a few more
     time.sleep(1)
     assert sites.loads["Amazon"] == before
     controller.resume()  # the user has answered the question
@@ -361,16 +362,21 @@ def test_two_stores_overnight(
     try:
         sites.block = lambda site: site == "Google"
         ids = controller.start(["nordwick_shop", "second_shop"])
-        wait(controller, lambda p: p.state is ScanState.WAITING and p.scanned == 20)
-        assert sites.loads.pop("Google") <= 2  # one page in each tab
-        assert sites.loads == {"shop": 2, "item": 2 * 7, "Amazon": 2 * (COUNT + 7 + 2)}
+        # All products of both stores have a result by then, and the unsettled ones of the store
+        # that runs have had their page read.
+        wait(controller, lambda p: p.state is ScanState.WAITING and p.second_look <= 7 + 2)
+        both = controller.progress(ids)
+        assert both is not None and both.scanned == 2 * COUNT
+        assert sites.loads["Google"] <= 2  # one page in each tab
+        assert sites.loads["shop"] == 2
+        assert sites.loads["Amazon"] <= 2 * (COUNT + 7) + sites.loads["item"] + 2
         assert len(started) >= 2
 
         sites.block = lambda site: False
         controller.resume()
         end = wait(controller, finished)
         assert (end.scanned, end.matches, end.unsearched) == (2 * COUNT, 20, 0)
-        assert sites.loads["Google"] == 4
+        assert sites.loads["Google"] <= 2 + 2 * 7
         report = controller.queue_report()
         assert report is not None and report.finished_at is not None and report.path is not None
         assert report.scan_ids == tuple(ids)

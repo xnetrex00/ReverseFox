@@ -11,10 +11,17 @@ from fakes import FakeAmazon, FakeMatcher, FakeStore, Rig, asin, make_listing
 
 from sourcefinder.config import AppConfig
 from sourcefinder.db import Store
+from sourcefinder.db.store import Look
 from sourcefinder.engine import scan as scan_module
 from sourcefinder.engine.words import covers
 from sourcefinder.identifiers import normalize_gtin
-from sourcefinder.interfaces import CAP_IDENTIFIER, CAP_IMAGE, CAP_KEYWORD, Blocked
+from sourcefinder.interfaces import (
+    CAP_IDENTIFIER,
+    CAP_IMAGE,
+    CAP_KEYWORD,
+    Blocked,
+    ProviderUnavailable,
+)
 from sourcefinder.models import (
     VERSIONS,
     Candidate,
@@ -129,12 +136,12 @@ class Words(ByTitleOrCode):
 @pytest.mark.parametrize(
     ("details", "known", "asked"),
     [
-        # Amazon had nothing: fewer words, unless the page has told something new.
+        # Without a match, fewer words are cheaper than the pages of the other sites.
         ({}, 0, ["Product 1", "Product"]),
-        ({"brand": "Acme", "mpn": "X1"}, 0, ["Product 1", "Acme X1"]),
-        # Amazon had other products. The same words would bring them again.
-        ({}, 9, ["Product 1"]),
-        ({"brand": "Acme"}, 9, ["Product 1", "Acme Product 1"]),
+        ({}, 9, ["Product 1", "Product"]),
+        # The listing's page is worth another search only if it has told something new.
+        ({"brand": "Acme", "mpn": "X1"}, 0, ["Product 1", "Product", "Acme X1"]),
+        ({"brand": "Acme"}, 9, ["Product 1", "Product", "Acme Product 1"]),
     ],
 )
 def test_a_second_search_needs_a_reason(
@@ -200,21 +207,76 @@ def test_nearly_all_words_and_every_number(title: str, words: str, enough: bool)
     assert covers(title, words.split()) is enough
 
 
-def test_several_versions_need_the_page_first(make_rig: MakeRig) -> None:
+def test_several_versions_need_no_page_if_amazon_settles_them(make_rig: MakeRig) -> None:
     listings = [
         make_listing(0, attributes={VERSIONS: "ja"}),
         make_listing(1, variation_id="77"),
-        make_listing(2),
+        make_listing(9, variation_id="78"),
     ]
-    rig = make_rig(listings, Amazon(by_title=9, known=9))
-    rig.scan()
-    opened = [c for c in rig.shop.calls if c.startswith("page id")]
-    assert sorted(opened) == ["page id-0", "page id-1"]
+    rig = make_rig(listings, Amazon(by_title=9, known=10))
+    _, end = rig.scan()
+    assert end.matches == 3
+    assert [c for c in rig.shop.calls if c.startswith("page id")] == ["page id-9"]
 
 
-def test_the_picture_search_does_not_hold_up_the_others(
-    make_rig: MakeRig, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_the_most_promising_products_get_the_first_second_looks(make_rig: MakeRig) -> None:
+    """eBay lets the app in for a few dozen pages only."""
+
+    class Unsure(FakeMatcher):
+        def match_batch(self, jobs: Sequence[MatchJob]) -> list[MatchResult]:
+            self.batches.append(len(jobs))
+            return [self._judge(j) for j in jobs]
+
+        def _judge(self, job: MatchJob) -> MatchResult:
+            number = int(job.listing.listing_id.split("-")[1])
+            if number < 10:
+                return MatchResult(job.listing.listing_id, MatchStatus.NOT_FOUND)
+            return MatchResult(
+                job.listing.listing_id,
+                MatchStatus.REVIEW,
+                confidence=60.0 + number,
+                candidate=job.candidates[0],
+                ask_listing=10 <= number < 13,
+            )
+
+    listings = [make_listing(n) for n in range(20)]
+    rig = make_rig(listings, Amazon(by_title=20, known=20), matcher=Unsure())
+    rig.shop.hold_after, rig.shop.concurrency = 3, 1  # after the list has been read
+    rig.controller.start(["shop"])
+    rig.wait(lambda p: p.scanned == 20 and p.second_look == 20)
+    rig.shop.release()
+    end = rig.finish()
+    assert (end.second_look, end.review) == (0, 10)
+    opened = [int(c.split("-")[1]) for c in rig.shop.calls if c.startswith("page id")]
+    assert sorted(opened) == list(range(20))
+    # The first ones are taken before all results are in.
+    late = opened[scan_module._FEW + 2 :]
+    assert late == sorted(late, key=lambda n: (n < 10, -n if n >= 10 else n))
+
+
+def test_an_answer_of_an_older_version_is_used_first(make_rig: MakeRig, store: Store) -> None:
+    """Up to version 0.3, ten products of a result page were kept. They may be enough."""
+
+    def old(query: str, *numbers: int) -> dict[str, list[Candidate]]:
+        return {f"10:{query}": [Candidate(asin(n), f"Product {n}") for n in numbers]}
+
+    amazon = Amazon(by_title=3, known=3)
+    stored = {**old("Product 0", 0), **old("Product 1"), **old("Product 2", 7, 8)}
+    store.save_candidates(amazon.name, "keyword", stored, 3600)
+    amazon.hold_after = 0
+    rig = make_rig([make_listing(n) for n in range(3)], amazon, matcher=FakeMatcher())
+    rig.controller.start(["shop"])
+    # All of them have a result before a page is loaded.
+    first = rig.wait(lambda p: p.scanned == 3)
+    assert first.matches == 1
+    amazon.release()
+    end = rig.finish()
+    assert end.matches == 3
+    assert sorted(amazon.calls) == ["keyword:Product 1", "keyword:Product 2"]
+    assert not any(c.startswith("page id") for c in rig.shop.calls)
+
+
+def test_the_picture_search_does_not_hold_up_the_others(make_rig: MakeRig) -> None:
     """Far more products wait for Google than are searched at the same time."""
     google = lens(hold_after=0)
     amazon = Amazon(by_title=0, known=0)
@@ -222,27 +284,30 @@ def test_the_picture_search_does_not_hold_up_the_others(
     listings = [make_listing(n + 200, image_urls=(str(n + 200),)) for n in range(200)]
     rig = make_rig(listings, amazon, google)
     (scan_id,) = rig.controller.start(["shop"])
-    waiting = rig.wait(lambda p: p.matches == 100 and p.unsearched == 100)
-    assert (waiting.state, waiting.scanned) == (ScanState.RUNNING, 100)
+
+    def pages_read() -> int:
+        return sum(c.startswith("page id") for c in rig.shop.calls)
+
+    # The product pages are read meanwhile, except of the few that Google is busy with.
+    waiting = rig.wait(lambda p: p.matches == 100 and pages_read() > 90 and p.second_look == 100)
+    assert (waiting.state, waiting.scanned) == (ScanState.RUNNING, 200)
+    time.sleep(0.5)  # until the last page is stored
     # What the product pages said is on disk already.
-    row = next(
-        r
-        for r in rig.controller.results(ResultQuery((scan_id,)), 0, 1000)
-        if r.status is MatchStatus.NOT_FOUND
-    )
-    detail = rig.controller.detail(scan_id, row.listing_id)
-    assert detail is not None and detail.listing.enriched
+    rows = rig.controller.results(ResultQuery((scan_id,)), 0, 1000)
+    details = [rig.controller.detail(scan_id, r.listing_id) for r in rows]
+    known = sum(d is not None and d.listing.enriched for d in details)
+    assert known > 90
 
     # Closing now costs neither pages nor searches.
     rig.controller.stop()
     rig.finish(ScanState.STOPPED)
     google.release()
-    pages, searches = len(rig.shop.calls), len(amazon.calls)
+    read, searches = pages_read(), len(amazon.calls)
     rig.controller.resume([scan_id])
     end = rig.finish()
-    assert (end.scanned, end.matches, end.unsearched) == (200, 200, 0)
-    assert [c for c in rig.shop.calls[pages:] if c.startswith("page id")] == []
-    assert len(amazon.calls) == searches
+    assert (end.scanned, end.matches, end.second_look) == (200, 200, 0)
+    assert pages_read() <= read + 100 - known
+    assert len(amazon.calls) <= searches + 100 - known
 
 
 def test_blocked_product_pages_do_not_stop_the_search(make_rig: MakeRig) -> None:
@@ -254,12 +319,21 @@ def test_blocked_product_pages_do_not_stop_the_search(make_rig: MakeRig) -> None
 
     rig.shop.hook = hook
     rig.controller.start(["shop"])
-    # Five would have needed the page. Google finds them, but they are looked at again.
-    rig.wait(lambda p: p.matches == 20)
-    blocked = False
-    rig.controller.resume()
+    # Five would have needed the page, but Google finds them as well.
     end = rig.finish()
-    assert (end.scanned, end.matches, end.unsearched) == (20, 20, 0)
+    assert (end.scanned, end.matches, end.second_look) == (20, 20, 0)
+
+
+def test_a_product_page_that_fails_is_done_without(
+    make_rig: MakeRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(scan_module, "_ANOTHER_TRY", 0.05)
+    monkeypatch.setattr("sourcefinder.engine.gate._MAX_BACKOFF", 0.02)
+    monkeypatch.setattr("sourcefinder.engine.gate._OUTAGE_PAUSE", 0.02)
+    rig = make_rig([make_listing(n) for n in range(6)], Amazon(by_title=3, known=6))
+    rig.shop.hook = lambda what: ProviderUnavailable("Lost") if what == "page id-4" else None
+    _, end = rig.scan()
+    assert (end.scanned, end.matches, end.errors, end.second_look) == (6, 5, 0, 0)
 
 
 def test_the_scan_goes_on_once_the_question_is_answered(make_rig: MakeRig) -> None:
@@ -288,25 +362,29 @@ def test_the_scan_goes_on_once_the_question_is_answered(make_rig: MakeRig) -> No
 
 
 def test_time_left_follows_the_slowest_site(make_rig: MakeRig) -> None:
-    """Two sites work side by side, each with its own number of pages and its own pace."""
+    """First Amazon alone, then each site with its own number of pages and its own pace."""
     rig = make_rig(pictures(1), Amazon(1, 1), lens())
     rig.scan()
     run = _finished_run(rig)
-    counts = replace(run.counts, discovered=1000, scanned=300, unsearched=100)
-    run._text_done, run._to_pictures = 400, 160
+    looks = {Look.PAGE: 300, Look.PICTURE: 200}
+    counts = replace(run.counts, discovered=1000, scanned=300, unsearched=100, looks=looks)
+    run._text_done = 400
     run._discovery_done = True
     usage = {"store": 200, "amazon": 600, "lens": 60}
     for gate in run._all_gates:
         name = gate.name
         run._used_before[name] = gate.provider.usage().requests - usage[name]
     run._pages = 0
-    run._paces["store"].seconds = 1.0  # 600 * 0.5 pages: 300 s
-    run._paces["amazon"].seconds = 1.0  # 600 * 1.5 pages: 900 s
-    run._paces["lens"].seconds = 5.0  # (600 * 0.4 + 100) pages: 1700 s
-    assert run._eta(counts) == pytest.approx(1700)
-    run._paces["lens"].seconds = 1.0
+    run._paces["store"].seconds = 4.0
+    run._paces["amazon"].seconds = 1.0  # 600 * 1.5 pages
+    run._paces["lens"].seconds = 5.0
     assert run._eta(counts) == pytest.approx(900)
-    run._paces["amazon"].seconds = None
+    run._all_searched.set()
+    counts = replace(counts, scanned=1000, unsearched=0)
+    assert run._eta(counts) == pytest.approx(300 * 4)
+    run._paces["store"].seconds = 1.0
+    assert run._eta(counts) == pytest.approx(200 * 5)
+    run._paces["lens"].seconds = None
     assert run._eta(counts) is None
 
 
@@ -342,17 +420,15 @@ def _finished_run(rig: Rig):  # type: ignore[no-untyped-def]
     return run
 
 
-def test_google_gets_no_queue_of_products_that_only_wait_for_amazon(make_rig: MakeRig) -> None:
-    """While Amazon is blocked, the slow picture search takes only as many as keep it busy."""
+def test_google_gets_no_products_that_only_wait_for_amazon(make_rig: MakeRig) -> None:
     amazon = Amazon(by_title=300, known=300)
     blocks = [Blocked("Amazon", retry_after=2.0)]
     amazon.hook = lambda what: blocks.pop() if blocks else None
-    google = lens(delay=0.2)
+    google = lens()
     rig = make_rig(pictures(300), amazon, google)
     _, end = rig.scan()
     assert (end.matches, end.unsearched) == (300, 0)
-    # Busy until Amazon was back, but no backlog after that.
-    assert 0 < len(google.calls) <= 2.0 / 0.2 * google.concurrency + 10
+    assert google.calls == []
 
 
 class Hides(FakeAmazon):
@@ -387,3 +463,12 @@ def test_hidden_results_are_opened_one_by_one_through_amazons_gate(make_rig: Mak
     assert end.matches == 2
     # Amazon's block costs no second page of Google, and Google itself does not count as blocked.
     assert sorted(google.calls) == ["image:1", "image:2", *["open:1"] * 3, *["open:2"] * 2]
+
+
+def test_a_second_look_never_replaces_a_better_result(make_rig: MakeRig) -> None:
+    """Both sites read the same listings from the database. The slower one has old news."""
+    google = lens(known=60)
+    rig = make_rig(pictures(60), Amazon(by_title=0, known=0), google)
+    rig.shop.delay = 0.02
+    _, end = rig.scan()
+    assert (end.matches, end.second_look) == (60, 0)

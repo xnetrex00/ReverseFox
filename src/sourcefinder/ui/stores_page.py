@@ -4,25 +4,32 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QFont, QKeyEvent, QMouseEvent, QPainter
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QFont, QKeyEvent, QMouseEvent
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QScrollArea, QVBoxLayout, QWidget
 
 from sourcefinder.models import Issue, QueueReport, ScanProgress, ScanState, ScanSummary
-from sourcefinder.ui import theme
 from sourcefinder.ui.text import (
     STATE_LABELS,
     duration,
+    in_second_look,
     moment,
     number,
     plural,
     scan_name,
     stamp,
     store_key,
+    trouble,
 )
-from sourcefinder.ui.widgets import OutcomeBar, button, icon_button, label, set_tone
+from sourcefinder.ui.widgets import (
+    Elided,
+    OutcomeBar,
+    button,
+    icon_button,
+    label,
+    set_tone,
+)
 
 
 def percent(progress: ScanProgress) -> int | None:
@@ -51,14 +58,19 @@ def unfinished_scan(text: str, scans: Sequence[ScanSummary]) -> ScanSummary | No
 
 def store_state(scan: ScanSummary) -> tuple[str, str]:
     """What a store is doing, in a few words, and the tone to show it in."""
-    p, last = scan.progress, stamp(scan.updated_at)
+    p, last, away = scan.progress, stamp(scan.updated_at), trouble(scan.progress)
     match p.state:
+        case ScanState.RUNNING if away:
+            return f"Scanning, but {away}", "warn"
         case ScanState.RUNNING if not p.discovery_done:
             return "Reading the store", ""
+        case ScanState.RUNNING if in_second_look(p):
+            return f"Second look at {plural(p.second_look, 'product')}", ""
         case ScanState.RUNNING if p.eta_seconds is not None:
             return f"Scanning, {duration(p.eta_seconds)} left", ""
         case ScanState.WAITING if p.resumes_at is not None:
-            return f"Waiting, next try {moment(p.resumes_at)}", "warn"
+            why = f"{away}, " if away else "Waiting, "
+            return f"{why}next try {moment(p.resumes_at)}", "warn"
         case ScanState.QUEUED if p.issue is Issue.BLOCKED:
             return "Waiting for a blocked website", "warn"
         case ScanState.QUEUED if p.message:
@@ -103,47 +115,12 @@ def _place(scan: ScanSummary) -> tuple[bool, int, float]:
     return scan.demo, group, -scan.updated_at.timestamp()
 
 
-class _Elided(QLabel):
-    """One line that gives way when there is no room, so that the row always fits.
-
-    ``text()`` stays whole, and so does what a screen reader gets.
-    """
-
-    def __init__(self, tone: str = "", size: int = 13, weight: QFont.Weight | None = None) -> None:
-        super().__init__()
-        self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setFont(theme.font(size, weight or QFont.Weight.Normal))
-        if tone:
-            self.setProperty("tone", tone)
-
-    def show_text(self, text: str, tip: str = "") -> None:
-        if text != self.text():
-            self.setText(text)
-        self.setToolTip(tip or text)
-
-    def minimumSizeHint(self) -> QSize:
-        return QSize(0, super().minimumSizeHint().height())
-
-    def paintEvent(self, _event: Any) -> None:
-        area = self.contentsRect()
-        text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, area.width())
-        painter = QPainter(self)
-        self.style().drawItemText(
-            painter,
-            area,
-            int(Qt.AlignmentFlag.AlignVCenter),
-            self.palette(),
-            self.isEnabled(),
-            text,
-            self.foregroundRole(),
-        )
-
-
 class StoreRow(QFrame):
     """One store. A click, Enter or Space opens it; the button does what its state calls for."""
 
     opened = Signal(int)
     resumed = Signal(int)
+    rescanned = Signal(int)
     paused = Signal()
     removed = Signal(int)
 
@@ -153,17 +130,19 @@ class StoreRow(QFrame):
         self.setProperty("role", "store")
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.name = _Elided(size=14, weight=QFont.Weight.DemiBold)
-        self.amounts = _Elided("muted", 12)
+        self.name = Elided(size=14, weight=QFont.Weight.DemiBold)
+        self.amounts = Elided("muted", 12)
         self.share = label("", size=13, bold=True)
         self.share.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.share.setFixedWidth(46)
         self.bar = OutcomeBar()
         self.bar.setFixedHeight(8)
         self.bar.setMinimumWidth(90)
-        self.state = _Elided("muted", 12)
+        self.state = Elided("muted", 12)
         self.resume = button("Resume Scan", lambda: self.resumed.emit(self.scan_id))
         self.pause = button("Pause Scan", self.paused.emit)
+        self.again = button("Scan Again", lambda: self.rescanned.emit(self.scan_id))
+        self.again.setToolTip("Look for new and changed products. All others keep their results.")
         self.remove = icon_button("close", f"Remove {scan_name(scan)} from the queue")
         self.remove.clicked.connect(lambda _checked=False: self.removed.emit(self.scan_id))
 
@@ -185,7 +164,7 @@ class StoreRow(QFrame):
         end = QHBoxLayout(self.controls)
         end.setContentsMargins(0, 0, 0, 0)
         end.addStretch(1)
-        for widget in (self.resume, self.pause, self.remove):
+        for widget in (self.resume, self.pause, self.again, self.remove):
             end.addWidget(widget)
         line = QHBoxLayout(self)
         line.setContentsMargins(16, 12, 14, 12)
@@ -213,6 +192,7 @@ class StoreRow(QFrame):
         )
         self.resume.setVisible(can_resume(scan))
         self.pause.setVisible(p.state in (ScanState.RUNNING, ScanState.WAITING))
+        self.again.setVisible(p.state is ScanState.COMPLETED)
         self.remove.setVisible(p.state is ScanState.QUEUED)
         self.setAccessibleName(", ".join(filter(None, (name, self.share.text(), state))))
 
@@ -233,6 +213,8 @@ class StoresPage(QWidget):
 
     opened = Signal(int)
     resumed = Signal(int)
+    rescanned = Signal(int)
+    all_resumed = Signal()
     paused = Signal()
     removed = Signal(int)
     closed = Signal()
@@ -243,12 +225,15 @@ class StoresPage(QWidget):
         self.rows: dict[int, StoreRow] = {}
         self.heading = label("Stores", size=16, bold=True)
         self.summary = label("", "muted")
+        self.resume_all = button("Resume All", self.all_resumed.emit)
+        self.resume_all.setToolTip("Go on with all unfinished stores, one after another")
         self.back = button("Back to Results", self.closed.emit)
         head = QHBoxLayout()
         head.setContentsMargins(0, 0, 24, 0)
         head.setSpacing(12)
         head.addWidget(self.heading)
         head.addWidget(self.summary, 1)
+        head.addWidget(self.resume_all)
         head.addWidget(self.back)
         self.area = QScrollArea()
         self.area.setWidgetResizable(True)
@@ -283,6 +268,8 @@ class StoresPage(QWidget):
             self._arrange(sorted(shown.values(), key=_place))
         for scan_id, scan in shown.items():
             self.rows[scan_id].show_scan(scan)
+        waiting = [s for s in shown.values() if can_resume(s) and not s.demo]
+        self.resume_all.setVisible(len(waiting) > 1)
         left = sum(can_resume(s) or s.progress.state.is_active for s in shown.values())
         done = f", {number(left)} not finished" if left else ""
         self.summary.setText(plural(len(shown), "store") + done)
@@ -299,7 +286,7 @@ class StoresPage(QWidget):
             row = self.rows.get(scan.scan_id) or self._new_row(scan)
             self._list.insertWidget(place, row)
             QWidget.setTabOrder(before, row)
-            for control in (row.resume, row.pause, row.remove):
+            for control in (row.resume, row.pause, row.again, row.remove):
                 QWidget.setTabOrder(row, control)
             before = row
 
@@ -307,6 +294,7 @@ class StoresPage(QWidget):
         row = self.rows[scan.scan_id] = StoreRow(scan)
         row.opened.connect(self.opened)
         row.resumed.connect(self.resumed)
+        row.rescanned.connect(self.rescanned)
         row.paused.connect(self.paused)
         row.removed.connect(self.removed)
         return row

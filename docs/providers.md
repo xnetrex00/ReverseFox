@@ -16,9 +16,12 @@ A CSV file with listings can replace the first step (`providers/csv_import.py`).
 
 ## Search modes
 
-- **Text First**: one keyword search on Amazon.de with title and picture from the shop's list. Only if that gives no
-  exact match, the eBay product page is opened and its EAN searched. Google Lens comes last, if nothing was found.
-  Listings with several versions get their product page first.
+- **Text First**: every listing is searched on Amazon.de first, with title and picture from the shop's list. If the
+  hits differ in size, number or version, up to three of their product pages are opened. If nothing was found, one more
+  search with fewer words follows. That result counts, and the scan is complete when every listing has one.
+  Listings without an exact match then get a **second look** beside this first search: the eBay product page with its EAN,
+  and Google Lens if nothing was found. eBay and Google let the app in for a few dozen pages at a time, so the
+  most promising listings come first, and a scan ends without the rest if a site stays closed.
 - **Image Search**: only Google Lens. eBay product pages and Amazon searches are skipped.
 
 Every hit is compared with the eBay listing before its link counts as exact, in both modes.
@@ -40,20 +43,25 @@ Settings can name one of Edge, Chrome and Brave instead. If it is missing, the s
 
 - It never signs in and uses a profile of its own, not the user's.
 - Pages of a site start one after another in two or three tabs. The pause between two starts adapts to the site
-  (`providers/pace.py`): it begins at 5 s on eBay and Amazon and 12 s on Google, and gets shorter while the site
-  answers, down to 3 s, 3 s and 10 s (Settings; shorter ones led to many blocks). After a block it is much longer, stays
-  so for 100 pages, and the pause that led to the block is remembered for three days. A first sign of trouble (an error
-  page, a page that does not load, a check that passes by itself) makes it half as long again for 20 pages.
-- **A question, such as a CAPTCHA**: it stops asking that site. The window comes to the front, the app says what
-  happened, and the engine tries one page after 5 minutes, then after 10, 20 and so on, up to 6 hours. Work that does not
-  need the site goes on. Check pages that let the browser through by themselves get 8 s.
-- **A refusal** (HTTP 403 or 429): one minute of rest, or as long as the site says. At the second one in a row
-  10 minutes, then 20 and so on.
-- **An error page** (HTTP 500 and above, or a page that says so): a few seconds of rest, then the page is tried again,
-  three times at most. The other products go on meanwhile, and the failed one gets one more round at the end. After four
-  in a row, on different pages, the whole site rests for 5 minutes, then 10 and so on.
-- When the user has answered the question in the window, the scan goes on by itself. To notice that, the app looks
-  only at the page that is open and sends nothing to the site.
+  (`providers/pace.py`): it begins at 5 s on eBay, 3 s on Amazon and 12 s on Google, and gets shorter while the site
+  answers, down to 3 s, 1.5 s and 10 s (Settings). After a block it is longer, up to 30 s, stays so for 100 pages, and
+  the pause that led to the block is remembered for three days. A first sign of trouble (an error page, a page that does
+  not load, a check that passes by itself) makes it half as long again for 20 pages.
+- **A page that hangs, stays empty or shows an error** (HTTP 500 and above, or a page that says so): eBay and Amazon
+  pages are loaded again after 2 s and after 6 s more, as with F5. A page counts as hanging after 20 s. If that does
+  not help, the other products go on, and this one gets another round at the end. After three failed pages in a row the
+  whole site rests for 5 minutes, then 10 and so on.
+- **A closed door** (HTTP 403 without a word, or a check without a question): the page gets 8 s to open by itself and is
+  then loaded again once, after 5 s. If the door stays closed, or if it was closed for three pages in a row, the site
+  rests for 10 minutes, then 20 and so on, up to an hour. The app says that a reload in the browser window may help.
+- **A question, such as a CAPTCHA**: it stops asking that site and does not reload the page. The window comes to the
+  front, the app says what happened, and the engine tries one page after 5 minutes, then after 10, 20 and so on, up to an
+  hour.
+- **A refusal** (HTTP 429, or a page that says so): one minute of rest, or as long as the site says. At the second one
+  in a row 10 minutes, then 20 and so on, up to an hour.
+- While a site rests, all work that does not need it goes on.
+- When the user has answered the question or reloaded the page in the window, the scan goes on by itself. To notice
+  that, the app looks only at the page that is open and sends nothing to the site.
 - It does not get around blocks: no solving of CAPTCHAs, no proxies, no hiding that it is automated.
 - Google's question about cookies is answered with "Alle ablehnen".
 
@@ -72,9 +80,12 @@ under these terms.
 
 ## Limits
 
-- **Speed.** The slowest site sets the pace. A product takes one or two pages on Amazon, so the shortest pauses allow
-  at most 600 to 1,200 products per hour in Text First, fewer if more than about a quarter of them need Google Lens,
-  and 360 in Image Search. These are calculated ceilings, not measurements. A block slows a scan down a lot.
+- **Speed.** Amazon sets the pace of the first search. At the shortest pause of 1.5 s, a listing that needs one page
+  allows 2,400 products per hour, and one that needs three pages 800. Image Search allows 360. These are calculated
+  ceilings, not measurements; loading times, blocks and the share of listings that need more pages lower them.
+- **eBay and Google close early.** In one real scan with an earlier version, eBay refused access after 25 to 60 pages,
+  even at one page per minute, and Google asked its question after about 70. Amazon answered more than 8,000 searches
+  of the same scan without a block. That is why only Amazon is needed for a result.
 - **Large shops.** eBay shows at most 10,000 results per search. Larger shops are read in price slices. A slice
   that is still too large, or for which eBay reports more products than it shows, is marked as incomplete.
 - **Auctions** are left out, only "Sofort-Kaufen" is read.

@@ -13,10 +13,12 @@ import time
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
+from enum import IntFlag
 from pathlib import Path
 from typing import Any
+from weakref import WeakSet
 
 from ..identifiers import amazon_url, normalize_asin
 from ..models import (
@@ -85,6 +87,26 @@ class ScanRecord:
     full: bool
 
 
+class Look(IntFlag):
+    """What a searched listing without a certain match has not been asked for yet.
+
+    Stored in ``matches.searched`` together with ``_SEARCHED``.
+    """
+
+    NONE = 0
+    #: The listing's own page has not been read.
+    PAGE = 2
+    #: Its picture has not been searched.
+    PICTURE = 4
+    #: Its title search is from a version that kept only ten products of the answer.
+    TITLE = 8
+    #: Only the listing's own page can settle it. Goes with ``PAGE``.
+    URGENT = 16
+
+
+_SEARCHED = 1
+
+
 @dataclass(frozen=True, slots=True)
 class Counts:
     discovered: int = 0
@@ -101,6 +123,9 @@ class Counts:
     new_links: int = 0
     #: Results taken over from an earlier scan.
     reused: int = 0
+    #: Results that may still get better, and how many of them each ``Look`` can help.
+    second_look: int = 0
+    looks: Mapping[Look, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +135,9 @@ class PendingListing:
     fingerprint: str
     #: Unchanged since an earlier scan, so what is stored about it still holds.
     known: bool = False
+    #: What is left to ask, if it has a result already, and that result.
+    looks: Look = Look.NONE
+    result: MatchResult | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,11 +151,13 @@ class FinishedListing:
     listing: Listing | None = None
     #: False if the automatic search was not available, so the result says nothing yet.
     searched: bool = True
+    #: What could still make the result better.
+    looks: Look = Look.NONE
 
 
 @dataclass(frozen=True, slots=True)
 class StoredReview:
-    """A result that is open for review, with what is needed to judge it again."""
+    """A result that nobody has decided on, with what is needed to judge it again."""
 
     row: int
     listing_id: str
@@ -146,12 +176,25 @@ def _chunks[T](values: Sequence[T], size: int = _CHUNK) -> Iterator[Sequence[T]]
         yield values[start : start + size]
 
 
+class _Reader:
+    """A thread's connection for reading. Only the thread holds it, so it closes when that ends.
+
+    Not the connection itself: it refers to itself and would wait for the garbage collection.
+    """
+
+    def __init__(self, db: sqlite3.Connection) -> None:
+        self.db = db
+
+    def __del__(self) -> None:
+        self.db.close()
+
+
 class Store:
     def __init__(self, path: str | Path) -> None:
         self.path = str(path)
         self._lock = threading.RLock()
         self._local = threading.local()
-        self._readers: list[sqlite3.Connection] = []
+        self._readers: WeakSet[_Reader] = WeakSet()
         self._closed = False
         #: Grows with everything that changes the counts of a scan at rest.
         self.edits = 0
@@ -193,22 +236,22 @@ class Store:
 
     @property
     def _read(self) -> sqlite3.Connection:
-        db: sqlite3.Connection | None = getattr(self._local, "db", None)
-        if db is None:
-            db = self._connect()
-            db.execute("PRAGMA query_only = ON")
-            self._local.db = db
+        reader: _Reader | None = getattr(self._local, "reader", None)
+        if reader is None:
+            reader = _Reader(self._connect())
+            reader.db.execute("PRAGMA query_only = ON")
+            self._local.reader = reader
             with self._lock:
-                self._readers.append(db)
-        return db
+                self._readers.add(reader)
+        return reader.db
 
     def close(self) -> None:
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-            for db in self._readers:
-                db.close()
+            for reader in list(self._readers):
+                reader.db.close()
             self._db.execute("PRAGMA optimize")
             self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             self._db.close()
@@ -487,6 +530,52 @@ class Store:
             for r in rows
         ]
 
+    def open_looks(self, scan_id: int, look: Look, limit: int) -> list[PendingListing]:
+        """Results that ``look`` may still improve, the most promising ones first.
+
+        A cheap title search comes before the pages of the other sites.
+        """
+        first = "" if look is Look.TITLE else f" AND NOT m.searched & {int(Look.TITLE)}"
+        rows = self._read.execute(
+            "SELECT m.*, l.payload, l.fingerprint, l.known"
+            " FROM (SELECT listing_row, listing_id, status, confidence, error, result, searched"
+            " FROM matches m WHERE scan_id = ?"
+            " AND decision = 'none' AND status IN ('review', 'not_found')"
+            f" AND searched & ?{first}"
+            f" ORDER BY searched & {int(Look.URGENT)} DESC, status = 'review' DESC,"
+            " confidence DESC, id LIMIT ?) m"
+            " JOIN listings l ON l.id = m.listing_row",
+            (scan_id, int(look), limit),
+        )
+        return [
+            PendingListing(
+                r["listing_row"],
+                codec.load_listing(r["payload"]),
+                r["fingerprint"],
+                bool(r["known"]),
+                Look(r["searched"] & ~_SEARCHED),
+                codec.load_result(
+                    r["listing_id"], r["status"], r["confidence"], r["error"], r["result"]
+                ),
+            )
+            for r in rows
+        ]
+
+    def close_look(self, row: int, look: Look) -> None:
+        """This ``look`` cannot be taken. The result stays as it is."""
+        with self._write() as db:
+            db.execute(
+                "UPDATE matches SET searched = searched & ~? WHERE listing_row = ?",
+                (int(look), row),
+            )
+
+    def save_details(self, row: int, listing: Listing) -> None:
+        """What the listing's own page has told, before there is a result."""
+        with self._write() as db:
+            db.execute(
+                "UPDATE listings SET payload = ? WHERE id = ?", (codec.dump_listing(listing), row)
+            )
+
     def save_results(
         self, scan_id: int, finished: Sequence[FinishedListing], matcher_version: str
     ) -> None:
@@ -517,7 +606,7 @@ class Store:
                         title,
                         codec.dump_result(f.result),
                         f.result.error,
-                        f.searched,
+                        (_SEARCHED | f.looks) if f.searched else 0,
                         decision,
                         link,
                         matcher_version,
@@ -533,7 +622,17 @@ class Store:
 
     def reviews_of_other_rules(self, rules: str, after_row: int, limit: int) -> list[StoredReview]:
         """Results open for review, in the latest scans, that were not judged by ``rules``."""
-        where, values = self._where(ResultQuery(None, ResultView.REVIEW))
+        return self._of_other_rules("m.status = 'review'", rules, after_row, limit)
+
+    def matches_of_other_rules(self, rules: str, after_row: int, limit: int) -> list[StoredReview]:
+        """The same for exact matches that no user has confirmed."""
+        return self._of_other_rules("m.status = 'exact'", rules, after_row, limit)
+
+    def _of_other_rules(
+        self, which: str, rules: str, after_row: int, limit: int
+    ) -> list[StoredReview]:
+        where, values = self._where(ResultQuery(None))
+        where += f" AND {which} AND m.decision = 'none'"
         rows = self._read.execute(
             "SELECT m.*, l.payload, l.fingerprint, l.title, l.url FROM matches m"
             f" JOIN listings l ON l.id = m.listing_row WHERE {where} AND m.id > ?"
@@ -555,7 +654,9 @@ class Store:
     def save_rechecked(
         self, rules: str, judged: Sequence[tuple[StoredReview, MatchResult]]
     ) -> set[int]:
-        """Replace results that ``rules`` have judged again. Returns the scans with new links.
+        """Replace results that ``rules`` have judged again.
+
+        Returns the scans that got links or lost some.
 
         What was open for review never becomes "not found" this way. Results that a scan or the
         user has changed in the meantime stay as they are.
@@ -572,7 +673,7 @@ class Store:
                 saved = db.execute(
                     "UPDATE matches SET status = ?, confidence = ?, asin = ?, amazon_title = ?,"
                     " result = ?, decision = ?, link_asin = ?, matcher_version = ?, matched_at = ?"
-                    " WHERE id = ? AND matcher_version = ? AND status = 'review'"
+                    " WHERE id = ? AND matcher_version = ? AND status IN ('review', 'exact')"
                     " AND decision = 'none' RETURNING scan_id",
                     (
                         kept.status,
@@ -588,7 +689,8 @@ class Store:
                         old.matcher_version,
                     ),
                 ).fetchone()
-                if saved is not None and link is not None:
+                had_link = old.result.status is MatchStatus.EXACT
+                if saved is not None and (link is not None) != had_link:
                     scans.add(saved["scan_id"])
         return scans
 
@@ -956,7 +1058,8 @@ class Store:
         where, values = self._scope(scan_ids)
         db = self._read
         by_status: dict[str, int] = {}
-        review = unsearched = 0
+        review = unsearched = second_look = 0
+        looks: Counter[Look] = Counter()
         for r in db.execute(
             "SELECT m.status, m.decision, m.searched, COUNT(*) AS n FROM matches m"
             f" WHERE {where} GROUP BY m.status, m.decision, m.searched",
@@ -967,8 +1070,13 @@ class Store:
                 continue
             if r["status"] == MatchStatus.REVIEW:
                 review += r["n"]
-            if r["status"] in (MatchStatus.REVIEW, MatchStatus.NOT_FOUND) and not r["searched"]:
+            if r["status"] not in (MatchStatus.REVIEW, MatchStatus.NOT_FOUND):
+                continue
+            if not r["searched"]:
                 unsearched += r["n"]
+            elif left := Look(r["searched"] & ~_SEARCHED):
+                second_look += r["n"]
+                looks.update({look: r["n"] for look in left})
         links = db.execute(
             f"SELECT COUNT(m.link_asin), COUNT(DISTINCT m.link_asin) FROM matches m"
             f" WHERE {where} AND m.link_asin IS NOT NULL",
@@ -997,6 +1105,8 @@ class Store:
             unique_links=links[1],
             new_links=links[1] - old_links,
             reused=reused,
+            second_look=second_look,
+            looks=looks,
         )
 
     def link_asins(self, scan_ids: Sequence[int] | None, only_new: bool = False) -> list[str]:

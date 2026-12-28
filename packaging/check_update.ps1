@@ -1,6 +1,7 @@
 <#
 Checks an update the way a user meets it: an older version is stopped by force in the middle of a
-scan, the new one is installed over it, opens its data and finishes the scan. Then the log is saved.
+scan, the new one is installed over it, opens its data and finishes the scan. Then the log is saved,
+and the review list is opened as on a screen with larger text.
 
     powershell -ExecutionPolicy Bypass -File packaging\check_update.ps1 -Old old.exe -New new.exe
 
@@ -41,6 +42,10 @@ $before = Get-State 'before'
 Write-Host "Stopped with $($before.results) of $($before.listings) products done, database version $($before.version)"
 if ($before.results -lt 40 -or $before.results -ge 240) { throw 'The scan was not in its middle' }
 
+# Up to version 0.5 the file held every value. Chosen are the confidence, Chrome and the pause on eBay.
+$settings = Join-Path $data 'settings.json'
+Copy-Item packaging\settings-0.5.1.json $settings
+
 Write-Host "== Install $(Split-Path $New -Leaf) over it"
 Install-App $New
 Remove-Item Env:SOURCEFINDER_DEMO_DELAY
@@ -71,6 +76,10 @@ Copy-Item $zip (Join-Path $Output 'log.zip')
 Expand-Archive (Join-Path $Output 'log.zip') (Join-Path $Output 'log')
 Get-ChildItem (Join-Path $Output 'log') | ForEach-Object { Write-Host "$($_.Name) $($_.Length) bytes" }
 Get-Content (Join-Path $Output 'log\summary.txt') | Write-Host
+$used = Select-String -Path (Join-Path $Output 'log\summary.txt') -Pattern '^Settings: (.*)$'
+$used = $used.Matches[0].Groups[1].Value | ConvertFrom-Json
+$seen = "$($used.matching.exact_threshold) $($used.browser.program) $($used.browser.ebay_pause) $($used.browser.amazon_pause)"
+if ($seen -ne '85 chrome 6 1.5') { throw "The settings after the update are: $seen" }
 $title = Select-String -Path (Join-Path $Output 'log\*') -Pattern 'BDEMO|Thermobecher' -List
 if ($title) { throw "The log names products: $title" }
 # The folder that the app has opened may lie over the message.
@@ -83,6 +92,27 @@ if ($code -ne 0) { throw "The app ended with exit code $code" }
 if ($errors = Select-String (Join-Path $data 'logs\sourcefinder.log') -Pattern ' (ERROR|CRITICAL) ') {
     throw "The app logged errors:`n$($errors -join "`n")"
 }
+
+try { Set-DisplayResolution -Width 1920 -Height 1080 -Force | Out-Null } catch { Write-Host "Screen: $_" }
+foreach ($percent in 125, 150) {
+    Write-Host "== Review at $percent %"
+    $env:QT_SCALE_FACTOR = ($percent / 100).ToString([cultureinfo]::InvariantCulture)
+    $app = Start-App $exe
+    Click-Control (Wait-AppControl $app 'Review, *' 15)
+    $parts = foreach ($name in 'Approve Match (A)', 'Reject (R)') { (Wait-AppControl $app $name 15).Current }
+    $view = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle).Current.BoundingRectangle
+    Write-Host "Window $view"
+    foreach ($part in $parts) {
+        Write-Host "$($part.Name) $($part.BoundingRectangle)"
+        if (-not $view.Contains($part.BoundingRectangle)) { throw "$($part.Name) is outside the window" }
+    }
+    Start-Sleep -Seconds 1
+    Save-Screenshot (Join-Path $Output "6-review-$percent.png")
+    [void]$app.CloseMainWindow()
+    [void](Wait-Exit $app 20 'Closing the app')
+}
+Remove-Item Env:QT_SCALE_FACTOR
+
 $uninstaller = Start-Process (Join-Path (Split-Path $exe) 'unins000.exe') -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'
 [void](Wait-Exit $uninstaller 120 'Uninstaller')
 if (-not (Test-Path $database)) { throw 'Uninstalling has deleted the scans' }

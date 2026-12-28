@@ -61,6 +61,7 @@ class Sizes(FakeMatcher):
 @pytest.fixture
 def scan(store: Store, monkeypatch: pytest.MonkeyPatch) -> Iterator[object]:
     monkeypatch.setattr(scan_module, "_POLL", 0.02)
+    monkeypatch.setattr(scan_module, "_ANOTHER_TRY", 0.02)
     monkeypatch.setattr("sourcefinder.engine.gate._MAX_BACKOFF", 0.02)
     monkeypatch.setattr("sourcefinder.engine.gate._OUTAGE_PAUSE", 0.05)
     rigs: list[Rig] = []

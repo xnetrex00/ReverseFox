@@ -1,0 +1,39 @@
+{
+  "search": {
+    "mode": "cascade",
+    "read_item_pages": true,
+    "use_lens": true,
+    "searches_per_scan_limit": 0
+  },
+  "browser": {
+    "ebay_pause": 6.0,
+    "amazon_pause": 3.0,
+    "google_pause": 10.0,
+    "program": "chrome"
+  },
+  "matching": {
+    "image_matching_enabled": true,
+    "ocr_enabled": false,
+    "device": "auto",
+    "image_batch_size": 32,
+    "max_images_per_product": 4,
+    "exact_threshold": 85.0,
+    "review_threshold": 55.0
+  },
+  "engine": {
+    "listing_concurrency": 48,
+    "network_concurrency": 16,
+    "max_keyword_queries": 1,
+    "results_per_search": 60,
+    "max_attempts": 3,
+    "reuse_no_match_days": 30,
+    "keep_answers_days": 365
+  },
+  "queue": {
+    "save_csv": true,
+    "folder": "",
+    "keep_awake": true
+  },
+  "export_header": false,
+  "export_new_only": true
+}

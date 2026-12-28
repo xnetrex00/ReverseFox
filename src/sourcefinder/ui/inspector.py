@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Any
 
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
@@ -11,6 +12,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QScrollArea,
     QSizePolicy,
     QToolButton,
@@ -36,8 +38,10 @@ from sourcefinder.ui.services import Services
 from sourcefinder.ui.text import status_label
 from sourcefinder.ui.widgets import button, hairline, icon_button, label
 
-WIDTH = 400
-PICTURE = 172
+#: Largest and smallest edge of a picture, and what the panel needs above and below it.
+PICTURE = 232
+SMALLEST_PICTURE = 96
+AROUND_PICTURE = 330
 VERDICT_COLORS = {
     Verdict.SUPPORT: theme.GOOD,
     Verdict.NEUTRAL: theme.NONE,
@@ -65,6 +69,21 @@ def comparison(listing: Listing, candidate: Candidate) -> list[tuple[str, str, s
     return [(name, left or "", right or "") for name, left, right in rows if left or right]
 
 
+#: In which order the reasons are shown.
+_URGENCY = (Verdict.CONFLICT, Verdict.NEUTRAL, Verdict.SUPPORT)
+
+
+def agrees_fully(evidence: Evidence) -> bool:
+    return evidence.verdict is Verdict.SUPPORT and (evidence.score or 0) >= 1
+
+
+def _clear_layout(layout: QLayout) -> None:
+    while (entry := layout.takeAt(0)) is not None:
+        if widget := entry.widget():
+            widget.hide()
+            widget.deleteLater()
+
+
 class Inspector(QFrame):
     approved = Signal(str, str)
     rejected = Signal(str, str)
@@ -75,11 +94,11 @@ class Inspector(QFrame):
     def __init__(self, loader: ImageLoader, services: Services) -> None:
         super().__init__()
         self.setProperty("role", "inspector")
-        self.setFixedWidth(WIDTH)
         self._loader = loader
         self._item: ReviewItem | None = None
         self._candidates: tuple[Candidate, ...] = ()
         self._shown = 0
+        self._decided = False  # until the next product is shown
 
         self._mark = QLabel()
         self._mark.setFixedSize(8, 8)
@@ -104,8 +123,8 @@ class Inspector(QFrame):
             title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.MinimumExpanding)
         self._open_ebay = button("Open on eBay", self._visit_ebay, "link")
         self._open_amazon = button("Open on Amazon", self._visit_amazon, "link")
-        self._previous = self._arrow("Previous candidate", -1, Qt.ArrowType.LeftArrow)
-        self._next = self._arrow("Next candidate", 1, Qt.ArrowType.RightArrow)
+        self._previous = self._arrow("Previous candidate (Left)", -1, Qt.ArrowType.LeftArrow)
+        self._next = self._arrow("Next candidate (Right)", 1, Qt.ArrowType.RightArrow)
         self._position = label("", "muted", 12)
         amazon_head = QHBoxLayout()
         amazon_head.setSpacing(2)
@@ -133,9 +152,14 @@ class Inspector(QFrame):
         pair.addWidget(self._open_amazon, 3, 1)
         self._pair = pair
 
+        self._reasons = QWidget()
+        self._reasons_layout = QVBoxLayout(self._reasons)
+        self._reasons_layout.setContentsMargins(0, 0, 0, 0)
+        self._reasons_layout.setSpacing(6)
+
         self._facts = QWidget()
         self._facts_layout = QVBoxLayout(self._facts)
-        self._facts_layout.setContentsMargins(0, 8, 0, 0)
+        self._facts_layout.setContentsMargins(0, 0, 0, 0)
         self._facts_layout.setSpacing(0)
 
         self.finder = LinkFinder(services)
@@ -143,9 +167,10 @@ class Inspector(QFrame):
 
         body = QWidget()
         body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(20, 4, 20, 20)
+        body_layout.setContentsMargins(20, 4, 8, 20)  # the scroll bar stands beside it
         body_layout.setSpacing(12)
         body_layout.addLayout(pair)
+        body_layout.addWidget(self._reasons)
         body_layout.addWidget(self._facts)
         body_layout.addWidget(self.finder)
         body_layout.addStretch(1)
@@ -155,14 +180,14 @@ class Inspector(QFrame):
         scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         scroll.setWidget(body)
 
-        self._approve = button("Approve Match", self.approve, "primary")
-        self._approve.setToolTip("Approve and export this Amazon product (A)")
-        self._reject = button("Reject", self.reject)
-        self._reject.setToolTip("Leave this product out of the export (R)")
+        self._approve = button("Approve Match (A)", self.approve, "primary")
+        self._approve.setToolTip("Export this Amazon product. Ctrl+Z takes it back.")
+        self._reject = button("Reject (R)", self.reject)
+        self._reject.setToolTip("Leave this product out of the export. Ctrl+Z takes it back.")
         self._undo = button("Undo Decision", self._clear)
         self._actions = QWidget()
         actions = QHBoxLayout(self._actions)
-        actions.setContentsMargins(20, 12, 20, 16)
+        actions.setContentsMargins(20, 12, 20, 12)
         actions.setSpacing(8)
         for action in (self._approve, self._reject, self._undo):
             actions.addWidget(action, 1)
@@ -175,10 +200,22 @@ class Inspector(QFrame):
         layout.addWidget(hairline())
         layout.addWidget(self._actions)
 
+    def resizeEvent(self, _event: Any) -> None:
+        self._fit()
+
+    def _fit(self) -> None:
+        """Both pictures and what speaks against the match are visible without scrolling."""
+        beside = (self.width() - 40 - 16) // 2
+        edge = min(beside, self.height() - AROUND_PICTURE, PICTURE)
+        for picture in (self._ebay_picture, self._amazon_picture):
+            picture.set_edge(max(edge, SMALLEST_PICTURE))
+        for column in (0, 1):
+            self._pair.setColumnMinimumWidth(column, beside)
+
     def _arrow(self, name: str, step: int, arrow: Qt.ArrowType) -> QToolButton:
         result = QToolButton()
         result.setText("‹" if arrow is Qt.ArrowType.LeftArrow else "›")
-        result.setAccessibleName(name)
+        result.setAccessibleName(name.partition(" (")[0])
         result.setToolTip(name)
         result.setStyleSheet(
             "QToolButton { padding: 0; min-width: 22px; max-width: 22px; min-height: 22px;"
@@ -187,6 +224,11 @@ class Inspector(QFrame):
         )
         result.clicked.connect(lambda _checked=False: self._show_candidate(self._shown + step))
         return result
+
+    def step(self, step: int) -> None:
+        """To the next or previous candidate, if there is one."""
+        if self.isVisible() and 0 <= self._shown + step < len(self._candidates):
+            self._show_candidate(self._shown + step)
 
     # content
 
@@ -198,8 +240,23 @@ class Inspector(QFrame):
     def candidate(self) -> Candidate | None:
         return self._candidates[self._shown] if self._candidates else None
 
+    def prepare(self, item: ReviewItem) -> None:
+        """Load the pictures of a product that is likely to be opened next."""
+        found = item.result.candidate
+        for urls in (item.listing.image_urls, found.image_urls if found else ()):
+            if urls:
+                self._loader.request(urls[0], lambda _image: None)
+
+    def forget(self) -> None:
+        """Nothing is open any more, so no key may decide anything."""
+        self._item, self._candidates = None, ()
+
+    def release(self) -> None:
+        """The decision did not go through. The product can be decided again."""
+        self._decided = False
+
     def show_item(self, item: ReviewItem) -> None:
-        self._item = item
+        self._item, self._decided = item, False
         row, result = item.row, item.result
         found = [result.candidate] if result.candidate else []
         found += [c for c in result.alternatives if c.asin not in {f.asin for f in found}]
@@ -234,6 +291,7 @@ class Inspector(QFrame):
             self._amazon_picture,
             self._amazon_title,
             self._open_amazon,
+            self._reasons,
             self._facts,
         ):
             widget.setVisible(candidate is not None)
@@ -249,15 +307,15 @@ class Inspector(QFrame):
             self._empty.setText("This product was not searched yet.")
         else:
             self._empty.setText("No matching product was found on Amazon.de.")
+        self._fill_reasons(item, candidate)
         self._fill_facts(item, candidate)
         self._update_actions(item, candidate)
+        self._fit()
 
     def _fill_facts(self, item: ReviewItem, candidate: Candidate | None) -> None:
-        while (entry := self._facts_layout.takeAt(0)) is not None:
-            if widget := entry.widget():
-                widget.hide()
-                widget.deleteLater()
-        if candidate is None:
+        _clear_layout(self._facts_layout)
+        rows = [] if candidate is None else comparison(item.listing, candidate)
+        if not rows:
             return
         facts = QWidget()
         grid = QGridLayout(facts)
@@ -269,7 +327,7 @@ class Inspector(QFrame):
         grid.setColumnStretch(2, 1)
         grid.addWidget(label("eBay", "faint", 12), 0, 1)
         grid.addWidget(label("Amazon.de", "faint", 12), 0, 2)
-        for line, (name, left, right) in enumerate(comparison(item.listing, candidate), start=1):
+        for line, (name, left, right) in enumerate(rows, start=1):
             grid.addWidget(label(name, "muted"), line, 0, Qt.AlignmentFlag.AlignTop)
             for column, value in ((1, left), (2, right)):
                 cell = label(value or NOT_STATED, "" if value else "faint", wrap=True)
@@ -278,27 +336,39 @@ class Inspector(QFrame):
         self._facts_layout.addWidget(hairline())
         self._facts_layout.addSpacing(12)
         self._facts_layout.addWidget(facts)
-        self._facts_layout.addSpacing(18)
-        scored = item.result.candidate is not None and candidate.asin == item.result.candidate.asin
-        self._facts_layout.addWidget(hairline())
-        self._facts_layout.addSpacing(12)
-        if scored:
-            for evidence in item.result.evidence:
-                self._facts_layout.addWidget(self._reason(evidence))
-        else:
-            self._facts_layout.addWidget(
+
+    def _fill_reasons(self, item: ReviewItem, candidate: Candidate | None) -> None:
+        """What speaks against the match first. What simply agrees needs only one line."""
+        _clear_layout(self._reasons_layout)
+        if candidate is None:
+            return
+        self._reasons_layout.addWidget(hairline())
+        self._reasons_layout.addSpacing(6)
+        best = item.result.candidate
+        if best is None or candidate.asin != best.asin:
+            self._reasons_layout.addWidget(
                 label(
                     "This is another candidate. The confidence applies to the first one.",
                     "muted",
                     wrap=True,
                 )
             )
+            return
+        agree = [e for e in item.result.evidence if agrees_fully(e)]
+        others = [e for e in item.result.evidence if not agrees_fully(e)]
+        for evidence in sorted(others, key=lambda e: _URGENCY.index(e.verdict)):
+            self._reasons_layout.addWidget(self._reason(evidence))
+        if agree:
+            names = ", ".join(e.name if e is agree[0] else e.name.lower() for e in agree)
+            line = self._reason(Evidence("Same", None, Verdict.SUPPORT, names))
+            line.setToolTip("\n".join(f"{e.name}: {e.detail}" for e in agree))
+            self._reasons_layout.addWidget(line)
 
     @staticmethod
     def _reason(evidence: Evidence) -> QWidget:
         line = QWidget()
         layout = QHBoxLayout(line)
-        layout.setContentsMargins(0, 0, 0, 8)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
         mark = QLabel()
         mark.setFixedSize(8, 8)
@@ -310,7 +380,7 @@ class Inspector(QFrame):
         side.addStretch(1)
         layout.addLayout(side)
         name = label(evidence.name, "muted")
-        name.setFixedWidth(80)
+        name.setFixedWidth(94)
         name.setWordWrap(True)
         layout.addWidget(name, 0, Qt.AlignmentFlag.AlignTop)
         text = evidence.detail or (f"{evidence.score:.0%}" if evidence.score is not None else "")
@@ -329,7 +399,8 @@ class Inspector(QFrame):
         self._undo.setVisible(decided)
 
     def _act(self, target: Callable[[str, str], None], allowed: bool) -> None:
-        if self._item and self.candidate and allowed:
+        if self._item and self.candidate and allowed and not self._decided and self.isVisible():
+            self._decided = True  # a second key press must not hit this product again
             target(self._item.row.listing_id, self.candidate.asin)
 
     def approve(self) -> None:

@@ -79,11 +79,15 @@ copied list has one link per line and can be pasted by hand.
 
 ## What to expect
 
-- **Speed.** The app waits between two pages of the same site. The pause gets shorter while a site answers, down to 3 s
-  on eBay and Amazon and 10 s on Google (Settings), and much longer after a block. That sets the pace, not the computer:
-  at best 600 to 1,200 products per hour with Text First and 360 with Image Search. Products that were already on a
-  result page loaded for another one come on top, because they need no page. These are calculated limits. The
-  speed of a real scan with this version has not been measured yet and will be lower.
+- **Speed.** The app waits between two pages of the same site. The pause gets shorter while a site answers, down to 1.5 s
+  on Amazon, 3 s on eBay and 10 s on Google (Settings), and longer after a block. That sets the pace, not the computer:
+  at best 2,400 products per hour if each one needs a single Amazon page, 800 if each needs three, and 360 with Image
+  Search. Products that were already on a result page loaded for another one come on top, because they need no page.
+  These are calculated limits. The speed of a real scan with this version has not been measured yet and will be lower.
+- **First search and second look.** Every product is searched on Amazon first and has its result then. Beside that,
+  products without an exact match get a second look with the eBay product page and Google Lens, as far as these sites let
+  the app in. If they stay closed, the scan ends without it and says how many products that concerns. *Search Again* makes
+  up for it later.
 - **A site asks a question.** The app does not solve CAPTCHAs. It shows the browser window and a notification, and goes
   on with everything that does not need the site. Once you have answered the question, the scan continues by itself.
 - **Interruptions are fine.** Every finished product is saved at once. Pause, stop, close the app or lose power, and
@@ -91,12 +95,15 @@ copied list has one link per line and can be pasted by hand.
   a store goes on where it stopped. Entering the store's link again does the same. If another store is paused, the
   chosen one runs first and the paused one goes on after it.
 - **Blocks.** eBay, Google and Amazon may answer automated visits with a CAPTCHA or refuse access for a while.
-  SourceFinder never tries to get around that. It leaves the site alone for 5 to 10 minutes, then longer each time, goes
-  on with everything that does not need the site, and searches the rest later.
-- **Error pages.** A single error page does not stop a site. The page is tried again a little later, the scan slows down
-  for a while, and the other products go on. Only several in a row count as a block.
+  SourceFinder never tries to get around that. It leaves the site alone for 5 to 10 minutes, then longer each time, up to
+  an hour, goes on with everything that does not need the site, and searches the rest later.
+- **Pages that hang or fail.** eBay and Amazon pages that hang, stay empty or show an error are loaded again, as with F5.
+  If that does not help, the other products go on and this one gets another try later. Only several in a row count as a
+  block. If eBay does not let the app in at all, the page is loaded again once, and then eBay rests. A CAPTCHA is
+  never reloaded.
 - **Something is slow or stops.** *Save Log File* in the menu writes one ZIP file and opens its folder. It says when which
-  site had trouble and how far each scan got. It holds no pages of the sites and no list of products.
+  site had trouble and how far each scan got, and lists the scanned products with what was found for them. If a site
+  kept the app out, the page it showed is in there, too. The app sends this file nowhere.
 - **Large stores.** eBay shows at most 10,000 results per search. The app divides larger stores by price. If part of a
   store stays out of reach, the app says so instead of calling the scan complete.
 

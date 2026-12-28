@@ -109,6 +109,8 @@ class ExportFormat(StrEnum):
 
 #: Attribute of a listing that offers several versions without saying which one is meant.
 VERSIONS = "Variationen"
+#: Value of that attribute if the product's own page offers no other version.
+ONE_VERSION = "nur diese"
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +197,8 @@ class MatchResult:
     error: str | None = None
     #: ASIN whose own page could still make this an exact match. Not stored.
     look_at: str | None = None
+    #: The listing's own page on eBay could settle what is still open. Not stored.
+    ask_listing: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,6 +296,10 @@ class ScanProgress:
     reused: int = 0
     #: Unique links that no export of an earlier scan contained.
     new_links: int = 0
+    #: Searched listings without a certain match that eBay's own page, Google or another search
+    #: may still settle. They have a result already. The engine looks at them again as far as
+    #: these sites let it; if some are left at the end, ``retry_failed`` goes on with them.
+    second_look: int = 0
 
 
 @dataclass(frozen=True, slots=True)

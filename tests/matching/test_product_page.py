@@ -4,11 +4,12 @@ The page is invented, in the form in which Amazon writes its scripts.
 """
 
 import json
+from dataclasses import replace
 
 import pytest
 from test_matcher import BLUE, OTHER, RED, Pictures, match
 
-from sourcefinder.models import VERSIONS, Candidate, Listing, MatchStatus
+from sourcefinder.models import ONE_VERSION, VERSIONS, Candidate, Listing, MatchStatus
 from sourcefinder.providers.amazon import read_product_page
 
 OURS = "https://i.ebayimg.com/images/g/a/s-l1600.jpg"
@@ -222,3 +223,85 @@ def test_a_page_is_not_asked_for_twice():
     result = judge(f"{HOOKS} 30 Stück", read(f"{HOOKS} 10er Pack", ["Größe"], PACKS))
     assert result.status is not MatchStatus.EXACT
     assert result.look_at is None
+
+
+def gallery(*urls, choice='<div id="twister_feature_div" class="celwidget"> </div>'):
+    shown = json.dumps([{"hiRes": None, "large": url} for url in urls])
+    return f"""<html><body><span id="productTitle">{HOOKS}</span>
+    <img id="landingImage" data-old-hires="{MAIN}">{choice}
+    <script>var data = {{ 'colorImages': {{ 'initial': {shown} }}, 'other': 1 }};</script>"""
+
+
+SECOND = "https://m.media-amazon.com/images/I/72second.jpg"
+
+
+def test_all_pictures_of_the_page_are_read():
+    video = "https://m.media-amazon.com/images/I/73PKmb-play-button-overlay.jpg"
+    shown = [MAIN.replace(".jpg", "._AC_SL1500_.jpg"), SECOND, video, "http://example.com/x.jpg"]
+    (found,) = read_product_page(gallery(*shown), SHOWN, "amazon_page")
+    assert found.image_urls == (MAIN, SECOND)
+    many = [SECOND.replace("72", str(n)) for n in range(10, 40)]
+    (found,) = read_product_page(gallery(*many), SHOWN, "amazon_page")
+    assert (found.image_urls[0], len(found.image_urls)) == (MAIN, 8)
+
+
+@pytest.mark.parametrize("broken", ["'initial': [", "'initial': 7, 'x': [", "'first': ["])
+def test_unreadable_pictures(broken):
+    html = gallery(SECOND).replace("'initial': [", broken).replace(SECOND + '"}]', SECOND)
+    (found,) = read_product_page(html, SHOWN, "amazon_page")
+    assert found.image_urls == (MAIN,)
+
+
+@pytest.mark.parametrize(
+    ("choice", "known"),
+    [
+        ('<div id="twister_feature_div" class="celwidget">\n </div>', True),
+        ('<div id="twister_feature_div"><form id="twister"></form></div>', False),
+        ('<div id="twister_feature_div"></div><div id="variation_size_name"></div>', False),
+        ("", False),
+    ],
+)
+def test_page_of_a_product_without_other_versions(choice, known):
+    (found,) = read_product_page(gallery(SECOND, choice=choice), SHOWN, "amazon_page")
+    assert found.attributes.get(VERSIONS) == (ONE_VERSION if known else None)
+
+
+def test_the_seller_took_the_second_picture():
+    (found,) = read_product_page(gallery(MAIN, SECOND), SHOWN, "amazon_page")
+    pictures = Pictures(**{MAIN: OTHER, SECOND: RED, "ours": RED})
+    listing = Listing("1", "s", HOOKS, image_urls=("ours",))
+    result = match(pictures, listing, found)
+    assert result.status is MatchStatus.EXACT, result.evidence
+    sized = replace(found, title=f"{HOOKS}, 20 Stück")
+    assert match(pictures, listing, sized).ask_listing  # the listing's page may say how many
+    # The result page has only the main one, so the product's page is worth a look.
+    shown = replace(found, image_urls=(MAIN,), attributes={}, source="amazon_search")
+    result = match(pictures, listing, shown)
+    assert result.status is not MatchStatus.EXACT
+
+
+def colours(*names):
+    """The products of a result page that share one photo, each read from its own page."""
+    return [
+        Candidate(
+            f"B{n:09d}",
+            f"{HOOKS}, {name}",
+            (MAIN,),
+            attributes={VERSIONS: ONE_VERSION},
+            source="amazon_page",
+        )
+        for n, name in enumerate(names)
+    ]
+
+
+def test_a_colour_that_only_amazon_names_is_settled_if_there_is_no_other():
+    assert judge(HOOKS, colours("Schwarz")).status is MatchStatus.EXACT
+    # The same photo for two colours: the picture does not tell which one is for sale.
+    assert judge(HOOKS, colours("Schwarz", "Weiß")).status is not MatchStatus.EXACT
+
+
+@pytest.mark.parametrize("detail", ["20 Stück", "Größe 39"])
+def test_size_and_count_stay_open_even_if_there_is_no_other_version(detail):
+    result = judge(HOOKS, colours(detail))
+    assert result.status is not MatchStatus.EXACT, result.evidence
+    assert result.ask_listing

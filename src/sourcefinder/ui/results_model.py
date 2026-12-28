@@ -15,7 +15,7 @@ from PySide6.QtCore import (
     Signal,
 )
 
-from sourcefinder.models import ResultQuery, ResultRow
+from sourcefinder.models import ResultQuery, ResultRow, ResultView
 from sourcefinder.ui.bridge import Bridge
 from sourcefinder.ui.text import status_label
 
@@ -65,7 +65,8 @@ class ResultsModel(QAbstractTableModel):
     ) -> Any:
         if orientation == Qt.Orientation.Horizontal:
             if role == Qt.ItemDataRole.DisplayRole:
-                return HEADERS[section]
+                failed = self._query.view is ResultView.ERROR
+                return "Reason" if failed and section == AMAZON_TITLE else HEADERS[section]
             if role == Qt.ItemDataRole.TextAlignmentRole:
                 side = (
                     Qt.AlignmentFlag.AlignRight
@@ -87,7 +88,7 @@ class ResultsModel(QAbstractTableModel):
         if column == EBAY_TITLE:
             return row.ebay_title
         if column == AMAZON_TITLE:
-            return row.amazon_title or ""
+            return row.amazon_title or row.error or ""
         if column == AMAZON_URL:
             return row.amazon_url or ""
         if role == Qt.ItemDataRole.ToolTipRole:
@@ -106,6 +107,14 @@ class ResultsModel(QAbstractTableModel):
         page = self._pages.get(row // PAGE)
         offset = row % PAGE
         return page[offset] if page is not None and offset < len(page) else None
+
+    def place_of(self, listing_id: str) -> int | None:
+        """The row of a product, if it is on one of the pages in memory."""
+        for page, rows in self._pages.items():
+            for offset, row in enumerate(rows):
+                if row.listing_id == listing_id:
+                    return page * PAGE + offset
+        return None
 
     def cached_rows(self) -> int:
         return sum(len(page) for page in self._pages.values())

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import time
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -102,9 +103,10 @@ def create_controller(database: Path, sites: Sites) -> Controller:
             )
         return shared[0]
 
+    config = AppConfig()
     return Controller(
         Store(database),
-        AppConfig(),
+        replace(config, search=replace(config.search, use_lens=False)),  # there is no Google here
         Components(
             lambda source, config: EbayShopProvider(config, pages(), sites.base),
             lambda source, config: [

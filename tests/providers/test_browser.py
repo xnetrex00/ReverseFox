@@ -21,6 +21,7 @@ from sourcefinder.interfaces import (
     InvalidResponse,
     ListingProvider,
     NotConfigured,
+    Offline,
     PageFailed,
     ProviderUnavailable,
     RateLimited,
@@ -109,6 +110,9 @@ class LocalBrowser(Browser):
 @pytest.fixture(autouse=True)
 def short_grace(monkeypatch):
     monkeypatch.setattr(browser_module, "_PASSES_BY_ITSELF", 0.5)
+    monkeypatch.setattr(browser_module, "_KNOCK_PAUSE", 0.05)
+    pauses = dict.fromkeys(browser_module._RELOAD_PAUSES, (0.05, 0.05))
+    monkeypatch.setattr(browser_module, "_RELOAD_PAUSES", pauses)
 
 
 @pytest.fixture
@@ -121,6 +125,12 @@ async def pages(tmp_path):
     )
     yield browser
     await browser.close()
+
+
+def browser_module_error():
+    from playwright.async_api import Error
+
+    return Error
 
 
 async def scan(provider, seller, resume=()):
@@ -306,9 +316,10 @@ async def test_lens_opens_what_google_hides(pages, monkeypatch):
 
         assert opened() == ["CAES2"]  # the second one costs another page, so only on request
         assert await google.more_by_image(picture) == []
-        assert opened() == ["CAES2", "CAES5"]
+        # It leads to no product. The page could have been incomplete, so it is loaded once more.
+        assert opened() == ["CAES2", "CAES5", "CAES5"]
         assert not google.unopened(picture) and await google.more_by_image(picture) == []
-        assert (len(opened()), google.usage().requests) == (2, 1)
+        assert (len(opened()), google.usage().requests) == (3, 1)
 
 
 async def test_results_that_arrive_in_steps_are_all_read(pages):
@@ -375,19 +386,136 @@ async def test_error_pages_are_not_a_block_until_they_pile_up(pages, monkeypatch
         slow = pages._site("eBay").pace.seconds
         assert (await load("/2")).status == 200
         # One page that never works says nothing about the site.
-        for _ in range(8):
+        for _ in range(6):
             with pytest.raises(PageFailed):
                 await load("/broken")
         assert (await load("/2")).status == 200
         assert pages._site("eBay").pace.seconds >= slow
 
-        down |= {f"/{n}" for n in range(10, 14)}
-        for n in range(10, 13):
+        down |= {f"/{n}" for n in range(10, 13)}
+        for n in range(10, 12):
             with pytest.raises(PageFailed):
                 await load(f"/{n}")
         with pytest.raises(Blocked, match="only error pages") as blocked:
-            await load("/13")
+            await load("/12")
         assert not blocked.value.asks
+
+
+@pytest.mark.parametrize("trouble", ["error", "hangs", "empty"])
+async def test_a_page_in_trouble_is_loaded_again(pages, monkeypatch, trouble):
+    monkeypatch.setattr(browser_module, "_HANG_TIMEOUT", 0.6)
+    monkeypatch.setitem(browser_module._READY_TIMEOUT, "eBay", 0.3)
+
+    async def answer(path, _):
+        if path == "/good" or len(site.requests) > 2:
+            return "<h1>Gut</h1>"
+        if trouble == "hangs":
+            await asyncio.sleep(1.5)
+        return (503, "Service Unavailable") if trouble == "error" else "<p>Moment</p>"
+
+    async with Site(answer) as site:
+        await pages.load("eBay", site.base + "/good", "h1")
+        at = pages._site("eBay")
+        pace = at.pace.seconds
+        assert "Gut" in (await pages.load("eBay", site.base + "/x", "h1")).html
+        assert [path for path, *_ in site.requests] == ["/good", "/x", "/x"]
+        assert (at.rescued, at.errors, at.pace.seconds) == (1, 0, pace)
+
+
+async def test_pages_that_are_different_are_not_loaded_twice_for_ever(pages, monkeypatch):
+    monkeypatch.setitem(browser_module._READY_TIMEOUT, "eBay", 0.1)
+    async with Site(lambda *_: "<p>Neues Layout</p>") as site:
+        for n in range(6):
+            assert "Layout" in (await pages.load("eBay", f"{site.base}/{n}", "h1")).html
+        assert len(site.requests) == 6 + browser_module._MAX_VAIN
+
+
+#: What eBay may send: nothing to read, and a script that asks for the page again.
+DOOR = """<h1></h1><script>document.cookie = "seen=1"; {}</script>"""
+
+
+@pytest.mark.parametrize(
+    ("script", "loads"), [("setTimeout(() => location.reload(), 50)", 2), ("", 2)]
+)
+async def test_a_closed_door_gets_time_and_one_more_try(pages, script, loads):
+    async with Site(
+        lambda *_: (len(site.requests) > 1 and "<h1>Gut</h1>") or (403, DOOR.format(script))
+    ) as site:
+        page = await pages.load("eBay", site.base + "/itm/1", "h1")
+        assert (page.status, "Gut" in page.html, len(site.requests)) == (200, True, loads)
+
+
+async def test_a_door_that_stays_closed_is_left_to_the_user(pages, tmp_path):
+    pages._notes = tmp_path / "logs"
+    opened = [False]
+
+    def answer(path, _):
+        door = "<h1></h1><p>Reference 84.12.7.1 2a02:810a:8c0:1f4:9d1:22ff:fe33:4455</p>"
+        return "<h1>Gut</h1>" if opened[0] else (403, door)
+
+    async with Site(answer) as site:
+        with pytest.raises(Blocked, match=r"^eBay does not let the app in.*\(F5\)") as blocked:
+            await pages.load("eBay", site.base + "/itm/1", "h1")
+        assert len(site.requests) == 2 and blocked.value.asks
+        assert not await blocked.value.answered()
+        kept = [f.read_text("utf-8") for f in sorted((tmp_path / "logs").iterdir())]
+        assert len(kept) == 2 and all("HTTP 403" in text and "Reference" in text for text in kept)
+        assert not any("84.12" in text or "2a02" in text for text in kept)
+        opened[0] = True
+        await pages._sites["eBay"].question.tab.reload()  # what the user does
+        assert await blocked.value.answered()
+        assert (await pages.load("eBay", site.base + "/itm/2", "h1")).status == 200
+
+
+async def test_a_clear_refusal_is_not_asked_again(pages):
+    async with Site(lambda *_: (403, "<h1>Access Denied</h1>")) as site:
+        with pytest.raises(RateLimited):
+            await pages.load("eBay", site.base + "/itm/1", "h1")
+        assert len(site.requests) == 1
+
+
+async def test_the_same_block_does_not_slow_the_pace_down_twice(pages):
+    async with Site(lambda *_: (403, "<h1></h1>")) as site:
+        paces = []
+        for n in range(3):
+            with pytest.raises(Blocked):
+                await pages.load("Amazon", f"{site.base}/{n}", "h1")
+            paces.append(pages._site("Amazon").pace.limit)
+        assert paces[0] == paces[1] == paces[2]
+
+
+@pytest.mark.parametrize("trouble", ["crash", "hang"])
+async def test_a_tab_that_is_lost_is_replaced(pages, monkeypatch, trouble):
+    """A crashed tab never loads a page again, and one that is busy for ever answers nothing."""
+    monkeypatch.setattr(browser_module, "_VISIT_TIMEOUT", 1.5)
+    monkeypatch.setattr(browser_module, "_PULSE_TIMEOUT", 0.5)
+    busy = "<h1>x</h1><script>setTimeout(() => { while (true) {} }, 0)</script>"
+    async with Site(lambda path, _: busy if path == "/busy" else "<h1>Gut</h1>") as site:
+        await pages.load("eBay", site.base + "/1", "h1")
+        lost = pages._site("eBay").idle[0]
+        if trouble == "crash":
+            with pytest.raises(browser_module_error()):
+                await lost.goto("chrome://crash", timeout=2000)
+        with pytest.raises(ProviderUnavailable):
+            await pages.load("eBay", site.base + "/busy", "h1")
+        for n in range(3):
+            assert (await pages.load("eBay", f"{site.base}/{n}", "h1")).status == 200
+        assert lost not in pages._site("eBay").idle
+
+
+async def test_a_tab_without_a_connection_of_its_own_is_replaced(pages):
+    async with Site(lambda *_: "<h1>Gut</h1>") as site:
+        await pages.load("eBay", site.base + "/1", "h1")
+        (lost,) = pages._site("eBay").idle
+        network = await lost.context.new_cdp_session(lost)
+        await network.send("Network.enable")
+        lines = {"latency": 0, "downloadThroughput": -1, "uploadThroughput": -1}
+        await network.send("Network.emulateNetworkConditions", {"offline": True, **lines})
+        for n in range(browser_module._FAILURES_PER_TAB):
+            with pytest.raises(Offline):
+                await pages.load("eBay", f"{site.base}/{n}", "h1")
+        assert (await pages.load("eBay", site.base + "/2", "h1")).status == 200
+        assert lost not in pages._site("eBay").idle
 
 
 async def test_pages_that_fail_together_count_once(pages):
@@ -427,6 +555,9 @@ async def test_a_waiting_call_does_not_replace_the_question(pages, monkeypatch):
     [
         (200, "https://www.google.com/sorry/index?q=x", "", "", Answer.QUESTION),
         (200, "https://www.ebay.de/splashui/captcha", "", "", Answer.QUESTION),
+        (200, "https://www.ebay.de/splashui/challenge?ap=1", "", "", Answer.DOOR),
+        (200, "https://www.ebay.de/itm/1", "Pardon Our Interruption...", "", Answer.DOOR),
+        (403, "https://www.ebay.de/sch/i.html", "", "", Answer.DOOR),
         (200, "https://www.amazon.de/", "Klicke hier\nWeiter shoppen", "", Answer.QUESTION),
         (503, "https://www.amazon.de/s", "Bitte das Captcha eingeben", "", Answer.QUESTION),
         (429, "https://www.amazon.de/s", "", "", Answer.REFUSAL),

@@ -68,6 +68,10 @@ class PageFailed(ProviderUnavailable):
     """
 
 
+class Offline(ProviderUnavailable):
+    """This computer has no connection. Trying again costs the site nothing."""
+
+
 class Blocked(ProviderError):
     """The site shows a CAPTCHA or refuses access. Never worked around.
 

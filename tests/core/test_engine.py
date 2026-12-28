@@ -367,13 +367,13 @@ def test_one_blocked_site_does_not_stop_the_other(make_rig: MakeRig, store: Stor
     amazon = FakeAmazon(known=60)
     rig = make_rig(shop=FakeStore(listings[::-1]), amazon=amazon, more=[lens])
     (scan_id,) = rig.controller.start(["shop"])
-    waiting = rig.wait(lambda p: p.state is ScanState.WAITING and p.unsearched == 40)
-    assert (waiting.matches, waiting.scanned) == (60, 60)
+    waiting = rig.wait(lambda p: p.state is ScanState.WAITING and p.second_look == 40)
+    assert (waiting.matches, waiting.scanned, waiting.unsearched) == (60, 100, 0)
     assert len(lens.calls) <= lens.concurrency
     lens.hook = None
     rig.controller.resume([scan_id])
     end = rig.finish()
-    assert (end.matches, end.scanned, end.unsearched) == (100, 100, 0)
+    assert (end.matches, end.scanned, end.second_look) == (100, 100, 0)
     assert len(amazon.calls) == 100  # the first answers were remembered
 
 
@@ -421,7 +421,6 @@ def test_hanging_request_is_given_up(make_rig: MakeRig, monkeypatch: pytest.Monk
         (QuotaExceeded("Used up", datetime.now(UTC) + timedelta(days=9)), Issue.QUOTA),
         (RateLimited(3 * 86400), Issue.RATE_LIMITED),
         (AuthError("Key refused"), Issue.AUTH),
-        (NotConfigured("No key"), Issue.NOT_CONFIGURED),
     ],
 )
 def test_quota_leaves_the_rest_open_and_retry_continues(
@@ -653,3 +652,36 @@ def test_a_failing_subscriber_does_not_hurt_the_scan(make_rig: MakeRig) -> None:
     assert end.matches == 20
     unsubscribe()
     unsubscribe()
+
+
+def test_a_browser_that_is_lost_comes_back_by_itself(
+    make_rig: MakeRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("sourcefinder.engine.gate._RESTART_PAUSE", 0.05)
+    amazon = FakeAmazon()
+    amazon.hook = lambda _: NotConfigured("No browser") if 10 < len(amazon.calls) < 16 else None
+    _, end = make_rig(50, amazon).scan()
+    assert (end.scanned, end.matches, end.unsearched) == (50, 50, 0)
+
+
+def test_the_question_of_every_site_is_shown(make_rig: MakeRig) -> None:
+    """One site's trouble must not hide that another one waits for the user."""
+    listings = [make_listing(i, image_urls=(str(i),)) for i in range(4)]
+    lens = FakeAmazon(
+        capabilities=(CAP_IMAGE,), hook=lambda what: Blocked("Google", "Google asks.")
+    )
+    lens.name = "lens"
+    shop = FakeStore(
+        listings,
+        hook=lambda what: (
+            Blocked("eBay", "eBay refuses.", asks=False) if what.startswith("enrich") else None
+        ),
+    )
+    rig = make_rig(shop=shop, amazon=FakeAmazon(known=0), more=[lens])
+    (scan_id,) = rig.controller.start(["shop"])
+    waiting = rig.wait(lambda p: p.state is ScanState.WAITING and "eBay" in p.message)
+    assert waiting.issue is Issue.BLOCKED  # Google's, because the user can answer it
+    assert waiting.message == "Google asks. eBay refuses."
+    assert (waiting.scanned, waiting.second_look) == (4, 4)
+    rig.controller.stop()
+    assert rig.finish(ScanState.STOPPED).scan_id == scan_id

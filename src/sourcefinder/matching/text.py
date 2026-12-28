@@ -80,6 +80,8 @@ _UNIT_TABLES: dict[str, dict[str, float]] = {
         "kilo": 1000,
         "kilogramm": 1000,
         "lb": 453.6,
+        "pound": 453.6,
+        "pounds": 453.6,
         "lbs": 453.6,
         "oz": 28.35,
     },
@@ -130,10 +132,12 @@ for _kind, _table in _UNIT_TABLES.items():
 UNIT_WORDS = frozenset(_UNITS)
 _NUM = r"\d+(?:[.,]\d+)*"
 _UNIT_ALT = "|".join(sorted(map(re.escape, _UNITS), key=len, reverse=True))
-_MEASURE = re.compile(rf"(?<![\w.,])({_NUM})\s?-?({_UNIT_ALT})(?![a-z0-9²³])(?![-/]\d)(?!/[a-z])")
+_MEASURE = re.compile(
+    rf"(?<!\w)(?<!\d[.,])({_NUM})\s?-?({_UNIT_ALT})(?![a-z0-9²³])(?![-/]\d)(?!/[a-z])"
+)
 _LENGTH_UNIT = r"(mm|cm|dm|m|zoll|inch|\")"
 _DIMS = re.compile(
-    rf"(?<![\w.,/-])({_NUM})\s?{_LENGTH_UNIT}?\s?x\s?({_NUM})\s?{_LENGTH_UNIT}?"
+    rf"(?<![\w/-])(?<!\d[.,])({_NUM})\s?{_LENGTH_UNIT}?\s?x\s?({_NUM})\s?{_LENGTH_UNIT}?"
     rf"(?:\s?x\s?({_NUM})\s?{_LENGTH_UNIT}?)?(?![a-z0-9]|[.,]\d)"
 )
 
@@ -142,30 +146,33 @@ _PIECES = (
     "stueck|stuecke|stk|pcs|pc|pieces|piece|einheiten|units|count|ct|kapseln|capsules|tabletten|tablets|tabs|pads|"
     "blatt|boegen|sheets|rollen|rolls|beutel|dosen|flaschen|bottles|patronen|karten|cards|riegel|teebeutel|"
     "batterien|windeln|tuecher|wipes|klingen|blades|kissen|glaeser|tassen|teller|stifte|aufkleber|sticker|"
-    "schrauben|duebel|haken|filter|masken|kerzen|birnen|gluehbirnen|lampen|st"
+    "schrauben|duebel|haken|filter|masken|kerzen|birnen|gluehbirnen|lampen|st|"
+    "waschgaenge|waschladungen|wl|spuelgaenge"
 )
 _PACKS = "pack|packs|packung|packungen|pk|set|sets|sparpack|vorteilspack|vorratspack|multipack|box|karton|pack\\."
 _NOT_UNIT = rf"(?!\s?(?:{_UNIT_ALT})(?![a-z]))(?!\s?x\s?\d)(?![\d.,]*\d)"
 _Q_PACK_ER = re.compile(
-    rf"(?<![\w.,])(\d{{1,4}})\s?-?er(?:[\s-]*({_PACKS}))?(?![a-z0-9])(?!\s?jahre)"
+    rf"(?<!\w)(?<!\d[.,])(\d{{1,4}})\s?-?er(?:[\s-]*({_PACKS}))?(?![a-z0-9])(?!\s?jahre)"
 )
-_Q_PACK_N = re.compile(rf"(?<![\w.,])(\d{{1,4}})\s?-?(?:{_PACKS})(?![a-z0-9])")
+_Q_PACK_N = re.compile(rf"(?<!\w)(?<!\d[.,])(\d{{1,4}})\s?-?(?:{_PACKS})(?![a-z0-9])")
 _Q_PACK_OF = re.compile(
     rf"(?<![a-z0-9])(?:{_PACKS})\s?(?:of|mit|von|a|zu|=|:)\s?(\d{{1,5}}){_NOT_UNIT}(?![a-z])"
 )
 _Q_PIECES = re.compile(
-    rf"(?<![\w.,])(\d{{1,3}}(?:[.,]\d{{3}})|\d{{1,5}})\s?-?(?:{_PIECES})(?![a-z0-9])"
+    rf"(?<!\w)(?<!\d[.,])(\d{{1,3}}(?:[.,]\d{{3}})|\d{{1,5}})\s?-?(?:{_PIECES})(?![a-z0-9])"
 )
 _Q_PARTS = re.compile(
-    r"(?<![\w.,])(\d{1,4})\s?-?(?:teilig(?:e[srnm]?)?|tlg|tlg\.|teilen?|parts)(?![a-z0-9])"
+    r"(?<!\w)(?<!\d[.,])(\d{1,4})\s?-?(?:teilig(?:e[srnm]?)?|tlg|tlg\.|teilen?|parts)(?![a-z0-9])"
 )
 #: "2x 2,0 Ah": how many batteries come with a tool. Says nothing about the number of tools.
-_Q_BATTERIES = re.compile(rf"(?<![\w.,])(\d{{1,2}})\s?x\s?(?={_NUM}\s?-?m?ah(?![a-z]))")
+_Q_BATTERIES = re.compile(rf"(?<!\w)(?<!\d[.,])(\d{{1,2}})\s?x\s?(?={_NUM}\s?-?m?ah(?![a-z]))")
 #: "5 Modi", "8-Port", "1200-fach": a property of the product, neither a pack nor a version.
 _FEATURE = re.compile(
-    rf"(?<![\w.,])(\d{{1,5}})\s?-?(?!(?:ein|mehr|viel)fach|(?:trans|sup|ex|im)port)(?:[a-z]{{2,}}-?)??({'|'.join(sorted(vocab.FEATURES, key=len, reverse=True))})(?![a-z0-9])"
+    rf"(?<!\w)(?<!\d[.,])(\d{{1,5}})\s?-?(?!(?:ein|mehr|viel)fach|(?:trans|sup|ex|im)port|(?:wasch|spuel)gaeng)(?:[a-z]{{2,}}-?)??({'|'.join(sorted(vocab.FEATURES, key=len, reverse=True))})(?![a-z0-9])"
 )
-_Q_PAIRS = re.compile(r"(?<![\w.,])(\d{1,3})\s?-?(?:paar|pairs|pair)(?![a-z0-9])")
+_Q_PAIRS = re.compile(
+    r"(?<!\w)(?<!\d[.,])(?<!fuer )(?<!bis zu )(?<!for )(\d{1,3})\s?-?(?:paar|pairs|pair)(?![a-z0-9])"
+)
 _Q_LABEL = re.compile(
     rf"(?<![a-z0-9])(?:ve|vpe|anzahl|stueckzahl|inhalt|menge)\s?[:=]?\s?(\d{{1,5}}){_NOT_UNIT}(?![a-z])"
 )
@@ -173,7 +180,7 @@ _NOT_COUNTED = (
     r"(?![sl](?![a-z])|usb|hdmi|lan|sata|ddr|typ|type|displayport|dp\b|vga|dvi|aux|pcie|m\.2|zoom|optisch|optical|digital|"
     r"vergroesserung|magnification|speed|geschwindigkeit|port|ports|anschluss|anschluesse)"
 )
-_Q_TIMES = re.compile(rf"(?<![\w.,])(\d{{1,3}})(?:x\s?|\sx\s){_NOT_COUNTED}(?=[a-z(])")
+_Q_TIMES = re.compile(rf"(?<!\w)(?<!\d[.,])(\d{{1,3}})(?:x\s?|\sx\s){_NOT_COUNTED}(?=[a-z(])")
 _Q_TIMES_MEASURE = re.compile(
     rf"(?<![\w.,x])(?:(\d{{1,3}})x\s(?=\d)|(\d{{1,3}})\s?x\s?(?={_NUM}\s?(?:ml|cl|l|liter|g|gr|gramm|kg|mg|mah|gb|tb|"
     rf"{_PIECES})(?![a-z0-9])))"
@@ -201,11 +208,46 @@ _WORD_COUNT = {
 _LETTER_SIZE = r"(?:[2-6]\s?xl|x{0,4}s|x{1,4}l|m|l)"
 _SIZE_LABEL = re.compile(
     rf"(?<![a-z0-9])(?:gr|groesse|size|konfektionsgroesse|schuhgroesse)[\s.:]+(?:eu\s?)?"
-    rf"({_LETTER_SIZE}(?:\s?[/-]\s?{_LETTER_SIZE})?|\d{{2,3}}(?:[.,]5)?(?:\s?[/-]\s?\d{{2,3}})?)(?![a-z0-9]|[.,]\d)"
+    rf"({_LETTER_SIZE}(?:\s?[/-]\s?{_LETTER_SIZE})?|\d{{2,3}}(?:[.,]5)?(?:\s?[/-]\s?\d{{2,3}})?"
+    rf"|\d(?:[.,]5)?(?!\s?(?:[x/-]|{_UNIT_ALT}|jahre?|years?|monate?|months?|teil|personen|stueck)(?![a-z])))"
+    rf"(?![a-z0-9]|[.,]\d)"
 )
 _SIZE_BARE = re.compile(r"(?<![a-z0-9-])([2-6]xl|x{1,4}s|x{1,4}l)(?![a-z0-9-])")
 _SIZE_ENCLOSED = re.compile(rf"[(\[,|/]\s?({_LETTER_SIZE})\s?(?=[)\],|/]|$)")
 _SIZE_EU = re.compile(r"(?<![a-z0-9])(?:eu\s?(\d{2}(?:[.,]5)?)|(\d{2}(?:[.,]5)?)\s?eu)(?![a-z0-9])")
+#: "8.5 B(M) US", "10 M US", "6 WW Wide US", "9 UK": not metres.
+_SIZE_US = re.compile(
+    r"(?<!\w)(?<!\d[.,])(\d{1,2}(?:[.,]5)?)\s(?:(?:[a-e](?:\([mw]\))?|[mnw]|w{2,4}|xw|wide|calf|narrow|medium|weit|regular)\)?\s)*"
+    r"(us|uk)(?![a-z])"
+)
+#: "Für 20 Paar Schuhe", "für 4 Personen": not a model that it is made for.
+_FOR_HOW_MANY = re.compile(
+    r"(?<![\w.,])\d{1,3}(?: ?- ?\d{1,3})? (?:paar|pairs?|personen?|people|persons|jahren?|years|monate"
+    r"|kinder|hunde|katzen|schuhe|flaschen|bottles|fahrraeder|bikes|tassen|teller|karten|cards|buecher"
+    r"|cds|dvds|bilder|fotos|kleider|jacken|zimmer|raeume|tage|stunden|spieler|players)(?![a-z])"
+)
+#: "M4x20" and "M4 x 20 mm"
+_SCREW = re.compile(r"(?<![a-z0-9])m(\d{1,2}) ?x ?(\d{1,3})(?![\d.,]*\d)")
+#: "3-6 Monate" is a size of clothes and dummies. "3-6 Jahre" only says who a toy is for.
+_MONTHS = re.compile(
+    r"(?<![\w.,])(\d{1,2}) ?(?:-|bis) ?(\d{1,2}) ?(?:monaten?|months?|mon\.?)(?![a-z])"
+)
+_BRA = re.compile(r"(?<![a-z])(?:[a-z]*bhs?|bras?|bustier|buestenhalter|bikini|bikinis)(?![a-z])")
+_CUP = re.compile(r"(?<![\w.,])([6-9][05]|1[0-2][05]) ?([a-hj]{1,2})(?!\w)")
+_RESOLUTION = re.compile(r"(?<![\w.,/-])([24568]k)(?![\w-])")
+#: "80x80 Kissen", "10x15 Karten": how large they are, not how many.
+_SIZE_OF_GOODS = re.compile(
+    r"(?<![\w.,x])(?<!x )(\d{2,3} ?x ?\d{2,3}) (?=(?:kissen|tuecher|karten|aufkleber|sticker)(?![a-z]))"
+)
+#: Sheets that fit two mattresses: "140-160 x 200" is "140x200 - 160x200".
+_TWO_WIDTHS = re.compile(r"(?<![\w.,x/-])(\d{2,3}) ?[-/] ?(\d{2,3}) ?x ?(\d{3})(?![\w.,]*\d| ?x)")
+_NEGATED = re.compile(r"(?<![a-z])(?:nicht|ohne|without|not|non|kein|keine|keinen)[ -]([a-z]{4,})")
+_FROM_TO = re.compile(r"(?<![\w-])([a-z][\w.-]+) (?:auf|to) ([a-z][\w.-]+)")
+_TYPE = re.compile(r"(?<![a-z])typ(?:e|en)?[ -]([a-z]\d?|\d{1,2}[a-z]?)(?![a-z0-9])")
+#: "Ring, 8, weiß": a number by itself between two commas.
+_SIZE_ALONE = re.compile(
+    r"(?<=[,;|])(?<!\d,)\s*((?![123]\b)\d{1,2}(?:[.,]5)?)\s*(?=[;|]|$|,(?!\d))"
+)
 _SIZE_JEANS = re.compile(r"(?<![a-z0-9])w\s?(\d{2})\s?/?\s?l\s?(\d{2})(?![a-z0-9])")
 _SIZE_CAPITAL = re.compile(
     r"(?:(?<=\s)|(?<=[(\[,|]))(?<!Typ )(?<!Model )[SML](?![\w&+'-]|\.\w)"
@@ -316,8 +358,15 @@ class Facts:
     materials: frozenset[str] = frozenset()
     flavors: frozenset[str] = frozenset()
     axes: dict[str, frozenset[str]] = field(default_factory=dict)
+    #: "Nicht dimmbar", "ohne Deckel": what the product is said not to be or have.
+    negated: frozenset[str] = frozenset()
+    #: "HDMI auf DisplayPort": an adapter works in one direction.
+    ways: frozenset[tuple[str, str]] = frozenset()
+    #: "Typ C", "Type 2"
+    types: frozenset[str] = frozenset()
     editions: frozenset[str] = frozenset()
     goods: tuple[str, ...] = ()  # words up to "mit" or a comma: what is sold, without its scope
+    wording: tuple[str, ...] = ()  # what the title says, in its order, without counts and measures
     describing: frozenset[str] = frozenset()  # editions that may be plain words, as in "Mini Mixer"
     only_parts: bool = False  # ``counts`` tells how many parts a set has, not how many are sold
     batteries: frozenset[int] = frozenset()
@@ -435,7 +484,8 @@ def _split_target(text: str) -> tuple[str, str]:
 @lru_cache(maxsize=50_000)
 def parse(text: str) -> Facts:
     folded = fold(text)
-    mask = _Masker(folded)
+    both = _TWO_WIDTHS.sub(r"\1x\3, \2x\3", folded)
+    mask = _Masker(_SIZE_OF_GOODS.sub(r"\1, ", both))
 
     codes: dict[str, set[str]] = {}
     for name, pattern in _CODE_CLASSES:
@@ -444,7 +494,8 @@ def parse(text: str) -> Facts:
             codes.setdefault(name, set()).add(_CODE_ALIASES.get(value, value))
 
     sizes = {f"w{m.group(1)}l{m.group(2)}" for m in mask.take(_SIZE_JEANS)}
-    for pattern in (_SIZE_LABEL, _SIZE_EU):
+    sizes |= {f"{m.group(2)} {parse_number(m.group(1)):g}" for m in mask.take(_SIZE_US)}
+    for pattern in (_SIZE_LABEL, _SIZE_EU, _SIZE_ALONE):
         for match in mask.take(pattern):
             sizes.update(normalize_size(next(g for g in match.groups() if g)))
 
@@ -496,9 +547,14 @@ def parse(text: str) -> Facts:
         if not _AMOUNT_BEFORE.search(text[: match.start()]):  # "5 L" is a volume
             sizes.add(match.group().lower())
 
+    sizes.update(f"m{m[1]}x{m[2]}" for m in _SCREW.finditer(folded))
+    sizes.update(f"{m[1]}-{m[2]} months" for m in _MONTHS.finditer(folded))
+    if _BRA.search(folded):
+        sizes.update(f"{m[1]}{m[2]}" for m in _CUP.finditer(folded))
+
     main, target = _split_target(mask.text)
     models, numbers = _numbers_and_models(main)
-    target_models, target_numbers = _numbers_and_models(target)
+    target_models, target_numbers = _numbers_and_models(_FOR_HOW_MANY.sub(" ", target))
 
     plain = _WORD.findall(folded)
     words = set(plain)
@@ -508,7 +564,9 @@ def parse(text: str) -> Facts:
     editions = {
         w
         for i, w in enumerate(main_words)
-        if (w in vocab.EDITIONS or (w in vocab.EDITIONS_OF_A_MODEL and _ends_a_model(main_words, i)))
+        if (
+            w in vocab.EDITIONS or (w in vocab.EDITIONS_OF_A_MODEL and _ends_a_model(main_words, i))
+        )
         and not (
             w == "pro"
             and i + 1 < len(main_words)
@@ -526,15 +584,28 @@ def parse(text: str) -> Facts:
     for axis, table in vocab.AXES.items():
         if values := frozenset(table[w] for w in words | pairs_of_words if w in table):
             axes[axis] = values
+    if resolutions := frozenset(_RESOLUTION.findall(folded)):
+        axes["resolution"] = resolutions
     colors = frozenset(vocab.COLORS[w] for w in words if w in vocab.COLORS)
     if "schwarzweiss" in words or "blackwhite" in words:
         colors |= {"black", "white"}
 
+    negated = frozenset(
+        canonical_token(w) for w in _NEGATED.findall(folded) if w not in vocab.STOPWORDS
+    )
+    ways = frozenset((m[1], m[2]) for m in _FROM_TO.finditer(folded))
+    types = frozenset(t.upper() for t in _TYPE.findall(folded))
     head = _WORD.findall(_split_target(folded)[0])
+    wording = tuple(
+        canonical_token(w)
+        for w in content_tokens(mask.text)
+        if w not in vocab.GENERIC and (len(w) > 1 or w.isdigit())
+    )
 
     return Facts(
         folded=folded,
         tokens=tokenize(folded),
+        wording=wording,
         measures={k: frozenset(v) for k, v in measures.items()},
         dims=tuple(dims),
         counts=counts,
@@ -551,6 +622,9 @@ def parse(text: str) -> Facts:
         materials=frozenset(vocab.MATERIALS[w] for w in words if w in vocab.MATERIALS),
         flavors=frozenset(vocab.FLAVORS[w] for w in words if w in vocab.FLAVORS),
         axes=axes,
+        negated=negated,
+        types=types,
+        ways=ways,
         editions=frozenset(editions),
         goods=_goods(folded),
         describing=frozenset(describing),

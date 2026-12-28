@@ -13,13 +13,26 @@ from dataclasses import replace
 from typing import Any
 
 from ..identifiers import normalize_asin
-from ..models import VERSIONS, Candidate
+from ..models import ONE_VERSION, VERSIONS, Candidate
 from .text import squeeze
 
 log = logging.getLogger(__name__)
 
 #: A few products have thousands. They would cost more time than they are worth.
 MAX_VERSIONS = 400
+
+#: Pictures of a product that are worth comparing. The later ones show details and size charts.
+MAX_PICTURES = 8
+
+#: The place for the choice of versions is on every page. It is empty if there is nothing to choose.
+_NO_CHOICE = re.compile(r"""<div\b[^>]*\bid=["']twister_feature_div["'][^>]*>\s*</div>""")
+_CHOICES = re.compile(
+    r"""dimensionValuesDisplayData|dimensionToAsinMap|variationDisplayLabels|asinVariationValues"""
+    r"""|id=["'](?:variation_|native_dropdown_selected|inline-twister-row|tp-inline-twister)"""
+    r"""|data-(?:defaultasin|dp-url)|twister-js-init"""
+)
+_VIDEO = re.compile(r"play-?(?:icon|button)|PKmb|PKdp", re.IGNORECASE)
+_SIZED = re.compile(r"\._[^/]+_(?=\.\w+$)")
 
 _WORD = re.compile(r"\d+(?:[.,]\d+)?|[^\W\d_]+")
 _COLOUR = re.compile(r"^(?:farbe|colou?r|farbname)$", re.IGNORECASE)
@@ -34,9 +47,13 @@ _SAME_LOOK = re.compile(
 
 def with_versions(html: str, product: Candidate) -> list[Candidate]:
     """The product with its own size and colour, and then its other versions."""
+    product = replace(product, image_urls=_gallery(html, product.image_urls))
     values = _after(html, "dimensionValuesDisplayData")
     labels = _labels(html)
     if not isinstance(values, dict) or not labels:
+        if _NO_CHOICE.search(html) and not _CHOICES.search(html):
+            single = {**product.attributes, VERSIONS: ONE_VERSION}
+            product = replace(product, attributes=single)
         return [product]
     versions = {
         asin: tuple(squeeze(str(v)) for v in stated)
@@ -75,10 +92,8 @@ def with_versions(html: str, product: Candidate) -> list[Candidate]:
                 title=_titled(base, named) if product.title else "",
                 attributes={**product.attributes, **named},
             )
-        if choices:
-            version = replace(
-                version, attributes={**version.attributes, VERSIONS: ", ".join(choices)}
-            )
+        choice = ", ".join(choices) or ONE_VERSION
+        version = replace(version, attributes={**version.attributes, VERSIONS: choice})
         found.append(
             replace(
                 version,
@@ -113,6 +128,21 @@ def _labels(html: str) -> list[str]:
     return []
 
 
+def _gallery(html: str, main: tuple[str, ...]) -> tuple[str, ...]:
+    """All pictures of the product, the main one first. The seller may have taken any of them."""
+    found = list(main)
+    if match := re.search(r"""["']colorImages["']\s*:\s*\{\s*["']initial["']\s*:\s*""", html):
+        try:
+            pictures, _ = json.JSONDecoder().raw_decode(html, match.end())
+        except ValueError:
+            pictures = []
+        for picture in pictures if isinstance(pictures, list) else ():
+            if isinstance(picture, dict):
+                found.append(str(picture.get("hiRes") or picture.get("large") or ""))
+    addresses = (_SIZED.sub("", url) for url in found if not _VIDEO.search(url))
+    return tuple(dict.fromkeys(u for u in addresses if u.startswith("https://")))[:MAX_PICTURES]
+
+
 def _pictures(html: str) -> dict[str, str]:
     """The main picture of each colour, where the page has them."""
     at = html.find('"colorImages"')
@@ -125,7 +155,7 @@ def _pictures(html: str) -> dict[str, str]:
         first = pictures[0] if isinstance(pictures, list) and pictures else None
         url = (first.get("hiRes") or first.get("large")) if isinstance(first, dict) else None
         if isinstance(url, str) and url.startswith("https://"):
-            found[squeeze(colour)] = re.sub(r"\._[^/]+_(?=\.\w+$)", "", url)
+            found[squeeze(colour)] = _SIZED.sub("", url)
     return found
 
 

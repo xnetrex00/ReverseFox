@@ -11,6 +11,7 @@ from sourcefinder.interfaces import SellerNotFound
 from sourcefinder.models import (
     Decision,
     ExportFormat,
+    Issue,
     MatchStatus,
     ResultRow,
     ScanProgress,
@@ -30,6 +31,7 @@ STATE_LABELS = {
     ScanState.FAILED: "Scan failed",
 }
 
+_SITES = ("eBay", "Amazon", "Google")
 _SELLER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-*!$]{0,63}")
 _EBAY_HOST = re.compile(r"(?:[a-z0-9-]+\.)*ebay\.(?:de|com|at|ch|co\.uk|fr|it|es|nl|be|pl|ie)")
 
@@ -87,6 +89,49 @@ def store_key(text: str) -> tuple[str, str] | None:
     except SellerNotFound:
         return None
     return kind, name.lower()
+
+
+def site_away(progress: ScanProgress) -> str:
+    """The website that asks a question or refuses access. Empty if none does."""
+    if progress.issue not in (Issue.BLOCKED, Issue.RATE_LIMITED):
+        return ""
+    return next((site for site in _SITES if progress.message.startswith(site)), "")
+
+
+def trouble(progress: ScanProgress) -> str:
+    """The same in a few words, for a line that has to be understood at a glance."""
+    site = site_away(progress)
+    if not site:
+        return ""
+    return (
+        f"{site} asks a question" if progress.issue is Issue.BLOCKED else f"{site} refuses access"
+    )
+
+
+def in_second_look(p: ScanProgress) -> bool:
+    """Whether every product has a result, and the scan only tries to improve some of them."""
+    return p.discovery_done and p.scanned >= p.discovered and p.second_look > 0
+
+
+def still_going(progress: ScanProgress) -> str:
+    """What the scan does while a website is out of reach."""
+    if in_second_look(progress):
+        products = plural(progress.second_look, "uncertain product")
+        return f"Every product has been searched. Only {products} may still get a better result."
+    if progress.state is not ScanState.RUNNING:
+        return "Nothing else is left to do until then."
+    site = site_away(progress)
+    if site in ("eBay", "Google") and progress.discovery_done:
+        return f"The search on Amazon goes on meanwhile. Only uncertain products need {site}."
+    if site == "eBay":
+        return "Products that are already read are still searched meanwhile."
+    if site == "Amazon":
+        return (
+            "Uncertain products are looked up on eBay and Google meanwhile."
+            if progress.discovery_done
+            else "The rest of the store is still read meanwhile."
+        )
+    return "Everything else continues meanwhile."
 
 
 def eta(progress: ScanProgress | None, *, more_queued: bool = False) -> str:

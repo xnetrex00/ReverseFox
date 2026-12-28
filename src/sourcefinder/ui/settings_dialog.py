@@ -1,15 +1,20 @@
-"""Settings: how strictly and how fast SourceFinder works. Nothing here is required."""
+"""Settings: how strictly and how fast SourceFinder works. Nothing here is required.
+
+What most people leave alone is behind "Show Advanced Settings".
+"""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QDialog,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
@@ -32,10 +37,12 @@ from sourcefinder.ui.widgets import (
 )
 
 
+def csv_folder(config: AppConfig) -> Path:
+    return Path(config.queue.folder) if config.queue.folder else default_csv_folder()
+
+
 class NumberField(QSpinBox):
-    def __init__(
-        self, value: int, low: int, high: int, name: str, *, zero: str = "", suffix: str = ""
-    ) -> None:
+    def __init__(self, low: int, high: int, name: str, *, zero: str = "", suffix: str = "") -> None:
         super().__init__()
         self.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
         self.setRange(low, high)
@@ -44,9 +51,25 @@ class NumberField(QSpinBox):
             self.setSpecialValueText(zero)
         if suffix:
             self.setSuffix(suffix)
-        self.setValue(value)
         self.setFixedWidth(170)
         self.setAccessibleName(name)
+
+    def wheelEvent(self, event: Any) -> None:
+        event.ignore()
+
+
+class PauseField(QDoubleSpinBox):
+    """Seconds, in steps of a half."""
+
+    def __init__(self, low: float, site: str) -> None:
+        super().__init__()
+        self.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.setDecimals(1)
+        self.setSingleStep(0.5)
+        self.setRange(low, 300)
+        self.setSuffix(" s")
+        self.setFixedWidth(170)
+        self.setAccessibleName(f"Pause on {site}")
 
     def wheelEvent(self, event: Any) -> None:
         event.ignore()
@@ -55,11 +78,10 @@ class NumberField(QSpinBox):
 class FolderField(QWidget):
     """Shows a folder and lets the user pick another one."""
 
-    def __init__(self, folder: Path, name: str) -> None:
+    def __init__(self, name: str) -> None:
         super().__init__()
-        self.field = QLineEdit(str(folder))
+        self.field = QLineEdit()
         self.field.setReadOnly(True)
-        self.field.setCursorPosition(0)
         self.field.setAccessibleName(name)
         self.setFocusProxy(self.field)
         layout = QHBoxLayout(self)
@@ -71,30 +93,28 @@ class FolderField(QWidget):
     def path(self) -> Path:
         return Path(self.field.text())
 
+    def set_path(self, folder: Path) -> None:
+        self.field.setText(str(folder))
+        self.field.setCursorPosition(0)
+
     def _choose(self) -> None:
         if chosen := QFileDialog.getExistingDirectory(
             self, "Folder for CSV Files", str(self.path())
         ):
-            self.field.setText(str(Path(chosen)))
-            self.field.setCursorPosition(0)
+            self.set_path(Path(chosen))
 
 
-def _page(*sections: QWidget) -> QScrollArea:
+def _stack(sections: Sequence[QWidget]) -> QWidget:
+    """Sections below each other, with a line in between."""
     content = QWidget()
     layout = QVBoxLayout(content)
-    layout.setContentsMargins(2, 20, 14, 12)
+    layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(20)
     for position, section in enumerate(sections):
         if position:
             layout.addWidget(hairline())
         layout.addWidget(section)
-    layout.addStretch(1)
-    area = QScrollArea()
-    area.setWidgetResizable(True)
-    area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-    area.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-    area.setWidget(content)
-    return area
+    return content
 
 
 def _section(title: str, note: str, *rows: tuple[str, QWidget] | QWidget) -> QWidget:
@@ -127,99 +147,135 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.setModal(True)
-        resize_on_screen(self, 600, 640)
+        resize_on_screen(self, 600, 700)
         self._config = config
-        page = _page(*self._sections())
+        self._create_fields()
+        self._fill(config)
 
+        self.advanced = _stack(self._advanced_sections())
+        self.advanced.setVisible(False)
+        self.toggle = button("", self._toggle_advanced, "link")
+        self._name_toggle()
+        content = QWidget()
+        page = QVBoxLayout(content)
+        page.setContentsMargins(2, 20, 14, 12)
+        page.setSpacing(20)
+        page.addWidget(_stack(self._sections()))
+        page.addWidget(hairline())
+        page.addWidget(self.toggle, 0, Qt.AlignmentFlag.AlignLeft)
+        page.addWidget(self.advanced)
+        page.addStretch(1)
+        self._area = QScrollArea()
+        self._area.setWidgetResizable(True)
+        self._area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._area.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._area.setWidget(content)
+
+        self._defaults = button("Restore Defaults", self.restore_defaults, "quiet")
         self._save = button("Save", self.save, "primary")
         self._cancel = button("Cancel", self.reject)
         foot = QHBoxLayout()
         foot.setContentsMargins(0, 12, 0, 0)
+        foot.setSpacing(8)
+        foot.addWidget(self._defaults)
         foot.addStretch(1)
         foot.addWidget(self._cancel)
         foot.addWidget(self._save)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 12, 24, 20)
         layout.setSpacing(0)
-        layout.addWidget(page, 1)
+        layout.addWidget(self._area, 1)
         layout.addWidget(hairline())
         layout.addLayout(foot)
+        self.browser.setFocus()
 
-    # pages
+    def _toggle_advanced(self) -> None:
+        self.advanced.setVisible(self.advanced.isHidden())
+        self._name_toggle()
+        if not self.advanced.isHidden():
+            bar = self._area.verticalScrollBar()
+            QTimer.singleShot(0, bar, lambda: bar.setValue(self.toggle.y() - 12))
 
-    def _sections(self) -> tuple[QWidget, ...]:
-        config = self._config
-        self.threshold = NumberField(
-            round(config.matching.exact_threshold),
-            80,
-            100,
-            "Confidence for an automatic match",
-            suffix="%",
-        )
+    def _name_toggle(self) -> None:
+        what = "Show" if self.advanced.isHidden() else "Hide"
+        self.toggle.setText(f"{what} Advanced Settings")
+
+    # fields
+
+    def _create_fields(self) -> None:
+        self.threshold = NumberField(80, 100, "Confidence for an automatic match", suffix="%")
         self.images = CheckBox("Compare product pictures")
-        self.images.setChecked(config.matching.image_matching_enabled)
         self.ocr = CheckBox("Read text in pictures (slower)")
-        self.ocr.setChecked(config.matching.ocr_enabled)
         self.device = ComboBox()
         for title, value in (("Automatic", "auto"), ("NVIDIA GPU", "cuda"), ("CPU only", "cpu")):
             self.device.addItem(title, value)
-        self.device.setCurrentIndex(max(self.device.findData(config.matching.device), 0))
         self.device.setAccessibleName("Picture analysis runs on")
         self.device.setFixedWidth(170)
-        self.batch = NumberField(config.matching.image_batch_size, 1, 512, "Pictures per batch")
+        self.batch = NumberField(1, 512, "Pictures per batch")
         self.item_pages = CheckBox("Open the eBay product page if title and picture are not enough")
-        self.item_pages.setChecked(config.search.read_item_pages)
         self.lens = CheckBox("Search by picture when number and title find nothing")
-        self.lens.setChecked(config.search.use_lens)
-        self.search_limit = NumberField(
-            config.search.searches_per_scan_limit,
-            0,
-            1_000_000,
-            "Searches per store",
-            zero="No limit",
-        )
+        self.search_limit = NumberField(0, 1_000_000, "Searches per store", zero="No limit")
         self.browser = ComboBox()
         self.browser.addItem("Automatic", "auto")
-        found, chosen = installed(), config.browser.program
+        found, chosen = installed(), self._config.browser.program
         for name, program in PROGRAMS.items():
             if name in found:
                 self.browser.addItem(program.title, name)
             elif name == chosen:
                 self.browser.addItem(f"{program.title} (not found)", name)
-        self.browser.setCurrentIndex(max(self.browser.findData(chosen), 0))
         self.browser.setAccessibleName("Browser")
         self.browser.setFixedWidth(230)
         self.pauses = {
-            site: NumberField(round(seconds), floor, 300, f"Pause on {site}", suffix=" s")
-            for site, seconds, floor in (
-                ("eBay", config.browser.ebay_pause, 1),
-                ("Amazon", config.browser.amazon_pause, 1),
-                ("Google", config.browser.google_pause, 5),
-            )
+            site: PauseField(floor, site)
+            for site, floor in (("eBay", 1), ("Amazon", 1), ("Google", 5))
         }
         self.retry_days = NumberField(
-            config.engine.reuse_no_match_days,
-            1,
-            365,
-            "Search again for products without a match after",
-            suffix=" days",
+            1, 365, "Search again for products without a match after", suffix=" days"
         )
         self.new_only = CheckBox("Export only links that were not exported before")
-        self.new_only.setChecked(config.export_new_only)
-        self.save_csv = CheckBox("Save the links as a CSV file")
-        self.save_csv.setChecked(config.queue.save_csv)
-        self.csv_folder = FolderField(
-            Path(config.queue.folder) if config.queue.folder else default_csv_folder(),
-            "Folder for automatically saved CSV files",
-        )
-        self.csv_folder.setEnabled(config.queue.save_csv)
+        self.save_csv = CheckBox("Save the links of every scan automatically")
+        self.csv_folder = FolderField("Folder for automatically saved CSV files")
         self.save_csv.toggled.connect(self.csv_folder.setEnabled)
         self.keep_awake = CheckBox("Keep the computer awake during a scan")
+        for widget in (self.ocr, self.device, self.batch):
+            self.images.toggled.connect(widget.setEnabled)
+
+    def _fill(self, config: AppConfig) -> None:
+        self.threshold.setValue(round(config.matching.exact_threshold))
+        self.images.setChecked(config.matching.image_matching_enabled)
+        self.ocr.setChecked(config.matching.ocr_enabled)
+        self.device.setCurrentIndex(max(self.device.findData(config.matching.device), 0))
+        self.batch.setValue(config.matching.image_batch_size)
+        self.item_pages.setChecked(config.search.read_item_pages)
+        self.lens.setChecked(config.search.use_lens)
+        self.search_limit.setValue(config.search.searches_per_scan_limit)
+        self.browser.setCurrentIndex(max(self.browser.findData(config.browser.program), 0))
+        self.pauses["eBay"].setValue(config.browser.ebay_pause)
+        self.pauses["Amazon"].setValue(config.browser.amazon_pause)
+        self.pauses["Google"].setValue(config.browser.google_pause)
+        self.retry_days.setValue(config.engine.reuse_no_match_days)
+        self.new_only.setChecked(config.export_new_only)
+        self.save_csv.setChecked(config.queue.save_csv)
+        self.csv_folder.set_path(csv_folder(config))
         self.keep_awake.setChecked(config.queue.keep_awake)
         for widget in (self.ocr, self.device, self.batch):
             widget.setEnabled(self.images.isChecked())
-            self.images.toggled.connect(widget.setEnabled)
+        self.csv_folder.setEnabled(self.save_csv.isChecked())
+
+    def restore_defaults(self) -> None:
+        """Put the recommended values into the fields. Nothing changes before Save."""
+        self._fill(AppConfig())
+
+    def _sections(self) -> tuple[QWidget, ...]:
         return (
+            _section(
+                "Scanning",
+                "Scans use a browser profile of their own. Automatic takes Microsoft Edge, or"
+                " Google Chrome if Edge is missing. A laptop has to be plugged in with its lid"
+                " open to stay awake.",
+                ("Scan with", self.browser),
+                self.keep_awake,
+            ),
             _section(
                 "Accuracy",
                 "Matches below this confidence go to Review Required and are not exported. A higher"
@@ -227,12 +283,22 @@ class SettingsDialog(QDialog):
                 ("Automatic match from", self.threshold),
             ),
             _section(
-                "Product pictures",
-                "",
-                self.images,
-                self.ocr,
-                ("Runs on", self.device),
-                ("Pictures per batch", self.batch),
+                "CSV files",
+                "Stores that are scanned one after another share one file. It is kept up to date"
+                " during the scan.",
+                self.save_csv,
+                ("Folder", self.csv_folder),
+                self.new_only,
+            ),
+        )
+
+    def _advanced_sections(self) -> tuple[QWidget, ...]:
+        return (
+            _section(
+                "Shortest pause between two pages",
+                "A scan starts slower, gets faster while a website answers, and slows down after a"
+                " block. Raise these if a website keeps stopping the scan.",
+                *((site, field) for site, field in self.pauses.items()),
             ),
             _section(
                 "Search",
@@ -243,31 +309,18 @@ class SettingsDialog(QDialog):
                 ("Searches per store", self.search_limit),
             ),
             _section(
-                "Browser",
-                "Opens the pages of a scan, from the next scan on. It uses a profile of its own."
-                " Automatic takes Microsoft Edge, or Google Chrome if Edge is missing.",
-                ("Scan with", self.browser),
-            ),
-            _section(
-                "Shortest pause between two pages",
-                "A scan starts slower, gets faster while a website answers, and slows down after a"
-                " block. Raise these if a website keeps stopping the scan.",
-                *((site, field) for site, field in self.pauses.items()),
+                "Product pictures",
+                "",
+                self.images,
+                self.ocr,
+                ("Runs on", self.device),
+                ("Pictures per batch", self.batch),
             ),
             _section(
                 "Scanning a store again",
                 "Only new and changed products are searched. The results of the others are taken"
                 " over from the last scan.",
                 ("Retry not found after", self.retry_days),
-                self.new_only,
-            ),
-            _section(
-                "Unattended scans",
-                "All stores of a queue go into one file, which is kept up to date while they run."
-                " A laptop has to be plugged in with its lid open to stay awake.",
-                self.save_csv,
-                ("Folder", self.csv_folder),
-                self.keep_awake,
             ),
         )
 
@@ -291,9 +344,9 @@ class SettingsDialog(QDialog):
             ),
             browser=replace(
                 config.browser,
-                ebay_pause=float(self.pauses["eBay"].value()),
-                amazon_pause=float(self.pauses["Amazon"].value()),
-                google_pause=float(self.pauses["Google"].value()),
+                ebay_pause=self.pauses["eBay"].value(),
+                amazon_pause=self.pauses["Amazon"].value(),
+                google_pause=self.pauses["Google"].value(),
                 program=self.browser.currentData(),
             ),
             engine=replace(config.engine, reuse_no_match_days=self.retry_days.value()),

@@ -41,7 +41,8 @@ class BrowserConfig:
     """
 
     ebay_pause: float = 3.0
-    amazon_pause: float = 3.0
+    #: With 1 s, Amazon answered all 8,024 searches of one scan. eBay and Google did not.
+    amazon_pause: float = 1.5
     google_pause: float = 10.0
     #: "auto", "edge", "chrome" or "brave". Used from the next scan on.
     program: str = "auto"
@@ -157,23 +158,58 @@ def load_config(path: Path | None = None) -> AppConfig:
     except (OSError, ValueError) as exc:
         log.warning("Settings file is unreadable, using defaults: %s", exc)
         return AppConfig()
-    return _build(AppConfig, _without_old_pauses(raw))
+    return _build(AppConfig, _chosen(raw))
 
 
+#: Marks a file that holds only what differs from the defaults.
+_FORMAT = 2
 #: The shortest pauses of version 0.3, which led to many blocks. It stored them with every save.
 _OLD_PAUSES = {"ebay_pause": 1.0, "amazon_pause": 1.0, "google_pause": 5.0}
+#: The shortest pause for Amazon in versions 0.4 and 0.5, stored in the same way.
+_OLD_AMAZON_PAUSE = 3.0
+#: All of the engine's values that the settings dialog shows.
+_ENGINE_SETTINGS = ("reuse_no_match_days",)
 
 
-def _without_old_pauses(raw: Any) -> Any:
-    """Drop pauses that nobody has chosen. ``program`` is missing in files from that version."""
-    pauses = raw.get("browser") if isinstance(raw, dict) else None
-    if isinstance(pauses, dict) and "program" not in pauses and pauses == _OLD_PAUSES:
-        return {name: value for name, value in raw.items() if name != "browser"}
-    return raw
+def _chosen(raw: Any) -> Any:
+    """What the user has chosen, without the defaults of an earlier version.
+
+    Up to version 0.5 every value was stored with every save, also those that no setting shows.
+    Kept, they would hold back the better defaults of a later version: files from before 0.5
+    compare only ten products per search, for example.
+    """
+    if not isinstance(raw, dict) or raw.get("format") == _FORMAT:
+        return raw
+    chosen = dict(raw)
+    if isinstance(engine := chosen.get("engine"), dict):
+        chosen["engine"] = {name: engine[name] for name in _ENGINE_SETTINGS if name in engine}
+    if isinstance(matching := chosen.get("matching"), dict):
+        chosen["matching"] = {n: v for n, v in matching.items() if n != "review_threshold"}
+    if chosen.get("browser") == _OLD_PAUSES:  # without ``program``, so from that version
+        del chosen["browser"]
+    elif isinstance(browser := chosen.get("browser"), dict):
+        chosen["browser"] = {
+            n: v for n, v in browser.items() if (n, v) != ("amazon_pause", _OLD_AMAZON_PAUSE)
+        }
+    return chosen
+
+
+def _differences(config: Any, defaults: Any) -> dict[str, Any]:
+    found: dict[str, Any] = {}
+    for f in dataclasses.fields(config):
+        value, default = getattr(config, f.name), getattr(defaults, f.name)
+        if dataclasses.is_dataclass(value):
+            if inner := _differences(value, default):
+                found[f.name] = inner
+        elif value != default:
+            found[f.name] = value
+    return found
 
 
 def save_config(config: AppConfig, path: Path | None = None) -> None:
+    """Store only what differs from the defaults, so that an update can bring better ones."""
     path = path or _config_path()
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(dataclasses.asdict(config), indent=2), "utf-8")
+    values = {"format": _FORMAT, **_differences(config, AppConfig())}
+    tmp.write_text(json.dumps(values, indent=2), "utf-8")
     os.replace(tmp, path)

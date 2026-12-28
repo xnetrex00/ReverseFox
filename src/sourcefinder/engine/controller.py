@@ -108,6 +108,9 @@ class Controller:
         self._cancelled = False
         #: Scans that wait for a blocked site, and when it may be asked again.
         self._not_before: dict[int, float] = {}
+        #: Scans whose listings have all been searched once. They only wait for a second look, so
+        #: the others come first.
+        self._searched: set[int] = set()
         #: Scans that failed and have already got their second try.
         self._tried_again: set[int] = set()
         self._outages: dict[str, Outage] = {}
@@ -151,7 +154,12 @@ class Controller:
                 # Any matcher says what its version is without loading a model.
                 matcher = await asyncio.to_thread(self._components.matcher, Source.EBAY, config)
                 await recheck(
-                    self._store, rules_of(matcher.version, config.matching), matcher, self._show
+                    self._store,
+                    rules_of(matcher.version, config.matching),
+                    matcher,
+                    self._show,
+                    # Without pictures most matches could not be confirmed, right as they may be.
+                    doubts=config.matching.image_matching_enabled,
                 )
             except Exception:
                 log.exception("Checking the Review list failed")
@@ -165,7 +173,12 @@ class Controller:
     async def _serve_queue(self) -> None:
         while not self._closed:
             if self._queue and not self._held:
-                await self._run_scan(self._next())
+                try:
+                    await self._run_scan(self._next())
+                except Exception:
+                    # Nothing else may run into this, and the next store can still be scanned.
+                    log.exception("A scan could not be wound up")
+                    self._current = None
             else:
                 self._wake.clear()
                 self._awake.keep(False)
@@ -174,15 +187,22 @@ class Controller:
         await self._close_matcher()
 
     def _next(self) -> int:
-        """The first scan with something to do. If all wait for a site, the first of them."""
-        ready = (i for i in self._queue if self._is_ready(i))
-        scan_id = next(ready, self._queue[0])
+        """The first scan with something to do. If all wait for a site, the first of them.
+
+        Scans that only need a second look come after those that have not been searched yet.
+        """
+        ready = [i for i in self._queue if self._is_ready(i)]
+        scan_id = min(ready, key=self._searched.__contains__, default=self._queue[0])
         self._queue.remove(scan_id)
         self._not_before.pop(scan_id, None)
+        self._searched.discard(scan_id)
         return scan_id
 
     def _is_ready(self, scan_id: int) -> bool:
         return self._not_before.get(scan_id, 0.0) <= time.monotonic()
+
+    def _others_ready(self) -> bool:
+        return any(self._is_ready(i) for i in self._queue if i not in self._searched)
 
     async def _run_scan(self, scan_id: int) -> None:
         self._current = scan_id
@@ -220,6 +240,8 @@ class Controller:
         elif outcome.state is ScanState.QUEUED:
             self._queue.append(scan_id)
             self._not_before[scan_id] = outcome.again_at
+            if outcome.searched:
+                self._searched.add(scan_id)
         elif self._gets_second_try(scan_id, outcome):
             self._tried_again.add(scan_id)
             self._queue.append(scan_id)
@@ -296,7 +318,7 @@ class Controller:
             matcher,
             self._publish_live,
             outages=self._outages,
-            others_ready=lambda: any(map(self._is_ready, self._queue)),
+            others_ready=self._others_ready,
         )
         return await self._run.run()
 
@@ -469,7 +491,7 @@ class Controller:
         self._post(work)
 
     def retry_failed(self, scan_id: int) -> int:
-        count = self._store.requeue(scan_id)
+        count = self._store.requeue(scan_id) + self._store.counts([scan_id]).second_look
         if count:
             self.resume([scan_id])
         return count
@@ -585,6 +607,7 @@ class Controller:
             issue=scan.issue,
             reused=counts.reused,
             new_links=counts.new_links,
+            second_look=counts.second_look,
         )
 
     def queue_report(self) -> QueueReport | None:

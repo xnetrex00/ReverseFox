@@ -2,29 +2,37 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import platform
 import sqlite3
 import zipfile
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import closing
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from . import __version__
 from .config import AppConfig, data_dir, default_csv_folder
+from .db.store import Look
 
 DATABASE = "sourcefinder.db"
 #: The newest scans are described, and the reasons of this many of their results.
 _SCANS, _RESULTS = 20, 5000
+#: So many of the newest results are listed. A line takes about 150 bytes in the file.
+_PRODUCTS = 50_000
 
 
 def save_log(config: AppConfig, folder: Path | None = None) -> Path:
     """Write the log files and a summary to one zip file. Returns its path.
 
-    It holds no pages of the websites and no list of products.
+    The summary counts results. ``products.csv`` lists them, because only the titles and pictures
+    show why a match was missed or wrong. Of the websites the file holds only the pages with which
+    they kept the app out: nothing else shows the reason.
     """
     folder = folder or default_csv_folder()
     folder.mkdir(parents=True, exist_ok=True)
@@ -32,7 +40,14 @@ def save_log(config: AppConfig, folder: Path | None = None) -> Path:
     data = data_dir()
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("summary.txt", "\n".join(_summary(config, data / DATABASE)) + "\n")
-        for file in [*sorted((data / "logs").glob("sourcefinder.log*")), data / "pace.json"]:
+        with (
+            archive.open("products.csv", "w") as raw,
+            io.TextIOWrapper(raw, "utf-8-sig", newline="") as text,
+        ):
+            csv.writer(text).writerows(_products(data / DATABASE))
+        logs = data / "logs"
+        files = [*sorted(logs.glob("sourcefinder.log*")), *sorted(logs.glob("page-*.html"))]
+        for file in [*files, data / "pace.json"]:
             if file.is_file():
                 archive.writestr(file.name, file.read_bytes())
     return path
@@ -53,6 +68,52 @@ def _summary(config: AppConfig, database: Path) -> Iterator[str]:
         yield f"The database could not be read: {exc}"
 
 
+_COLUMNS = (
+    *("scan", "ebay_item", "ebay_title", "ebay_picture", "page_read", "status", "confidence"),
+    *("searched", "decision", "asin", "amazon_title", "amazon_picture", "reasons", "others"),
+)
+
+
+def _products(database: Path) -> Iterator[Sequence[object]]:
+    """The results of the newest scans, one line each."""
+    yield _COLUMNS
+    if not database.is_file():
+        return
+    try:
+        with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True, timeout=10)) as db:
+            for scan, item, payload, status, confidence, searched, decision, result in db.execute(
+                "SELECT m.scan_id, m.listing_id, l.payload, m.status, m.confidence, m.searched,"
+                " m.decision, m.result FROM matches m JOIN listings l ON l.id = m.listing_row"
+                " WHERE m.scan_id IN (SELECT id FROM scans WHERE demo = 0)"
+                " ORDER BY m.id DESC LIMIT ?",
+                (_PRODUCTS,),
+            ):
+                try:
+                    listing, found = json.loads(payload), json.loads(result)
+                    best = found["candidate"] or {}
+                    yield (
+                        *(
+                            scan,
+                            item,
+                            listing["title"],
+                            _first(listing),
+                            bool(listing.get("enriched")),
+                        ),
+                        *(status, round(confidence, 1), searched, decision),
+                        *(best.get("asin", ""), best.get("title", ""), _first(best)),
+                        " | ".join(f"{n} {v}: {d}" for n, _score, v, d in found["evidence"]),
+                        " | ".join(f"{c['asin']} {c['title']}" for c in found["alternatives"][:3]),
+                    )
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    continue
+    except sqlite3.Error as exc:
+        yield (f"The database could not be read: {exc}",)
+
+
+def _first(product: dict[str, Any]) -> str:
+    return next(iter(product.get("image_urls") or ()), "")
+
+
 def _scans(db: sqlite3.Connection) -> Iterator[str]:
     scans = db.execute(
         "SELECT id, mode, state, issue, demo, created_at, updated_at FROM scans"
@@ -70,7 +131,10 @@ def _scans(db: sqlite3.Connection) -> Iterator[str]:
             " GROUP BY status, decision, searched",
             (scan_id,),
         ):
-            yield f"  {status}, decision {decision}{'' if searched else ', put back'}: {count}"
+            looks = Look(searched & ~1)
+            names = " and ".join(str(look.name).lower() for look in looks)
+            state = ", put back" if not searched else f", waits for {names}" if looks else ""
+            yield f"  {status}, decision {decision}{state}: {count}"
         for provider, requests in db.execute(
             "SELECT provider, SUM(requests) FROM provider_usage WHERE scan_id = ?"
             " GROUP BY provider",

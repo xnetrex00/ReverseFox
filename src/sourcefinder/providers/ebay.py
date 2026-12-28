@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from ..config import AppConfig
-from ..interfaces import InvalidResponse, SellerNotFound
+from ..interfaces import InvalidResponse, PageFailed, SellerNotFound
 from ..models import DataPolicy, Listing, Partition, PartitionStatus, Usage
 from . import browser
 from .browser import EBAY, Browser
@@ -20,6 +21,8 @@ RESULT_LIMIT = 10_000
 
 _RESULTS_READY = "a[href*='/itm/'], .srp-save-null-search, .s-error"
 _ITEM_READY = "h1, .error-header"
+#: Empty pages in the middle of a list are loaded again this often before they count as its end.
+_EMPTY_TRIES = 6
 _SELLER_NAME = re.compile(r"[\w.\-*!$]{2,64}")
 #: First cut of a large shop, in euros. Slices that are still too large are halved.
 _PRICE_STEPS = (0.0, 5.0, 10.0, 15.0, 20.0, 30.0, 50.0, 80.0, 150.0, 400.0)
@@ -38,6 +41,8 @@ class EbayShopProvider:
         self._pages = pages or browser.acquire(config)
         self._base = base
         self._requests = 0
+        #: How often a page of the list came without any product, by partition and page number.
+        self._empty: Counter[tuple[str, int]] = Counter()
 
     async def _load(self, path: str, ready: str) -> tuple[int, str]:
         self._requests += 1
@@ -97,6 +102,10 @@ class EbayShopProvider:
         while True:
             page = await self._shop_page(seller, part.key, number)
             total = page.total if page.total is not None else part.expected
+            if not page.listings and (page.total is None or part.retrieved < page.total):
+                self._empty[part.key, number] += 1
+                if self._empty[part.key, number] <= _EMPTY_TRIES:
+                    raise PageFailed(f"Page {number} of the shop's list came without products")
             if number == 1 and total is not None and total >= RESULT_LIMIT and _split(part):
                 detail = f"eBay shows only {RESULT_LIMIT:,} results per search"
                 yield [], replace(part, status=PartitionStatus.SPLIT, expected=total, detail=detail)

@@ -20,6 +20,7 @@ from PySide6.QtGui import (
     QAction,
     QColor,
     QDesktopServices,
+    QFocusEvent,
     QFontMetrics,
     QGuiApplication,
     QKeySequence,
@@ -37,7 +38,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from sourcefinder.models import Decision, MatchStatus, ResultRow
+from sourcefinder.models import Decision, MatchStatus, ResultRow, ResultView
 from sourcefinder.ui import theme
 from sourcefinder.ui.results_model import (
     AMAZON_TITLE,
@@ -107,7 +108,9 @@ class ResultsDelegate(QStyledItemDelegate):
         if column == EBAY_TITLE:
             text = row.ebay_title
         elif column == AMAZON_TITLE:
-            text, color = (row.amazon_title, theme.TEXT) if row.amazon_title else ("–", theme.FAINT)
+            text, color = row.amazon_title or "", theme.TEXT
+            if not text:
+                text, color = (row.error, theme.MUTED) if row.error else ("–", theme.FAINT)
         elif column == AMAZON_URL:
             text, color = row.amazon_url or "–", theme.MUTED if row.amazon_url else theme.FAINT
             if metrics.horizontalAdvance(text) > rect.width():
@@ -130,10 +133,12 @@ class ResultsDelegate(QStyledItemDelegate):
 
 class ResultsView(QTableView):
     inspect_requested = Signal()
+    other_candidate = Signal(int)  # one step on or back
 
     def __init__(self, model: ResultsModel, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._results = model
+        self._view = ResultView.ALL
         self.setModel(model)
         self.setItemDelegate(ResultsDelegate(self))
         self.setAccessibleName("Results")
@@ -161,15 +166,29 @@ class ResultsView(QTableView):
         model.modelReset.connect(self._report_range)
         self.doubleClicked.connect(lambda _index: self.inspect_requested.emit())
 
+    def set_view(self, view: ResultView) -> None:
+        """Columns that say the same in every row of this list make room for the titles."""
+        self._view = view
+        self._set_widths()
+
     def resizeEvent(self, event: Any) -> None:
         super().resizeEvent(event)
-        width = self.viewport().width()
-        status, confidence = 142, 132
-        url = 262 if width >= 1060 else 206 if width >= 900 else 0
+        self._set_widths()
+
+    def _set_widths(self) -> None:
+        width, view = self.viewport().width(), self._view
+        status = 0 if view is ResultView.REVIEW and width < 900 else 142
+        found = view not in (ResultView.NOT_FOUND, ResultView.ERROR)
+        confidence = 132 if found else 0
+        url = 0 if not found else 262 if width >= 1060 else 206 if width >= 900 else 0
+        self.setColumnHidden(STATUS, status == 0)
+        self.setColumnHidden(CONFIDENCE, confidence == 0)
+        self.setColumnHidden(AMAZON_TITLE, view is ResultView.NOT_FOUND)
         self.setColumnHidden(AMAZON_URL, url == 0)  # beside the review panel the titles matter more
         titles = max(width - status - confidence - url, 200)
-        self.setColumnWidth(EBAY_TITLE, titles - titles // 2)
-        self.setColumnWidth(AMAZON_TITLE, titles // 2)
+        second = 0 if view is ResultView.NOT_FOUND else titles // 2
+        self.setColumnWidth(EBAY_TITLE, titles - second)
+        self.setColumnWidth(AMAZON_TITLE, second)
         self.setColumnWidth(AMAZON_URL, url)
         self.setColumnWidth(CONFIDENCE, confidence)
         self.setColumnWidth(STATUS, status)
@@ -178,6 +197,10 @@ class ResultsView(QTableView):
     def _report_range(self, *_args: Any) -> None:
         first = max(self.rowAt(0), 0)
         self._results.set_visible_range(first, first + self.viewport().height() // ROW_HEIGHT + 2)
+
+    def focusInEvent(self, event: QFocusEvent) -> None:
+        # Not the table's own version: it makes the first row current, which would open it.
+        QWidget.focusInEvent(self, event)
 
     def current_row(self) -> ResultRow | None:
         index = self.currentIndex()
@@ -189,6 +212,8 @@ class ResultsView(QTableView):
             QGuiApplication.clipboard().setText(row.amazon_url)
         elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self.inspect_requested.emit()
+        elif event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            self.other_candidate.emit(1 if event.key() == Qt.Key.Key_Right else -1)
         else:
             super().keyPressEvent(event)
 

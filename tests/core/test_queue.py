@@ -6,7 +6,6 @@ import sys
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -208,26 +207,23 @@ def test_an_unknown_store_does_not_stop_the_others(make_rig: MakeRig) -> None:
 
 
 @pytest.mark.parametrize(
-    ("failures", "end"), [(3, ScanState.COMPLETED), (99, ScanState.FAILED)], ids=["once", "always"]
+    ("failures", "end"), [(2, ScanState.COMPLETED), (99, ScanState.FAILED)], ids=["once", "always"]
 )
 def test_a_failed_store_gets_one_more_try_at_the_end(
     make_rig: MakeRig, failures: int, end: ScanState
 ) -> None:
-    left = [InvalidResponse("Garbage")] * failures
+    left = [InvalidResponse("Garbage")] * failures  # every try asks twice
 
     def hook(what: str) -> Exception | None:
         return left.pop() if what == "resolve:a" and left else None
 
-    config = AppConfig()
-    config = replace(config, engine=replace(config.engine, max_attempts=1))
-    left = left[:1] if failures == 3 else left
-    rig = make_rig(shop=Mall(hook=hook), config=config)
+    rig = make_rig(shop=Mall(hook=hook))
     first, _ = rig.controller.start(["a", "b"])
     again = rig.wait(lambda p: p.scan_id == first and p.state is ScanState.QUEUED and p.message)
     assert again.message == "Garbage. It is tried again after the other stores."
     finished(rig)
     assert states(rig) == {"a": end, "b": ScanState.COMPLETED}
-    assert rig.shop.order[-1] == "a" and rig.shop.order.index("b") == 1
+    assert rig.shop.order[-1] == "a" and rig.shop.order.index("b") == 2
 
 
 def test_a_browser_that_starts_late_does_not_hold_the_queue(make_rig: MakeRig) -> None:
@@ -340,9 +336,9 @@ def test_the_user_gets_time_to_answer_before_the_next_store_runs(
 
     def hook(what: str) -> Exception | None:
         asked.append(time.monotonic())
-        return Blocked("Google", retry_after=3600)
+        return Blocked("Amazon", retry_after=3600)
 
-    rig = make_rig(FakeAmazon(known=0), more=[google(hook=hook)])
+    rig = make_rig(FakeAmazon(hook=hook))
     ids = rig.controller.start(["a", "b"])
     rig.wait(lambda p: p.scan_id == ids[1])
     assert time.monotonic() - asked[0] >= 0.5
@@ -366,11 +362,12 @@ def test_a_site_that_never_comes_back_does_not_keep_the_queue_forever(
     make_rig: MakeRig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("sourcefinder.engine.gate._LONGEST_BLOCK", 0.05)
-    lens = google(hook=lambda what: Blocked("Google", retry_after=0.05))
-    rig = make_rig(FakeAmazon(known=0), more=[lens])
+    amazon = FakeAmazon(hook=lambda what: Blocked("Amazon", retry_after=0.05))
+    amazon.concurrency = 1
+    rig = make_rig(amazon)
     rig.controller.start(["a", "b"])
     finished(rig)
-    assert len(lens.calls) <= scan_module._MAX_FRUITLESS + 3
+    assert len(amazon.calls) <= scan_module._MAX_FRUITLESS + 3
     ends = [s.progress for s in rig.controller.scans()]
     assert [(p.state, p.unsearched, p.issue) for p in ends] == [
         (ScanState.COMPLETED, 10, Issue.BLOCKED)
@@ -381,14 +378,49 @@ def test_a_paused_store_does_not_step_aside(
     make_rig: MakeRig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("sourcefinder.engine.scan._PATIENCE", 0.5)
-    lens = google(hook=lambda what: Blocked("Google", retry_after=3600))
-    rig = make_rig(FakeAmazon(known=0), more=[lens])
+    rig = make_rig(FakeAmazon(hook=lambda what: Blocked("Amazon", retry_after=3600)))
     rig.controller.start(["a", "b"])
     rig.finish(ScanState.WAITING)
     rig.controller.pause()
     rig.finish(ScanState.PAUSED)
     time.sleep(0.8)
     assert states(rig) == {"a": ScanState.PAUSED, "b": ScanState.QUEUED}
+
+
+def test_a_second_look_is_given_up_and_can_be_taken_later(
+    make_rig: MakeRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every product has a result by then, so the queue ends without Google."""
+    monkeypatch.setattr("sourcefinder.engine.gate._LONGEST_BLOCK", 0.05)
+    lens = google(hook=lambda what: Blocked("Google", retry_after=0.05))
+    rig = make_rig(FakeAmazon(known=0), more=[lens])
+    first, _ = rig.controller.start(["a", "b"])
+    report = finished(rig)
+    assert len(lens.calls) <= 2 * (scan_module._MOST_REFUSALS + 1)
+    ends = [s.progress for s in rig.controller.scans()]
+    assert [(p.state, p.scanned, p.second_look) for p in ends] == [
+        (ScanState.COMPLETED, 10, 10)
+    ] * 2
+    note = "10 uncertain products got no second look, because Google did not let the app in."
+    assert {(p.message, p.issue) for p in ends} == {(note, None)}
+    lens.hook = None
+    assert rig.controller.retry_failed(first) == 10
+    finished(rig, after=report)
+    end = rig.controller.progress([first])
+    assert end is not None and (end.matches, end.second_look) == (10, 0)
+
+
+def test_the_first_search_of_all_stores_comes_before_second_looks(make_rig: MakeRig) -> None:
+    amazon = FakeAmazon(known=0)
+    order: list[str] = []
+    amazon.hook = lambda what: order.append("amazon")
+    rig = make_rig(amazon, more=[google(delay=0.05, hook=lambda what: order.append("google"))])
+    rig.controller.start(["a", "b", "c"])
+    finished(rig)
+    assert order.count("amazon") == order.count("google") == 30  # nothing is asked twice
+    # Google works beside the search. What it has not got to waits for the end of all of them.
+    last = len(order) - order[::-1].index("amazon")
+    assert set(order[last:]) == {"google"} and len(order[last:]) > 10
 
 
 # --------------------------------------------------------------------------- the CSV file

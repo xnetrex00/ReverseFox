@@ -1,4 +1,3 @@
-# ruff: noqa: E501
 import csv
 
 import pytest
@@ -18,7 +17,10 @@ from sourcefinder.models import (
 )
 
 
-@pytest.mark.parametrize(("right", "total", "limit"), [(100, 100, 0.974), (150, 150, 0.982), (300, 300, 0.991), (297, 300, 0.975), (0, 0, 0)])
+@pytest.mark.parametrize(
+    ("right", "total", "limit"),
+    [(100, 100, 0.974), (150, 150, 0.982), (300, 300, 0.991), (297, 300, 0.975), (0, 0, 0)],
+)
 def test_lower_bound(right, total, limit):
     assert lower_bound(right, total) == pytest.approx(limit, abs=0.001)
 
@@ -39,13 +41,20 @@ def fill_database(path, source):
     """Twenty stored listings with an exact match each."""
     store = Store(path)
     scan = store.create_scan(source, "shop", "shop")
-    listings = [Listing(listing_id=str(i), seller="shop", title=f"=Sony WH-10{i}XM4 Kopfhörer schwarz") for i in range(10, 30)]
+    listings = [
+        Listing(listing_id=str(i), seller="shop", title=f"=Sony WH-10{i}XM4 Kopfhörer schwarz")
+        for i in range(10, 30)
+    ]
     store.save_page(scan, listings, Partition("all", PartitionStatus.COMPLETE))
     finished = []
     for pending in store.pending(scan, 0, 100):
-        found = Candidate(asin=f"B0000000{pending.listing.listing_id}", title=pending.listing.title[1:])
+        found = Candidate(
+            asin=f"B0000000{pending.listing.listing_id}", title=pending.listing.title[1:]
+        )
         result = MatchResult(pending.listing.listing_id, MatchStatus.EXACT, 97.0, found)
-        finished.append(FinishedListing(pending.row, pending.listing.listing_id, pending.fingerprint, result))
+        finished.append(
+            FinishedListing(pending.row, pending.listing.listing_id, pending.fingerprint, result)
+        )
     store.save_results(scan, finished, "1")
     store.close()
 
@@ -68,7 +77,10 @@ def test_sample_report_and_replay(tmp_path, monkeypatch, capsys):
     assert benchmark.main(["report", str(out)]) == 0
     assert "Checked: 10, right: 9, wrong: 1" in capsys.readouterr().out
     assert benchmark.main(["replay", str(out)]) == 0
-    assert "Right matches: 9 still automatic, 0 no longer. Wrong matches: 1 still" in capsys.readouterr().out
+    assert (
+        "Right matches: 9 still automatic, 0 no longer. Wrong matches: 1 still"
+        in capsys.readouterr().out
+    )
 
 
 def test_demo_scans_are_left_out(tmp_path, monkeypatch, capsys):

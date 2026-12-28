@@ -47,7 +47,7 @@ Prepared = Mapping[str, Picture | None]
 class ProductMatcher:
     """Implements ``interfaces.Matcher``."""
 
-    version = "4"
+    version = "5"
 
     def __init__(
         self,
@@ -274,6 +274,7 @@ class ProductMatcher:
         for entry in work:
             if not isinstance(entry, MatchResult):
                 _judge_by_family(entry[2])
+                _mark_shared_photos(entry[2])
 
         results = []
         for entry in work:
@@ -286,7 +287,8 @@ class ProductMatcher:
                 result = self._result(job, ranked)
                 if result.status is not MatchStatus.EXACT:
                     helped = (a.candidate.asin for a in ranked if score.page_helps(a))
-                    result = replace(result, look_at=next(helped, None))
+                    asks = not job.listing.enriched and any(map(score.listing_helps, ranked))
+                    result = replace(result, look_at=next(helped, None), ask_listing=asks)
                 results.append(result)
             except Exception as error:
                 results.append(_error(job, error))
@@ -383,6 +385,16 @@ def _judge_by_family(assessments: Sequence[Assessment]) -> None:
                 "The picture shows another version of this product in the colour of the listing"
             )
             a.image = ImageVerdict(Likeness.SAME, None, detail, strong=True, main=True)
+            score.decide(a)
+
+
+def _mark_shared_photos(assessments: Sequence[Assessment]) -> None:
+    same = [
+        a for a in assessments if a.image and a.image.likeness is Likeness.SAME and a.image.strong
+    ]
+    for a in same:
+        if any(b is not a and _are_versions(a, b) for b in same):
+            a.shared_photo = True
             score.decide(a)
 
 

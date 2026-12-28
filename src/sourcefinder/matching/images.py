@@ -205,7 +205,6 @@ class Picture:
     phash: int
     dhash: int
     aspect: float
-    lab: np.ndarray  # 24 x 24 colour thumbnail of the trimmed image
     clip_input: np.ndarray  # 224 x 224 RGB, padded to a square
     work: np.ndarray  # small RGB version for keypoints
     informative: bool
@@ -265,15 +264,11 @@ def load_picture(data: bytes | None) -> Picture | None:
         (max(1, round(width * scale)), max(1, round(height * scale))),
         interpolation=cv2.INTER_AREA,
     )
-    lab = cv2.cvtColor(
-        cv2.resize(trimmed, (24, 24), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2LAB
-    ).astype(np.float32)
     return Picture(
         digest=hashlib.sha256(rgb.tobytes()).hexdigest(),
         phash=_perceptual_hash(gray),
         dhash=_difference_hash(gray),
         aspect=width / height,
-        lab=lab,
         clip_input=_square(trimmed, CLIP_SIZE),
         work=work,
         informative=float(cv2.cvtColor(work, cv2.COLOR_RGB2GRAY).std()) > 6.0,
@@ -303,17 +298,51 @@ class ImageVerdict:
     main: bool = False  # both main pictures are the same
 
 
-_CHROMA_LIMIT = 11.0
+_GRID = 64
+#: Copies of one photo differ by less in nearly every cell, also after strong compression or with
+#: 7 % more light. Measured on 500 real product photos.
+_CELL_LIMIT = 7.0
+_RECOLORED_FROM, _TOUCHED_FROM = 0.12, 0.05
 
 
-def _chroma_distance(a: np.ndarray, b: np.ndarray) -> float:
-    """Mean colour difference where either picture is coloured or dark, i.e. on the product itself."""
-    relevant = (a[..., 0] < 235) | (b[..., 0] < 235)
-    if not relevant.any():
+def _recolored_share(a: np.ndarray, b: np.ndarray, matrix: np.ndarray | None = None) -> float:
+    """Share of the product that has another colour in the second picture.
+
+    Compares cell by cell, because one mean hides a lot: of a bed with a grey or blue headboard, most
+    is white in both pictures. ``matrix`` maps points of ``a`` to points of ``b``.
+    """
+    height, width = b.shape[:2]
+    scale = _GRID / max(height, width)
+    size = (max(8, round(width * scale)), max(8, round(height * scale)))
+    if matrix is None:
+        first, covered = cv2.resize(a, size, interpolation=cv2.INTER_AREA), None
+    else:
+        onto = np.diag([size[0] / width, size[1] / height]) @ matrix
+        shrink = float(np.sqrt(abs(np.linalg.det(onto[:, :2]))))
+        smooth = cv2.GaussianBlur(a, (0, 0), 0.5 / max(shrink, 0.02)) if shrink < 1 else a
+        first = cv2.warpAffine(smooth, onto, size, flags=cv2.INTER_LINEAR)
+        covered = cv2.warpAffine(np.full(a.shape[:2], 255, np.uint8), onto, size) > 250
+    second = cv2.resize(b, size, interpolation=cv2.INTER_AREA)
+    one, two = (
+        cv2.cvtColor(x.astype(np.float32) / 255, cv2.COLOR_RGB2LAB) for x in (first, second)
+    )
+    plain = [(x[..., 0] > 95) & (np.abs(x[..., 1:]).max(axis=-1) < 4) for x in (one, two)]
+    product = ~(plain[0] & plain[1])
+    if covered is not None:
+        product &= covered
+    if product.sum() < 0.02 * product.size:
         return 0.0
-    chroma = np.linalg.norm(a[..., 1:] - b[..., 1:], axis=-1)[relevant].mean()
-    light = abs(float(np.median(a[..., 0][relevant]) - np.median(b[..., 0][relevant])))
-    return float(max(chroma, (light - 25) * 0.5))
+    # Edges move by up to a cell with the size of the picture, so the best of the nine nearest counts.
+    around = np.pad(two, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    exposure = 1.5 + 0.075 * np.maximum(one[..., 0], two[..., 0])  # some sellers brighten photos
+    distance = np.full(one.shape[:2], np.inf, np.float32)
+    for top, left in np.ndindex(3, 3):
+        off = one - around[top : top + size[1], left : left + size[0]]
+        light = np.maximum(np.abs(off[..., 0]) - exposure, 0) * 0.6
+        distance = np.minimum(distance, np.hypot(np.hypot(off[..., 1], off[..., 2]), light))
+    # Where only one of them has the plain background, something was added or moved.
+    changed = (distance > _CELL_LIMIT) & (plain[0] == plain[1])
+    return float(changed[product].mean())
 
 
 _COMPARE_SIZE = 256
@@ -382,9 +411,11 @@ def same_picture(a: Picture, b: Picture) -> Likeness | None:
         or (a.dhash ^ b.dhash).bit_count() > 12
     ):
         return None
-    if _chroma_distance(a.lab, b.lab) > _CHROMA_LIMIT:
+    recolored = _recolored_share(a.work, b.work)
+    if recolored > _RECOLORED_FROM:
         return Likeness.RECOLORED
-    return Likeness.EDITED if _differs_locally(a.work, b.work) else Likeness.SAME
+    changed = recolored > _TOUCHED_FROM or _differs_locally(a.work, b.work)
+    return Likeness.EDITED if changed else Likeness.SAME
 
 
 @dataclass(frozen=True, slots=True)
@@ -434,30 +465,19 @@ def aligned_picture(a: Picture, b: Picture) -> Likeness | None:
     shared = min(_spread(src[inliers], points_a), _spread(dst[inliers], points_b))
     if shared < 0.45:
         return None
-    colors_a, colors_b = _colors_at(a.work, src[inliers]), _colors_at(b.work, dst[inliers])
-    shift = float(np.median(np.linalg.norm(colors_a[:, 1:] - colors_b[:, 1:], axis=1)))
-    if shift > _CHROMA_LIMIT:
+    recolored = _recolored_share(a.work, b.work, matrix)
+    if recolored > _RECOLORED_FROM:
         return Likeness.RECOLORED
     # If one of them shows much more than the other, that may be a second item. Small copies have
     # fewer keypoints of their own, and do not count as proof anyway.
     more = shared < 0.7 and a.legible and b.legible
-    changed = more or _differs_locally(a.work, b.work, matrix)
+    changed = more or recolored > _TOUCHED_FROM or _differs_locally(a.work, b.work, matrix)
     return Likeness.EDITED if changed else Likeness.SAME
 
 
 def _spread(points: np.ndarray, everything: np.ndarray) -> float:
     total = float(cv2.contourArea(cv2.convexHull(everything)))
     return float(cv2.contourArea(cv2.convexHull(points))) / total if total else 0.0
-
-
-def _colors_at(rgb: np.ndarray, points: np.ndarray) -> np.ndarray:
-    blurred = cv2.GaussianBlur(
-        rgb, (0, 0), max(rgb.shape) * 0.012
-    )  # the same area of the product at any size
-    lab = cv2.cvtColor(blurred, cv2.COLOR_RGB2LAB).astype(np.float32)
-    x = np.clip(points[:, 0].astype(int), 0, rgb.shape[1] - 1)
-    y = np.clip(points[:, 1].astype(int), 0, rgb.shape[0] - 1)
-    return lab[y, x]
 
 
 def judge(
@@ -488,7 +508,8 @@ def judge(
             detail = "Same picture, but too small to rule out a different pack count or label"
             return ImageVerdict(Likeness.SAME, 0.9, detail)
         main = (0, 0) in same
-        strong = any(j == 0 for _, j in same) or (
+        # Pictures further down may be a size chart or a logo that many products have.
+        strong = any(i == 0 or j == 0 for i, j in same) or (
             len({i for i, _ in same}) >= 2 and len({j for _, j in same}) >= 2
         )
         what = "The main pictures are the same" if main else "Amazon and eBay share a picture"

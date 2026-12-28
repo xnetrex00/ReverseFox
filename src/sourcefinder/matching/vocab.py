@@ -50,7 +50,7 @@ huelle case schutzhuelle cover etui|tasche bag beutel|rucksack backpack|koffer s
 halterung holder halter mount halterungen|staender stand|lampe lamp leuchte light licht bulb gluehbirne birne leuchtmittel|taschenlampe flashlight
 stuhl chair|tisch table|regal shelf|schrank cabinet|bett bed|matratze mattress|kissen pillow cushion
 decke blanket|bettwaesche bedding|handtuch towel handtuecher towels|vorhang curtain vorhaenge curtains gardine
-teppich rug carpet|spiegel mirror|uhr watch clock|armbanduhr wristwatch|messer knife|messerset knifeset
+teppich rug carpet laeufer runner|spiegel mirror|uhr watch clock|armbanduhr wristwatch|messer knife|messerset knifeset
 pfanne pan|topf pot|kochtopf saucepan|flasche bottle|trinkflasche waterbottle|becher tasse mug cup tassen becherset
 glas glass glaeser glasses|teller plate plates|besteck cutlery|schuessel bowl|wasserkocher kettle
 kaffeemaschine coffeemaker|muehle grinder|staubsauger vacuum|saugroboter robotvacuum|luftentfeuchter dehumidifier
@@ -71,6 +71,13 @@ elektrisch electric elektrische elektrischer|automatisch automatic|digital digit
 ersatz replacement ersatzteil spare|filter filters|buerste brush|reiniger cleaner|korb basket|kasten box kiste
 behaelter container dose|eimer bucket|kinder kids children|baby babys|garten garden|kueche kitchen|bad bathroom badezimmer
 auto car kfz pkw|motorrad motorcycle|reifen tire tyre
+damen frauen women womens ladies|herren maenner herrn men mens|jungen boys|maedchen girls
+kissenbezug kissenhuelle zierkissenbezug zierkissenhuelle dekokissenbezug pillowcase cushioncover
+spannbettlaken spannbetttuch fittedsheet|bettdecke steppdecke duvet|bettbezug duvetcover|wandbild leinwandbild
+halskette kette necklace collier|armband bracelet|ohrringe earrings|sneaker sneakers turnschuhe
+geldboerse portemonnaie geldbeutel brieftasche wallet|sonnenbrille sunglasses|schreibtisch desk
+buerostuhl drehstuhl buerodrehstuhl schreibtischstuhl officechair|sofa couch|muelleimer abfalleimer papierkorb trashcan
+fussmatte doormat|klebeband tape|wandhalterung wallmount|ladekabel chargingcable|bademantel bathrobe
 """.strip()
     .replace("\n", "|")
     .split("|")
@@ -85,25 +92,27 @@ for _canonical, _listed in {
     "black": "schwarz schwarze schwarzer schwarzes black noir tiefschwarz mattschwarz",
     "white": "weiss weisse weisser weisses white blanc reinweiss",
     "grey": "grau graue grauer graues grey gray hellgrau dunkelgrau lichtgrau",
-    "anthracite": "anthrazit anthracite graphit graphite schiefer spacegrau spacegrey spacegray",
+    "anthracite": "charcoal anthrazit anthracite graphit graphite schiefer spacegrau spacegrey spacegray",
     "silver": "silber silbern silberne silberner silver",
     "gold": "gold golden goldene goldener goldfarben",
     "rosegold": "rosegold",
     "copper": "kupfer copper kupferfarben",
     "bronze": "bronze",
     "red": "rot rote roter rotes red dunkelrot hellrot",
-    "burgundy": "bordeaux weinrot burgundy",
-    "blue": "blau blaue blauer blaues blue hellblau himmelblau",
+    "burgundy": "bordeauxrot bordeaux weinrot burgundy",
+    "blue": "koenigsblau royalblau blau blaue blauer blaues blue hellblau himmelblau",
     "navy": "navy marine marineblau dunkelblau navyblau",
     "turquoise": "tuerkis turquoise petrol teal cyan",
     "mint": "mint mintgruen",
-    "green": "gruen gruene gruener gruenes green hellgruen dunkelgruen",
+    "green": "salbei salbeigruen smaragdgruen waldgruen flaschengruen gruen gruene gruener gruenes green hellgruen dunkelgruen",
     "olive": "oliv olive olivgruen khaki armygreen",
-    "yellow": "gelb gelbe gelber gelbes yellow",
+    "yellow": "senfgelb senffarben senf mustard gelb gelbe gelber gelbes yellow",
     "orange": "orange orangefarben",
-    "pink": "pink rosa rose altrosa magenta",
-    "purple": "lila violett purple violet flieder lavendelfarben",
+    "pink": "pink magenta fuchsia",
+    "rose": "rosa rose altrosa hellrosa",
+    "purple": "pflaume plum aubergine mauve lila violett purple violet flieder lavendelfarben",
     "brown": "braun braune brauner braunes brown dunkelbraun hellbraun cognac",
+    "blond": "blond blonde blonder blondes hellblond dunkelblond",
     "beige": "beige sand taupe",
     "cream": "creme cremeweiss elfenbein ivory offwhite",
     "transparent": "transparent durchsichtig klar clear",
@@ -118,10 +127,12 @@ CLOSE_COLORS = [
     {"grey", "silver"},
     {"anthracite", "black"},
     {"blue", "navy"},
-    {"navy", "black"},
     {"cream", "white"},
     {"cream", "beige"},
     {"beige", "brown"},
+    {"blond", "beige"},
+    {"blond", "gold"},
+    {"blond", "yellow"},
     {"red", "burgundy"},
     {"green", "olive"},
     {"green", "mint"},
@@ -130,6 +141,9 @@ CLOSE_COLORS = [
     {"turquoise", "mint"},
     {"rosegold", "gold"},
     {"rosegold", "pink"},
+    {"rosegold", "rose"},
+    {"pink", "rose"},
+    {"rose", "purple"},
     {"rosegold", "copper"},
     {"copper", "bronze"},
     {"gold", "bronze"},
@@ -257,7 +271,127 @@ AXES: dict[str, dict[str, str]] = {
         "coldwhite": "cold",
         "coolwhite": "cold",
     },
+    # "Hellgrau" and "Dunkelgrau" are both grey, and still two versions.
+    "shade": {
+        **dict.fromkeys(
+            """hellgrau lichtgrau hellblau himmelblau babyblau eisblau hellgruen mintgruen hellbraun
+            hellrot hellrosa hellbeige helllila lightgrey lightgray lightblue skyblue lightgreen
+            lightbrown lightpink lightbeige""".split(),
+            "light",
+        ),
+        **dict.fromkeys(
+            """dunkelgrau anthrazit anthracite dunkelblau marineblau navyblau navy dunkelgruen
+            tannengruen flaschengruen dunkelbraun dunkelrot weinrot bordeaux dunkellila darkgrey
+            darkgray darkblue navyblue darkgreen darkbrown darkred""".split(),
+            "dark",
+        ),
+    },
     "layout": {"qwertz": "qwertz", "qwerty": "qwerty", "azerty": "azerty"},
+    "bed": {
+        "twin": "twin",
+        "queen": "queen",
+        "queensize": "queen",
+        "king": "king",
+        "kingsize": "king",
+        "superking": "super king",
+        "groesseeinzelbett": "single",
+        "groessedoppelbett": "double",
+        "groessesuperking": "super king",
+        "groessesuperkingsize": "super king",
+    },
+    "scale": {
+        "klein": "small",
+        "kleine": "small",
+        "kleiner": "small",
+        "kleines": "small",
+        "small": "small",
+        "mittel": "medium",
+        "mittelgross": "medium",
+        "medium": "medium",
+        "gross": "large",
+        "grosse": "large",
+        "grosser": "large",
+        "grosses": "large",
+        "large": "large",
+        "extragross": "extra large",
+        "extralarge": "extra large",
+    },
+    "hardness": {
+        "weich": "soft",
+        "soft": "soft",
+        "hart": "hard",
+        "hard": "hard",
+    },
+    "condition": {
+        "generalueberholt": "refurbished",
+        "generalueberholte": "refurbished",
+        "generalueberholter": "refurbished",
+        "generalueberholtes": "refurbished",
+        "wiederaufbereitet": "refurbished",
+        "refurbished": "refurbished",
+        "renewed": "refurbished",
+        "erneuert": "refurbished",
+    },
+    "ruling": {
+        "liniert": "lined",
+        "linierte": "lined",
+        "liniertes": "lined",
+        "lined": "lined",
+        "kariert": "squared",
+        "karierte": "squared",
+        "kariertes": "squared",
+        "squared": "squared",
+        "blanko": "blank",
+        "blank": "blank",
+        "gepunktet": "dotted",
+        "punktraster": "dotted",
+        "dotted": "dotted",
+    },
+    "filling": {
+        "nurbezug": "cover only",
+        "nurhuelle": "cover only",
+        "ohnefuellung": "cover only",
+        "ohneinlett": "cover only",
+        "ohneeinsatz": "cover only",
+        "ohneinnenkissen": "cover only",
+        "coveronly": "cover only",
+        "mitfuellung": "with filling",
+        "mitinlett": "with filling",
+        "miteinsatz": "with filling",
+        "undeinsatz": "with filling",
+        "mitinnenkissen": "with filling",
+        "undinnenkissen": "with filling",
+        "undfuellung": "with filling",
+    },
+    "perfume": {
+        "detoilette": "eau de toilette",
+        "edt": "eau de toilette",
+        "deparfum": "eau de parfum",
+        "edp": "eau de parfum",
+        "decologne": "eau de cologne",
+        "edc": "eau de cologne",
+    },
+    "coffee": {
+        "gemahlen": "ground",
+        "gemahlener": "ground",
+        "ground": "ground",
+        "ganzebohne": "beans",
+        "ganzebohnen": "beans",
+        "bohnen": "beans",
+        "kaffeebohnen": "beans",
+        "beans": "beans",
+    },
+    "form": {
+        "kapseln": "capsules",
+        "capsules": "capsules",
+        "tabletten": "tablets",
+        "tabs": "tablets",
+        "tablets": "tablets",
+        "pulver": "powder",
+        "powder": "powder",
+        "tropfen": "drops",
+        "drops": "drops",
+    },
 }
 
 # Model suffixes. "iPhone 15" and "iPhone 15 Pro" are different products, so a one-sided word matters.
@@ -268,7 +402,9 @@ EDITIONS = frozenset(
 )
 
 #: Those of the above that also describe products of all kinds: "Mini Mixer", "Air Fryer".
-DESCRIBING_EDITIONS = frozenset("mini air slim classic essential deluxe solo advanced elite junior".split())
+DESCRIBING_EDITIONS = frozenset(
+    "mini air slim classic essential deluxe solo advanced elite junior".split()
+)
 #: Only right after a number: "Forerunner 255 Music", but not "Music Box".
 EDITIONS_OF_A_MODEL = frozenset("music solar saphir sapphire cellular lte".split())
 
@@ -306,19 +442,21 @@ SIZED_GOODS: dict[str, tuple[str, ...]] = {
     _kind: tuple(_words.split())
     for _kind, _words in {
         "length": """kabel cable leitung verlaengerung schlauch hose seil kette band gurt guertel rohr stange
-            leiste profil strip streifen schiene draht schnur kordel leiter bett koerbchen hundeleine
-            schleppleine waescheleine leine teppich laeufer matte topf pfanne deckel plane folie netz""",
+            armband halskette collier fusskette leiste profil strip streifen schiene draht schnur kordel leiter bett koerbchen hundeleine
+            schleppleine waescheleine leine teppich laeufer matte topf pfanne deckel abdeckung abdeckhaube kopfteil plane folie netz""",
         "dimensions": """bettwaesche bezug laken teppich laeufer matte vorhang vorhaenge gardine rollo plissee
             jalousie rahmen bild bilder leinwand poster spiegel plane folie netz matratze topper karton
+            abdeckung abdeckhaube abdeckplane kopfteil druck wandkunst korb
             beutel tuch tuecher tischdecke wolldecke kuscheldecke bett koerbchen platte fliesen aufkleber
             sticker schild umschlaege segel zelt pavillon auflage""",
         "content": """creme lotion shampoo duschgel haargel gel spuelung seife parfum parfuem edt edp duft oel
             spray serum pulver powder protein kaffee tee tea futter leckerli wandfarbe lackfarbe acrylfarbe
             lack lasur kleber reiniger waschmittel spuelmittel duenger gewuerz honig sirup saft wein whisky
             gin schokolade bonbons samen blumenerde salz wachs paste salbe balsam flasche bottle dose becher
+            trockenfrucht trockenfruechte nuesse mandeln muesli riso reis nudeln pasta mehl zucker schokolinsen
             tasse kanister eimer tonne topf rucksack backpack koffer hantel kettlebell gewicht gewichte""",
         "inch": """monitor bildschirm display fernseher tv notebook laptop tablet tasche huelle case sleeve
-            reifen schlauch felge rad fahrrad koffer folie halterung schluessel nuss""",
+            reifen schlauch felge rad fahrrad koffer armband halskette kette collier fusskette folie halterung schluessel nuss""",
         "electric": """lampe leuchtmittel birne strahler spot roehre netzteil ladegeraet charger adapter trafo
             treiber wechselrichter akku batterie batterien strip panel""",
     }.items()

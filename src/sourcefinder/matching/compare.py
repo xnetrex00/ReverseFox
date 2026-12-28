@@ -9,7 +9,9 @@ Then the same main picture or a model number settles it.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from enum import Enum
 
 from rapidfuzz import fuzz
@@ -19,7 +21,7 @@ from . import vocab
 from .brands import find_brands
 from .codes import display_gtin, is_distinctive, same_brand
 from .facts import Product
-from .text import Dims
+from .text import Dims, Facts, canonical_token
 
 
 class Level(Enum):
@@ -117,6 +119,11 @@ def compare(listing: Product, candidate: Product) -> list[Check]:
         _numbers,
         _features,
         _bundle,
+        _negated,
+        _types,
+        _direction,
+        _swapped_words,
+        _wording,
         _versions,
         _title,
     ):
@@ -137,6 +144,7 @@ VERSION_KINDS = frozenset(
         "edition",
         "variant",
         "feature",
+        "swapped",
     )
 )
 
@@ -256,6 +264,8 @@ def _similar_shape(a: str, b: str) -> bool:
             break
         prefix += 1
     if len(a) == len(b) >= 5 and _pattern(a) == _pattern(b) and fuzz.ratio(a, b) >= 50:
+        return True
+    if min(len(a), len(b)) >= 6 and fuzz.ratio(a, b) >= 90:  # SV12161 and S12161
         return True
     return prefix >= 2 and abs(len(a) - len(b)) <= 3 and fuzz.ratio(a, b) >= 60
 
@@ -377,6 +387,12 @@ def _quantity(a: Product, b: Product) -> list[Check]:
             return [*checks, _block("quantity", "Pack quantity", detail, -1.5)]
         return [_hard("quantity", "Pack quantity", detail)]
     where, values = ("eBay", qa) if qa else ("Amazon", qb)
+    first = (b if qa else a).title.tokens[:1]
+    if len(values) == 1 and first == (f"{min(values)}",):  # "10 Staubsaugerbeutel"
+        return [
+            *checks,
+            _support("quantity", "Pack quantity", f"Both contain {_fmt(values)}", 0.5),
+        ]
     detail = f"{_fmt(values)} stated only on {where}"
     return [*checks, _block("quantity", "Pack quantity", detail, -1.5)]
 
@@ -446,7 +462,9 @@ def _measures(a: Product, b: Product) -> list[Check]:
             continue
         soft = (b if va else a).soft_measures.get(kind, frozenset())
         stated, where = (va, "eBay") if va else (vb, "Amazon")
-        if soft:
+        if stated and all(_says_number(v, b if va else a) for v in stated):  # "42/44/45"
+            checks.append(_support("measure", label, f"Both {_fmt(stated)} {unit}", 0.4))
+        elif soft:
             if _unmatched(stated, soft):
                 checks.append(
                     _block(
@@ -473,6 +491,17 @@ def _measures(a: Product, b: Product) -> list[Check]:
             detail = f"{_fmt(stated)} {unit} stated only on eBay"
             checks.append(_block("measure", label, detail, -0.3, minor=_is_minor(kind, a, b)))
     return checks
+
+
+def _says_number(value: float, other: Product) -> bool:
+    """Whether the other title has this measure without its unit."""
+    return any(f"{value / unit:g}" in other.title.numbers for unit in (1, 10, 1000))
+
+
+def _is_measure(number: str, other: Product) -> bool:
+    """And the reverse: the other title has this number as a measure."""
+    values = {v for stated in other.title.measures.values() for v in stated}
+    return number.isdigit() and any(int(number) * unit in values for unit in (1, 10, 1000))
 
 
 def _dims_match(x: Dims, y: Dims) -> bool:
@@ -615,6 +644,11 @@ def _colors(a: Product, b: Product) -> list[Check]:
             return [_block("color", "Colour", detail, -0.6)]
         if not a.colors & b.colors and not _related(a.colors, b.colors, vocab.CLOSE_COLORS):
             return [_hard("color", "Colour", f"eBay {_fmt(a.colors)}, Amazon {_fmt(b.colors)}")]
+        ours, theirs = a.colors - b.colors, b.colors - a.colors
+        if ours and theirs and not _related(ours, theirs, vocab.CLOSE_COLORS):
+            # "Silver, blue" and "silver, red" share only what both versions have.
+            detail = f"eBay {_fmt(a.colors)}, Amazon {_fmt(b.colors)}"
+            return [_block("color_differs", "Colour", detail, -1.0)]
         return [
             _block(
                 "color",
@@ -680,7 +714,20 @@ _AXIS_LABEL = {
     "sheen": "Finish",
     "light": "Light colour",
     "layout": "Keyboard layout",
+    "shade": "Shade",
+    "bed": "Bed size",
+    "scale": "Size",
+    "hardness": "Hardness",
+    "coffee": "Coffee",
+    "filling": "Filling",
+    "condition": "Condition",
+    "ruling": "Pattern",
+    "perfume": "Kind of perfume",
+    "resolution": "Resolution",
+    "form": "Form",
 }
+#: If only one side states one of these, the versions still differ in it.
+_AXIS_MATTERS = frozenset(("side", "position", "layout", "bed", "coffee", "filling", "condition"))
 
 
 def _axes(a: Product, b: Product) -> list[Check]:
@@ -693,10 +740,138 @@ def _axes(a: Product, b: Product) -> list[Check]:
             continue  # "Herren" and "Herren und Damen"
         elif va and vb and va != vb:
             checks.append(_block("variant", label, f"eBay {_fmt(va)}, Amazon {_fmt(vb)}"))
-        elif va != vb and axis in {"side", "position", "layout"}:
+        elif va != vb and axis == "shade" and a.colors & b.colors:
+            # "Grau" may be the light grey one. The picture would show it.
+            detail = f"{_fmt(va or vb)} stated only on {'eBay' if va else 'Amazon'}"
+            checks.append(_block("variant", label, detail, minor=True))
+        elif va != vb and axis in _AXIS_MATTERS:
             detail = f"{_fmt(va or vb)} stated only on {'eBay' if va else 'Amazon'}"
             checks.append(_block("variant", label, detail))
     return checks
+
+
+def _swapped_words(a: Product, b: Product) -> list[Check]:
+    """Titles that agree but for a word or two in the same place, as those of two versions do.
+
+    "..., 190 cm breit, Leinen" and "..., 190 cm breit, Taube": the seller used the title of one version,
+    and Amazon shows the other. No list of words knows all such names.
+    """
+    x, y = a.title.wording, b.title.wording
+    if len(x) < 3 or len(y) < 3:
+        return []
+    steps = SequenceMatcher(None, x, y, autojunk=False).get_opcodes()
+    equal = sum(i2 - i1 for tag, i1, i2, _, _ in steps if tag == "equal")
+    if equal < max(3, _MOSTLY_EQUAL * min(len(x), len(y))):
+        return []
+    for tag, i1, i2, j1, j2 in steps:
+        if tag != "replace" or i2 - i1 > 3 or j2 - j1 > 3:
+            continue
+        # "Black and white, black frame" and "black and white, white frame" name the same colours.
+        mine, other = (
+            frozenset(vocab.COLORS.get(w, "") for w in side) for side in (x[i1:i2], y[j1:j2])
+        )
+        if len(mine) == len(other) == 1 and "" not in mine | other and mine != other:
+            detail = f"eBay {_fmt(mine)} where Amazon says {_fmt(other)}"
+            if not _related(mine, other, vocab.CLOSE_COLORS):
+                return [_block("swapped", "Wording", detail, -1.0)]
+        ours, theirs = (
+            [
+                w
+                for w in side
+                if not _said_by(w, other)
+                and vocab.COLORS.get(w) not in other.colors
+                and not _SHOP_CODE.fullmatch(w)  # "LG000027" is compared as a model number
+            ]
+            for side, other in ((x[i1:i2], b), (y[j1:j2], a))
+        )
+        # Colours and materials have rules of their own, and "black" for "wireless" is no swap.
+        known = any(all(w in table for w in ours + theirs) for table in _COMPARED_WORDS)
+        named = [all(any(w in t for t in _COMPARED_WORDS) for w in side) for side in (ours, theirs)]
+        common = [all(w in vocab.SYNONYMS for w in side) for side in (ours, theirs)]
+        apart = (named[0] and common[1]) or (named[1] and common[0])
+        if ours and theirs and not known and not apart:
+            detail = f'eBay says "{" ".join(ours)}" where Amazon says "{" ".join(theirs)}"'
+            return [_block("swapped", "Wording", detail, -0.8)]
+    return []
+
+
+_SHOP_CODE = re.compile(r"(?=.*[a-z])(?=.*\d)[a-z0-9]{5,}")
+_COMPARED_WORDS = (vocab.COLORS, vocab.MATERIALS, *vocab.AXES.values())
+#: Share of the shorter title that has to stand in the other one in the same order.
+_MOSTLY_EQUAL = 0.6
+
+
+def _negated(a: Product, b: Product) -> list[Check]:
+    """ "Dimmable" and "not dimmable", "with lid" and "without lid"."""
+    for ours, theirs, us, them in ((a, b, "eBay", "Amazon"), (b, a, "Amazon", "eBay")):
+        for word in sorted(ours.title.negated - theirs.title.negated):
+            if any(w == word or (len(word) > 5 and w.startswith(word[:-1])) for w in theirs.words):
+                detail = f'{us} says "without" or "not {word}", {them} says "{word}"'
+                return [_block("variant", "Feature", detail, -1.5)]
+    return []
+
+
+def _types(a: Product, b: Product) -> list[Check]:
+    """ "Typ C" and "Typ D" batteries, "Typ 1" and "Typ 2" plugs."""
+    ours, theirs = a.title.types, b.title.types
+    if ours and theirs and not ours & theirs:
+        return [_hard("variant", "Type", f"eBay {_fmt(ours)}, Amazon {_fmt(theirs)}")]
+    return []
+
+
+def _direction(a: Product, b: Product) -> list[Check]:
+    for x, y in sorted(a.title.ways):
+        if x != y and (y, x) in b.title.ways and (x, y) not in b.title.ways:
+            detail = f"eBay from {x} to {y}, Amazon from {y} to {x}"
+            return [_block("variant", "Direction", detail, -1.5)]
+    return []
+
+
+def _wording(a: Product, b: Product) -> list[Check]:
+    """The same photo, but the listing is mostly about something that Amazon's title does not say.
+
+    Shops use one photo for the armchair and the sofa of a series. If Amazon's title is simply shorter,
+    nothing speaks against it.
+    """
+    _, shorter, longer = title_similarity(a, b)
+    ours_is_shorter = sum(a.words.values()) <= sum(b.words.values())
+    ours, theirs = (shorter, longer) if ours_is_shorter else (longer, shorter)
+    if ours >= _MOSTLY_COVERED or theirs >= _ALL_COVERED:
+        return []
+    said = [w for w in a.words if w not in _BARE_LABELS and not _said_by(w, b)]
+    if not said:
+        return []
+    detail = f'Amazon\'s title does not say "{" ".join(said[:4])}"'
+    return [_block("wording", "Wording", detail, 0.0)]
+
+
+_BARE_LABELS = frozenset("stk stueck groesse laenge breite hoehe durchmesser".split())
+#: Share of the listing's words that Amazon's title has to say, unless its own words are all covered.
+_MOSTLY_COVERED = 0.7
+_ALL_COVERED = 0.85
+
+
+def unsaid(a: Product, b: Product) -> int:
+    """How many telling words of ``a`` the title of ``b`` does not say."""
+    return sum(
+        weight >= 0.7 and not _said_by(word, b, strict=True) for word, weight in a.words.items()
+    )
+
+
+def _said_by(word: str, other: Product, *, strict: bool = False) -> bool:
+    """``strict``: "Festplatte" does not say "Festplattentasche"."""
+    if word in other.words or word in other.title.wording:
+        return True
+    if len(word) < 4:
+        return False
+    if len(word) >= 5 and word in other.squeezed:  # but "dove" is not said by "Andover"
+        return True
+    least = 0.7 * len(word) if strict else 4
+    return any(
+        (len(w) >= least and w in word) or fuzz.ratio(word, w, score_cutoff=80)
+        for w in other.title.wording
+        if len(w) >= 4
+    )
 
 
 def _codes(a: Product, b: Product) -> list[Check]:
@@ -734,7 +909,9 @@ def _codes(a: Product, b: Product) -> list[Check]:
 
 
 def _editions(a: Product, b: Product) -> list[Check]:
-    only_a, only_b = a.title.editions - b.title.editions, b.title.editions - a.title.editions
+    # "Hülle iPhone 7 Plus" is not a "Plus" itself, the seller only left out the word "for".
+    only_a = a.title.editions - b.title.editions - b.title.target_tokens
+    only_b = b.title.editions - a.title.editions - a.title.target_tokens
     if only_a and only_b:
         return [_hard("edition", "Model version", f"eBay {_fmt(only_a)}, Amazon {_fmt(only_b)}")]
     if only_a or only_b:
@@ -754,6 +931,13 @@ def _editions(a: Product, b: Product) -> list[Check]:
     return []
 
 
+def _starts_alike(accessory: Facts, other: Facts) -> bool:
+    """Whether the other title names the accessory first, and not the device that it is made for."""
+    things = {w for w in accessory.goods if len(w) >= 4 and w not in vocab.GENERIC}
+    things -= accessory.target_tokens | accessory.brands | other.brands
+    return any(canonical_token(w) in map(canonical_token, things) for w in other.goods[:3])
+
+
 def _targets(a: Product, b: Product) -> list[Check]:
     """Accessories: made for the same device, and not the device itself."""
     ta, tb = a.title, b.title
@@ -766,12 +950,25 @@ def _targets(a: Product, b: Product) -> list[Check]:
             return [_hard("target", "Compatible with", f"eBay {_fmt(na)}, Amazon {_fmt(nb)}")]
         if na - nb and nb - na:
             return [_block("target", "Compatible with", f"eBay {_fmt(na)}, Amazon {_fmt(nb)}")]
+        ea, eb = (t.target_tokens & vocab.EDITIONS for t in (ta, tb))
+        if ea != eb:  # for the "iPhone 13" and for the "iPhone 13 Pro"
+            detail = f"eBay {_fmt(na | ea)}, Amazon {_fmt(nb | eb)}"
+            return [_block("target", "Compatible with", detail, -1.5)]
         return [_support("target", "Compatible with", f"Both {_fmt(na & nb)}", 0.3)]
     if na or nb:
-        needle, other = (na, tb) if na else (nb, ta)
+        needle, accessory, other = (na, ta, tb) if na else (nb, tb, ta)
         other_main = (
             frozenset(k.upper() for k in other.numbers) | other.models | frozenset(other.numbers)
         )
+        if needle & other_main and _starts_alike(accessory, other):
+            # "Schutzhülle iPhone 7 Plus": the seller left out the word "for".
+            stated = accessory.target_tokens & vocab.EDITIONS, other.editions
+            if stated[0] != stated[1] or needle - other_main:
+                mine, theirs = (needle | s for s in stated)
+                detail = f"One is for {_fmt(mine)}, the other for {_fmt(theirs)}"
+                return [_block("target", "Compatible with", detail, -1.5)]
+            detail = f"Both {_fmt(needle & other_main)}"
+            return [_support("target", "Compatible with", detail, 0.2)]
         if needle & other_main:
             return [
                 _hard(
@@ -811,6 +1008,10 @@ def _inside(number: str, before: frozenset[str], codes: set[str]) -> bool:
     return False
 
 
+#: Grain "P80" and "P120" are the same kind of code, though one of them is as long as a model number.
+_GRADE = re.compile(r"(?<=^[a-z])\d{1,4}$")
+
+
 def _numbers(a: Product, b: Product) -> list[Check]:
     na, nb = (
         {n: w for n, w in x.title.numbers.items() if not (n in y.sizes and _plain_size(x, y.sizes))}
@@ -820,8 +1021,17 @@ def _numbers(a: Product, b: Product) -> list[Check]:
         return []
     known_a = {m.lower() for m in a.title.joined | a.title.models | a.part_numbers}
     known_b = {m.lower() for m in b.title.joined | b.title.models | b.part_numbers}
-    rest_a = {n: w for n, w in na.items() if n not in nb and not _inside(n, w, known_b)}
-    rest_b = {n: w for n, w in nb.items() if n not in na and not _inside(n, w, known_a)}
+    rest_a, rest_b = (
+        {
+            n: w
+            for n, w in ours.items()
+            if n not in theirs
+            and not _inside(n, w, known)
+            and not _is_measure(n, other)
+            and not (w == {""} and n.isdigit() and int(n) in other.counts)
+        }
+        for ours, theirs, known, other in ((na, nb, known_b, b), (nb, na, known_a, a))
+    )
     words_a, words_b = set(a.words) | {""}, set(b.words) | {""}
     for x, before_x in sorted(rest_a.items()):
         for y, before_y in sorted(rest_b.items()):
@@ -834,6 +1044,10 @@ def _numbers(a: Product, b: Product) -> list[Check]:
                         f"eBay {word} {x}, Amazon {word} {y}".replace("  ", " "),
                     )
                 ]
+    for x in sorted({*rest_a, *(m.lower() for m in a.title.models if m not in b.title.joined)}):
+        for y in sorted({*rest_b, *(m.lower() for m in b.title.models if m not in a.title.joined)}):
+            if _GRADE.sub("", x) == _GRADE.sub("", y) != x and _GRADE.search(y) and x != y:
+                return [_block("number", "Series or version", f"eBay {x}, Amazon {y}", -1.5)]
     if rest_a:
         return [
             _block(
