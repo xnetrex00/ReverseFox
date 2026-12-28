@@ -3,7 +3,8 @@ Lets the installed app work through large demo scans for hours and watches its m
 
     powershell -ExecutionPolicy Bypass -File packaging\soak_app.ps1 -Setup setup.exe -Hours 5
 
-The data folder must have been filled by prepare_soak.py. Only for a computer that is thrown away.
+The data folder must have been filled by prepare_soak.py or make_old_scan.py. Only for a computer that is
+thrown away.
 #>
 param([Parameter(Mandatory)][string]$Setup, [double]$Hours = 5, [string]$Output = 'dist\soak')
 
@@ -14,7 +15,13 @@ $Output = (New-Item -ItemType Directory -Force $Output).FullName
 $data = Join-Path $env:LOCALAPPDATA 'SourceFinder'
 $database = Join-Path $data 'sourcefinder.db'
 $exe = Join-Path $env:LOCALAPPDATA 'Programs\SourceFinder\SourceFinder.exe'
-trap { Save-Screenshot (Join-Path $Output 'failure.png'); break }
+$crash = Join-Path $data 'logs\crash.txt'
+trap {
+    Save-Screenshot (Join-Path $Output 'failure.png')
+    Copy-Item $crash, (Join-Path $data 'logs\sourcefinder.log') $Output -ErrorAction SilentlyContinue
+    Save-WindowsErrors (Join-Path $Output 'windows-errors.txt')
+    break
+}
 
 Install-App $Setup
 $app = Start-App $exe
@@ -46,6 +53,8 @@ while ($clock.Elapsed.TotalHours -lt $Hours) {
     }
     $next += 5
 }
+Save-Screenshot (Join-Path $Output 'end.png')
+if ((Test-Path $crash) -and ($text = Get-Content $crash -Raw)) { Write-Host "crash.txt while the app runs:`n$text" }
 Write-Host "Not responding in $frozen of $([int]($clock.Elapsed.TotalSeconds / 5)) looks"
 
 [void]$app.CloseMainWindow()

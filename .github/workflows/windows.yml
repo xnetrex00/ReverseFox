@@ -9,6 +9,7 @@ on:
       - .github/workflows/checks.yml
       - packaging/check_browsers.py
       - packaging/check_update.ps1
+      - packaging/make_old_scan.py
       - packaging/prepare_soak.py
       - packaging/scan_state.py
       - packaging/settings-0.5.1.json

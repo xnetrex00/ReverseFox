@@ -207,7 +207,7 @@ class SettingsDialog(QDialog):
         self.images = CheckBox("Compare product pictures")
         self.ocr = CheckBox("Read text in pictures (slower)")
         self.device = ComboBox()
-        for title, value in (("Automatic", "auto"), ("NVIDIA GPU", "cuda"), ("CPU only", "cpu")):
+        for title, value in (("Processor", "cpu"), ("Graphics card", "cuda")):
             self.device.addItem(title, value)
         self.device.setAccessibleName("Picture analysis runs on")
         self.device.setFixedWidth(170)

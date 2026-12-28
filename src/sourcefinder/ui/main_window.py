@@ -11,7 +11,17 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QRect, QSettings, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import (
+    QMessageLogContext,
+    QRect,
+    QSettings,
+    QSize,
+    Qt,
+    QTimer,
+    QtMsgType,
+    QUrl,
+    qInstallMessageHandler,
+)
 from PySide6.QtGui import (
     QAction,
     QCloseEvent,
@@ -1464,10 +1474,17 @@ class MainWindow(QMainWindow):
         return box.clickedButton() is close
 
 
+def _log_qt_message(kind: QtMsgType, _: QMessageLogContext, text: str) -> None:
+    """What Qt has to say goes to the log. An app without a console would lose it."""
+    level = {QtMsgType.QtDebugMsg: logging.DEBUG, QtMsgType.QtInfoMsg: logging.INFO}
+    log.log(level.get(kind, logging.WARNING), "Qt: %s", text)
+
+
 def run(controller: ScanController, config: AppConfig) -> int:
     """Open the window and return the exit code once it is closed."""
     from sourcefinder.ui.real_services import create_services
 
+    qInstallMessageHandler(_log_qt_message)
     app = QApplication.instance() or QApplication(sys.argv[:1])
     assert isinstance(app, QApplication)
     app.setApplicationName("SourceFinder")

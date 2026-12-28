@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import faulthandler
 import logging
 import logging.handlers
 import os
 import sqlite3
 import sys
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import IO
 
+from . import __version__
 from .config import AppConfig, data_dir, default_csv_folder, load_config
 from .db import Store
 from .engine import Components, Controller
@@ -19,6 +22,11 @@ from .models import Source
 from .support import DATABASE
 
 log = logging.getLogger(__name__)
+
+#: Characters of a crash that go to the log: the thread at fault comes first.
+_CRASH_LENGTH = 20_000
+#: Stays open while the app runs, because nothing can be opened in the middle of a crash.
+_crash_file: IO[str] | None = None
 
 
 def create_controller(
@@ -85,6 +93,28 @@ def setup_logging() -> None:
     sys.excepthook = lambda *error: log.critical("Unhandled error", exc_info=error)
 
 
+def _watch_for_crashes() -> None:
+    """A fault in a library ends the app at once. What Python did then goes to the log next time."""
+    global _crash_file
+    path = data_dir() / "logs" / "crash.txt"
+    with suppress(OSError):
+        if path.is_file() and (crash := path.read_text("utf-8", "replace").strip()):
+            log.error("The app did not end properly last time:\n%s", crash[:_CRASH_LENGTH])
+        _crash_file = path.open("w", encoding="utf-8")
+        faulthandler.enable(_crash_file)
+
+
+def _no_crash() -> None:
+    """Empty the notes: on Windows they also name faults that a library has got over by itself.
+
+    The watch goes on, because the end of the process can still fail.
+    """
+    if _crash_file is not None:
+        with suppress(OSError):
+            _crash_file.seek(0)
+            _crash_file.truncate()
+
+
 def _lock_instance() -> IO[str] | None:
     """Hold a lock while the app runs. None if another instance has it.
 
@@ -120,6 +150,8 @@ def main() -> int:
     if lock is None:
         _show_error("SourceFinder is already running.")
         return 0
+    log.info("SourceFinder %s starts", __version__)
+    _watch_for_crashes()
     try:
         config = load_config()
         controller = create_controller(config, csv_folder=default_csv_folder())
@@ -133,4 +165,6 @@ def main() -> int:
         return run(controller, config)
     finally:
         controller.shutdown()
+        _no_crash()
         lock.close()
+        log.info("SourceFinder ends")

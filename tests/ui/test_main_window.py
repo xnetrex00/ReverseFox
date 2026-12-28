@@ -474,11 +474,11 @@ def test_settings_return_every_changed_value(harness: Harness) -> None:
     assert dialog.collect() == config
     dialog.threshold.setValue(95)
     dialog.images.setChecked(False)
-    dialog.device.setCurrentIndex(2)
+    dialog.device.setCurrentIndex(1)
     assert not dialog.ocr.isEnabled()
     changed = dialog.collect()
     assert changed.matching == replace(
-        config.matching, exact_threshold=95.0, image_matching_enabled=False, device="cpu"
+        config.matching, exact_threshold=95.0, image_matching_enabled=False, device="cuda"
     )
     window._apply_config(changed)
     assert harness.saved_configs == [changed]

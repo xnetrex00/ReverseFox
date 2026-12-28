@@ -66,6 +66,39 @@ def test_no_model_file_means_no_embedder(monkeypatch):
     assert embedding.create_embedder() is None
 
 
+@pytest.fixture
+def cards(monkeypatch, tmp_path):
+    """The devices that models were made for, one entry per model."""
+    made = []
+
+    def backend(path, device):
+        made.append(device)
+        return FakeBackend(device)
+
+    monkeypatch.setenv("SOURCEFINDER_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(embedding, "model_path", lambda: tmp_path / "model.onnx")
+    monkeypatch.setattr(embedding, "OnnxBackend", backend)
+    monkeypatch.setattr(embedding, "_notes", set())
+    monkeypatch.setattr(embedding.atexit, "register", lambda *_, **__: None)
+    return made
+
+
+def test_a_scan_and_the_check_of_stored_results_share_one_model(cards):
+    first = embedding.create_embedder("cpu")
+    assert embedding.create_embedder("cpu") is first
+    del first
+    assert embedding.create_embedder("cpu") is not None
+    assert cards == ["cpu", "cpu"]
+
+
+def test_after_a_crash_with_the_graphics_card_the_cpu_is_used(cards):
+    for _ in range(2):  # the same run of the app may load the model again
+        assert embedding.create_embedder("cuda").device == "cuda"
+    embedding._notes.clear()  # the next run, and the last one did not end properly
+    assert embedding.create_embedder("cuda").device == "cpu"
+    assert cards == ["cuda", "cuda", "cpu"]
+
+
 @pytest.mark.skipif(
     embedding.model_path() is None, reason="the OpenCLIP model file is not installed"
 )

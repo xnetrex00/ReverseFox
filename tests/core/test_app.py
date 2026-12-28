@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -111,3 +112,27 @@ def test_a_failed_start_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(app, "create_controller", broken)
     assert app.main() == 1
     assert messages == ["SourceFinder could not start: no luck"]
+
+
+def test_a_crash_is_in_the_log_after_the_next_start(tmp_path: Path) -> None:
+    script = "from sourcefinder import app; app.setup_logging(); app._watch_for_crashes(); "
+    crash = "import faulthandler; faulthandler._sigsegv()"
+    ended = subprocess.run([sys.executable, "-c", script + crash], timeout=60)
+    assert ended.returncode != 0
+    log = tmp_path / "logs" / "sourcefinder.log"
+    assert "fault" not in log.read_text("utf-8")
+
+    for _ in range(2):
+        subprocess.run([sys.executable, "-c", script], timeout=60, check=True)
+    text = log.read_text("utf-8")
+    assert text.count("The app did not end properly last time:") == 1
+    assert "<module>" in text
+
+
+def test_a_fault_that_a_library_got_over_is_no_crash(tmp_path: Path) -> None:
+    script = "from sourcefinder import app; app.setup_logging(); app._watch_for_crashes(); "
+    fault = "import faulthandler; faulthandler.dump_traceback(app._crash_file); app._no_crash()"
+    subprocess.run([sys.executable, "-c", script + fault], timeout=60, check=True)
+    assert (tmp_path / "logs" / "crash.txt").read_bytes() == b""
+    subprocess.run([sys.executable, "-c", script + fault], timeout=60, check=True)
+    assert "did not end properly" not in (tmp_path / "logs" / "sourcefinder.log").read_text("utf-8")

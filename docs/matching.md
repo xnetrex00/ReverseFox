@@ -118,11 +118,13 @@ decoded. The pictures stay in memory (600 at most) and are never written to disk
 | Model | image encoder of OpenCLIP ViT-B-32-quickgelu, LAION-400M |
 | File | `openclip-vit-b-32-visual-fp16.onnx`, 176 MB |
 | Made by | `packaging/export_clip.py` from the OpenCLIP project's GitHub release (MIT licence) |
-| Runtime | ONNX Runtime: CUDA or DirectML if available, otherwise CPU |
+| Runtime | ONNX Runtime on the CPU. The graphics card (CUDA or DirectML) only if it is chosen in Settings |
 | Searched in | `<data folder>/models`, then `models` inside the installed `sourcefinder` package |
 
 The app works without the file or the runtime. When GPU memory runs out, the batch is halved; if a single picture
-still does not fit, or the driver fails, the CPU takes over.
+still does not fit, or the driver fails, the CPU takes over. If the app was closed while it used the graphics card, for
+example by a fault in the driver, it uses the CPU from the next start on, until there is a new version of the app. A scan
+and the check of stored results share one model.
 
 ## What was measured, and what was not
 
@@ -189,7 +191,8 @@ Not measured yet:
   the step brings only the product itself, and the search goes on as before.
 - **How often the page step helps.** It costs one page and saves up to three (eBay page, code search, Google Lens)
   when it settles the match. When it does not, it is one page more.
-- **GPU operation.** CUDA and DirectML have not run anywhere yet. Recovery from full GPU memory is tested only with a
+- **GPU operation.** Until version 0.6.0 the app used DirectML by itself. On one PC, 0.6.0 ended without an error seconds
+  after the start of a scan, with two models at work on the card. Whether that was the cause is not proven. Recovery from full GPU memory is tested only with a
   simulated graphics card.
 
 ## Measuring precision on real stores

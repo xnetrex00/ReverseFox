@@ -52,8 +52,8 @@ class BrowserConfig:
 class MatchingConfig:
     image_matching_enabled: bool = True
     ocr_enabled: bool = False
-    #: "auto", "cuda" or "cpu"
-    device: str = "auto"
+    #: "cuda" is any graphics card. Everything else is the CPU, also the "auto" of older versions.
+    device: str = "cpu"
     image_batch_size: int = 32
     max_images_per_product: int = 4
     #: Confidence from which a match without conflicts is exported automatically.

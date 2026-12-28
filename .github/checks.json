@@ -1,1 +1,1 @@
-{"jobs": ["browsers"], "old_run": 52196421142, "new_run": 52296640523, "hours": 0}
+{"jobs": ["window"], "old_run": 52296640523, "new_run": 0, "old_commit": "486a337338dc0ae329574b5ef760edc5f985685a3ac400b50017c94131144f50", "hours": 0.17, "minutes": 10}

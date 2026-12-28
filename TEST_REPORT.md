@@ -1,7 +1,8 @@
 # Test report
 
-State: 28 December 2026, version 0.6.0. The automated tests, the demo store table and the load figures are from this
-code, the figures under "Whole app" partly from earlier versions. Where a figure is missing, it was not measured.
+State: 28 December 2026, version 0.6.1. The automated tests were run on this code. The demo store table and the load
+figures come from the code of 0.6.0, which searches and decides the same, the figures under "Whole app" partly from
+earlier versions. Where a figure is missing, it was not measured.
 
 **All tests use invented products and invented pages. They show that the app works as designed. They say nothing about
 how many products of a real store it finds, how many of its links are right, or how fast a real scan is.**
@@ -12,10 +13,10 @@ Linux, Python 3.12.13, 4 CPU cores (Xeon, 2.1 GHz), no graphics card.
 
 | Suite | Covers | Result |
 |---|---|---|
-| `tests/core` | ASIN, address and EAN rules, settings, export files, database, scan engine, queue of stores, repeated scans, start of the app | 239 passed, 2 skipped (run on Windows only) |
+| `tests/core` | ASIN, address and EAN rules, settings, export files, database, scan engine, queue of stores, repeated scans, start of the app | 241 passed, 2 skipped (run on Windows only) |
 | `tests/integration` | Whole scans: demo store to CSV, and a real Chromium on local pages imitating eBay, Google Lens and Amazon | 15 passed |
 | `tests/providers` | Page readers, browser control, CSV import, demo store, self-test | 119 passed |
-| `tests/matching` | Text, attributes, codes, pictures, decision rules | 762 passed, 1 skipped (needs the picture model file) |
+| `tests/matching` | Text, attributes, codes, pictures, decision rules | 764 passed, 1 skipped (needs the picture model file) |
 | `tests/ui` | Window, results table, review, settings, queue, notices | 165 passed |
 
 `ruff check` reports nothing. `mypy --strict` reports nothing for the database, engine and export, and 12 messages in the
@@ -133,7 +134,8 @@ were found by title, a quarter by EAN and a quarter by picture. Real sites answe
 3. **How soon a site shows a CAPTCHA or blocks access** at the default pace. In one real scan with an earlier version,
    eBay refused access after 25 to 60 pages and Google asked its question after about 70, while Amazon answered more than
    8,000 searches.
-4. **Graphics cards** (CUDA, DirectML). Without one the CPU analyzes the pictures.
+4. **Graphics cards** (CUDA, DirectML). The app uses one only if it is chosen in Settings. On one PC, version 0.6.0, which
+   used the card by itself, ended without an error shortly after a scan had been resumed. The cause is not proven.
 5. **Import into EZFOX.** The CSV has one link per line and no header. If the import expects something else, the links
    can be pasted.
 6. **Scans that run for days** on a real connection.

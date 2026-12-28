@@ -1,15 +1,22 @@
 # ruff: noqa: E501
-"""OpenCLIP image embeddings on GPU or CPU through ONNX Runtime.
+"""OpenCLIP image embeddings through ONNX Runtime, on the CPU unless the user wants the graphics card.
+
+A fault in a graphics driver ends the whole app, without an error that Python could catch. Version 0.6.0
+used the card by itself and may have been closed that way.
 
 The model file is the image encoder of OpenCLIP ViT-B-32 (LAION-400M). ``packaging/export_clip.py`` makes it.
 """
 
 from __future__ import annotations
 
+import atexit
 import importlib.util
 import logging
+import os
+import weakref
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from threading import Lock
 from typing import Protocol
 
 import numpy as np
@@ -52,8 +59,11 @@ class OnnxBackend:
         gpu = [p for p in ("CUDAExecutionProvider", "DmlExecutionProvider") if p in available]
         if device == "cuda" and not gpu:
             log.warning("No GPU provider in ONNX Runtime, using the CPU")
-        wanted = [] if device == "cpu" else gpu
+        wanted = gpu if device == "cuda" else []
         options = ort.SessionOptions()
+        # The window, the browser and the rest of the scan need the processor, too.
+        options.intra_op_num_threads = max(1, (os.cpu_count() or 2) // 2)
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
         if "DmlExecutionProvider" in wanted:  # both are required by DirectML
             options.enable_mem_pattern = False
             options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
@@ -97,8 +107,9 @@ class Embedder:
     """Batched embeddings. Halves the batch when GPU memory runs out and finally moves to the CPU."""
 
     def __init__(
-        self, make_backend: Callable[[str], Backend], device: str = "auto", batch_size: int = 32
+        self, make_backend: Callable[[str], Backend], device: str = "cpu", batch_size: int = 32
     ) -> None:
+        self._lock = Lock()
         self._make_backend = make_backend
         self._backend = make_backend(device)
         self._batch_size = max(1, batch_size)
@@ -112,7 +123,11 @@ class Embedder:
         return self._batch_size
 
     def embed(self, images: Sequence[np.ndarray]) -> np.ndarray:
-        """Unit-length embeddings for 224 x 224 RGB uint8 images."""
+        """Unit-length embeddings for 224 x 224 RGB uint8 images. One caller at a time."""
+        with self._lock:
+            return self._embed(images)
+
+    def _embed(self, images: Sequence[np.ndarray]) -> np.ndarray:
         results: list[np.ndarray] = []
         start = 0
         while start < len(images):
@@ -142,17 +157,49 @@ class Embedder:
         return True
 
 
-def create_embedder(device: str = "auto", batch_size: int = 32) -> Embedder | None:
+#: The models in use. A scan and the check of stored results share one.
+_loaded: weakref.WeakValueDictionary[tuple[str, int], Embedder] = weakref.WeakValueDictionary()
+_loading = Lock()
+#: Written by this run of the app.
+_notes: set[Path] = set()
+
+
+def create_embedder(device: str = "cpu", batch_size: int = 32) -> Embedder | None:
     """None without the model file or ONNX Runtime: hashes, keypoints and text then have to do."""
     path = model_path()
     if path is None or importlib.util.find_spec("onnxruntime") is None:
         log.info("No image model installed, comparing pictures without it")
         return None
-    try:
-        embedder = Embedder(lambda d: OnnxBackend(path, d), device, batch_size)
-        embedder.embed([np.zeros((224, 224, 3), np.uint8)])
-    except Exception as error:
-        log.warning("Image model not usable: %s", error)
-        return None
+    with _loading:
+        if (embedder := _loaded.get((device, batch_size))) is not None:
+            return embedder
+        try:
+            embedder = Embedder(lambda d: OnnxBackend(path, d), _without_crash(device), batch_size)
+            embedder.embed([np.zeros((224, 224, 3), np.uint8)])
+        except Exception as error:
+            log.warning("Image model not usable: %s", error)
+            return None
+        _loaded[device, batch_size] = embedder
     log.info("Image model ready on %s", embedder.device)
     return embedder
+
+
+def _without_crash(device: str) -> str:
+    """The CPU if this version of the app has ended with the graphics card in use and never let go of it.
+
+    Otherwise a faulty driver would close the app at every start, before the setting can be changed.
+    """
+    if device != "cuda":
+        return device
+    note = data_dir() / "graphics-card-in-use.txt"
+    if note in _notes:
+        return device
+    if note.is_file() and note.read_text("utf-8") == sourcefinder.__version__:
+        log.warning(
+            "The app did not end properly with the graphics card in use, so it uses the CPU"
+        )
+        return "cpu"
+    note.write_text(sourcefinder.__version__, "utf-8")
+    atexit.register(note.unlink, missing_ok=True)
+    _notes.add(note)
+    return device

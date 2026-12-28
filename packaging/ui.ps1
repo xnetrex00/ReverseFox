@@ -100,3 +100,10 @@ function Start-App([string]$Exe) {
     [void][Native.User]::SetForegroundWindow($process.MainWindowHandle)
     return $process
 }
+
+# What Windows noted about programs that crashed, with the module at fault.
+function Save-WindowsErrors([string]$Path) {
+    Start-Sleep -Seconds 5
+    Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error', 'Windows Error Reporting' } `
+        -MaxEvents 6 -ErrorAction SilentlyContinue | ForEach-Object { "$($_.TimeCreated)`n$($_.Message)`n" } | Set-Content $Path
+}
