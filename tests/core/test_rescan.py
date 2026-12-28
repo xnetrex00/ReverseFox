@@ -203,11 +203,9 @@ def test_time_estimate_leaves_out_what_is_known(make_rig: MakeRig) -> None:
     rig.scan()
     rig.shop.listings += [make_listing(5000 + n) for n in range(120)]
     rig.amazon.delay = 0.2  # 20 a second
-    rig.seen.clear()
-    rig.controller.start(["shop.html"])
-    rig.wait(lambda p: p.eta_seconds is not None, timeout=20)
-    estimates = [p.eta_seconds for p in rig.seen if p.eta_seconds is not None]
-    assert 0 < estimates[0] < 15
+    (again,) = rig.controller.start(["shop.html"])
+    first = rig.wait(lambda p: p.scan_id == again and p.eta_seconds is not None, timeout=20)
+    assert first.eta_seconds is not None and 0 < first.eta_seconds < 15
 
 
 def test_an_interrupted_second_scan_continues(make_rig: MakeRig) -> None:

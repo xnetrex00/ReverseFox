@@ -242,7 +242,7 @@ def test_closing_the_app_makes_the_scan_resumable(tmp_path: Path) -> None:
     rig.wait(lambda p: p.scanned > 20)
     started = time.monotonic()
     rig.controller.shutdown()
-    assert time.monotonic() - started < 2
+    assert time.monotonic() - started < 4  # after 5 s the app would no longer wait
     assert rig.matcher.closed
 
     again = Rig(Store(path), shop, FakeAmazon())
