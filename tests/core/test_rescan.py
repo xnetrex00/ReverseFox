@@ -72,8 +72,9 @@ def rescan(
     rig.amazon.calls.clear()
     rig.shop.opened.clear()
     let_the_clock_move()
-    rig.controller.start([shop], **options)
-    end = rig.finish()
+    last = rig.controller.start([shop], **options)[-1]
+    # The check of stored results may report the earlier scan once more.
+    end = rig.wait(lambda p: p.scan_id == last and p.state is ScanState.COMPLETED)
     return end, sorted(rig.amazon.calls), sorted(rig.shop.opened)
 
 
@@ -300,8 +301,9 @@ def test_an_exact_match_does_not_survive_a_stricter_matcher(make_rig: MakeRig) -
     assert len(rig.controller.links()) == 8
     rig.matcher = Strict()
     end, asked, opened = rescan(rig)
-    # The stored answers do, but what the product pages say is needed now.
-    assert (asked, len(opened)) == ([], 8)
+    # The stored answers do, but what the product pages say is needed now. The check of stored
+    # results runs beside the scan. What it has put up for review before is taken over.
+    assert (asked, len(opened)) == ([], 8 - end.reused)
     assert (end.matches, end.review) == (0, 8)
     assert rig.controller.links() == []
 

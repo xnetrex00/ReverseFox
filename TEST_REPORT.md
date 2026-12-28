@@ -37,6 +37,10 @@ closed. It has no effect on the results and its cause was not investigated.
 Databases written by 0.1.0 and 0.4.0, each with a finished and a stopped demo scan, were opened with 0.5.0 on Linux. All
 results were still there, and the stopped scan went on to its end without a wrong link.
 
+On Windows, 0.5.1 was stopped by force after 44 of 240 products of a demo scan and 0.6.0 installed over it. The scan went
+on and ended with 240 results, none missing and none twice, and with every link from before. A settings file of 0.5.1
+kept what had been changed in it (confidence, browser, pause on eBay), everything else took the new defaults.
+
 ## Demo store: does a wrong link get out?
 
 The invented store contains traps: other colors, sizes, capacities, pack counts, successors and accessories.
@@ -117,6 +121,9 @@ were found by title, a quarter by EAN and a quarter by picture. Real sites answe
 - Windows (GitHub runner, no graphics card): the build workflow runs the tests, builds the app and the installer,
   installs it without administrator rights, starts it, opens the window and runs a demo scan in both search modes. The
   window opened after 3.4 s, the demo scans had no wrong link, and the installed app could start Microsoft Edge.
+
+- Windows with larger text (125 % and 150 % on a screen of 1920 x 1080): in the review list both pictures and both
+  buttons can be seen without scrolling.
 
 ## Not tested
 
