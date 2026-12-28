@@ -105,5 +105,7 @@ function Start-App([string]$Exe) {
 function Save-WindowsErrors([string]$Path) {
     Start-Sleep -Seconds 5
     Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error', 'Windows Error Reporting' } `
-        -MaxEvents 6 -ErrorAction SilentlyContinue | ForEach-Object { "$($_.TimeCreated)`n$($_.Message)`n" } | Set-Content $Path
+        -MaxEvents 6 -ErrorAction SilentlyContinue | ForEach-Object { "$($_.TimeCreated)`n$($_.Message)`n" } |
+        Tee-Object -Variable found | Set-Content $Path
+    if (-not $found) { 'Windows noted no crash' | Set-Content $Path }
 }
