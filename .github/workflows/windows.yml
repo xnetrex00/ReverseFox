@@ -5,6 +5,7 @@ on:
     branches: [main, "claude/**"]
     paths-ignore:
       - "**.md"
+      - .github/checks.json
       - .github/workflows/checks.yml
       - packaging/check_browsers.py
       - packaging/check_update.ps1
