@@ -125,8 +125,20 @@ def test_a_crash_is_in_the_log_after_the_next_start(tmp_path: Path) -> None:
     for _ in range(2):
         subprocess.run([sys.executable, "-c", script], timeout=60, check=True)
     text = log.read_text("utf-8")
-    assert text.count("The app did not end properly last time:") == 1
+    assert text.count("The app did not end properly last time") == 1
     assert "<module>" in text
+
+
+def test_the_last_of_several_faults_is_the_crash(tmp_path: Path) -> None:
+    fault = "Windows fatal exception: code 0x8001010d\n\nThread 1:\n  harmless\n"
+    crash = "Windows fatal exception: access violation\n\nThread 2:\n  the culprit\n"
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "crash.txt").write_text(fault * 2 + crash, "utf-8")
+    script = "from sourcefinder import app; app.setup_logging(); app._watch_for_crashes()"
+    subprocess.run([sys.executable, "-c", script], timeout=60, check=True)
+    text = (tmp_path / "logs" / "sourcefinder.log").read_text("utf-8")
+    assert "The last of 3 notes:\nWindows fatal exception: access violation" in text
+    assert "the culprit" in text and "harmless" not in text
 
 
 def test_a_fault_that_a_library_got_over_is_no_crash(tmp_path: Path) -> None:

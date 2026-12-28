@@ -179,7 +179,7 @@ class ShowsAll(FakeAmazon):
 
 def test_products_on_a_page_that_is_already_loaded_need_no_other(make_rig: MakeRig) -> None:
     listings = [replace(make_listing(n), title=f"Acme Lampe Modell {n}") for n in range(40)]
-    rig = make_rig(listings, amazon := ShowsAll(known=38, delay=0.05), matcher=FakeMatcher())
+    rig = make_rig(listings, amazon := ShowsAll(known=38, delay=0.5), matcher=FakeMatcher())
     _, end = rig.scan()
     assert end.matches == 38
     # Those that waited for their turn did without. The last two are really not there.

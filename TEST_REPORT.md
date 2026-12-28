@@ -13,7 +13,7 @@ Linux, Python 3.12.13, 4 CPU cores (Xeon, 2.1 GHz), no graphics card.
 
 | Suite | Covers | Result |
 |---|---|---|
-| `tests/core` | ASIN, address and EAN rules, settings, export files, database, scan engine, queue of stores, repeated scans, start of the app | 241 passed, 2 skipped (run on Windows only) |
+| `tests/core` | ASIN, address and EAN rules, settings, export files, database, scan engine, queue of stores, repeated scans, start of the app | 242 passed, 2 skipped (run on Windows only) |
 | `tests/integration` | Whole scans: demo store to CSV, and a real Chromium on local pages imitating eBay, Google Lens and Amazon | 15 passed |
 | `tests/providers` | Page readers, browser control, CSV import, demo store, self-test | 119 passed |
 | `tests/matching` | Text, attributes, codes, pictures, decision rules | 764 passed, 1 skipped (needs the picture model file) |
@@ -123,6 +123,10 @@ were found by title, a quarter by EAN and a quarter by picture. Real sites answe
   installs it without administrator rights, starts it, opens the window and runs a demo scan in both search modes. The
   window opened after 3.4 s, the demo scans had no wrong link, and the installed app could start Microsoft Edge.
 
+- Windows, installed 0.6.1: a scan of 12,603 invented products that 0.3.0 had been stopped in went on for 10 minutes. The
+  window answered at every look, private memory grew from 0.9 to 1.1 GB, no product was there twice. The whole window
+  with a real browser on invented stores ran for 10 minutes each with Edge and with Brave. No crash. Version 0.6.0 did
+  not crash in these checks either, so they do not explain the one on the PC with a graphics card.
 - Windows with larger text (125 % and 150 % on a screen of 1920 x 1080): in the review list both pictures and both
   buttons can be seen without scrolling.
 

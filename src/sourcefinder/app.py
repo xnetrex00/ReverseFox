@@ -6,6 +6,7 @@ import faulthandler
 import logging
 import logging.handlers
 import os
+import re
 import sqlite3
 import sys
 from contextlib import suppress
@@ -23,8 +24,10 @@ from .support import DATABASE
 
 log = logging.getLogger(__name__)
 
-#: Characters of a crash that go to the log: the thread at fault comes first.
+#: Characters of a crash that go to the log.
 _CRASH_LENGTH = 20_000
+#: How each note of ``faulthandler`` begins.
+_FAULT = re.compile(r"^(?=Windows fatal exception|Fatal Python error)", re.MULTILINE)
 #: Stays open while the app runs, because nothing can be opened in the middle of a crash.
 _crash_file: IO[str] | None = None
 
@@ -98,8 +101,14 @@ def _watch_for_crashes() -> None:
     global _crash_file
     path = data_dir() / "logs" / "crash.txt"
     with suppress(OSError):
-        if path.is_file() and (crash := path.read_text("utf-8", "replace").strip()):
-            log.error("The app did not end properly last time:\n%s", crash[:_CRASH_LENGTH])
+        if path.is_file() and (text := path.read_text("utf-8", "replace").strip()):
+            # On Windows there may be faults before it that a library has got over by itself.
+            notes = [note for note in _FAULT.split(text) if note]
+            log.error(
+                "The app did not end properly last time. The last of %d notes:\n%s",
+                len(notes),
+                notes[-1][:_CRASH_LENGTH],
+            )
         _crash_file = path.open("w", encoding="utf-8")
         faulthandler.enable(_crash_file)
 
