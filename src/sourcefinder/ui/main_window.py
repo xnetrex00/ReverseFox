@@ -57,6 +57,7 @@ from sourcefinder.ui import theme
 from sourcefinder.ui.bridge import Bridge
 from sourcefinder.ui.coverage_dialog import CoverageDialog
 from sourcefinder.ui.export_bar import ExportBar
+from sourcefinder.ui.garbage import GarbageCollector
 from sourcefinder.ui.images import ImageLoader
 from sourcefinder.ui.inspector import Inspector
 from sourcefinder.ui.notices import Action, NoticeArea, queue_notice, scan_notices
@@ -1299,6 +1300,7 @@ def run(controller: ScanController, config: AppConfig) -> int:
     app.setApplicationDisplayName("SourceFinder")
     theme.apply_theme(app)
     app.setWindowIcon(theme.app_icon())
+    GarbageCollector(app)
     settings = QSettings(str(data_dir() / "window.ini"), QSettings.Format.IniFormat)
     window = MainWindow(controller, config, create_services(), settings=settings)
     window.show()

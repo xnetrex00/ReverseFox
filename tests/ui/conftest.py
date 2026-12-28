@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication
 from ui_harness import Harness
 
 from sourcefinder.ui import theme
+from sourcefinder.ui.garbage import GarbageCollector
 
 
 @pytest.fixture(scope="session")
@@ -23,6 +24,7 @@ def app() -> QApplication:
     application = QApplication.instance() or QApplication([])
     assert isinstance(application, QApplication)
     theme.apply_theme(application)
+    GarbageCollector(application, interval=100)
     return application
 
 
