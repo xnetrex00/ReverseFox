@@ -127,9 +127,11 @@ def test_new_results_appear_during_a_scan(harness: Harness) -> None:
 
 def test_interrupted_scan_offers_to_resume(harness: Harness) -> None:
     controller = FakeController()
-    controller.add("shop", 1240, 612, state=ScanState.INTERRUPTED)
+    message = "SourceFinder was closed during this scan."
+    controller.add("shop", 1240, 612, state=ScanState.INTERRUPTED, message=message)
     window = harness.open(controller)
     window.show_results()
+    assert "during this scan, data from" in window.state_label.text()
     notice = window.notices.notices["interrupted"]
     assert "612 of 1,240" in notice.text
     assert notice.actions == () and window.pause_button.text() == "Resume Scan"  # one is enough

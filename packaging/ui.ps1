@@ -46,13 +46,16 @@ function Wait-AppControl($Process, [string]$Pattern, [int]$Seconds, [string]$Cla
         if ($Process.HasExited) { throw "The app ended with exit code $($Process.ExitCode)" }
         $windows = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
             [System.Windows.Automation.TreeScope]::Children, $own)
-        foreach ($window in $windows) {
-            foreach ($item in $window.FindAll([System.Windows.Automation.TreeScope]::Subtree, $all)) {
-                $seen = $item.Current
-                if ($seen.Name -like $Pattern -and $seen.ClassName -like $Class -and
-                    $seen.IsEnabled -and -not $seen.IsOffscreen) { return $item }
+        try {
+            foreach ($window in $windows) {
+                foreach ($item in $window.FindAll([System.Windows.Automation.TreeScope]::Subtree, $all)) {
+                    $seen = $item.Current
+                    if ($seen.Name -like $Pattern -and $seen.ClassName -like $Class -and
+                        $seen.IsEnabled -and -not $seen.IsOffscreen) { return $item }
+                }
             }
         }
+        catch { Write-Host "Looking for '$Pattern' again: $($_.Exception.Message)" }  # the window has just changed
         Start-Sleep -Milliseconds 300
     } while ($clock.Elapsed.TotalSeconds -lt $Seconds)
     if (-not $Optional) { throw "'$Pattern' did not appear in the app within $Seconds s" }

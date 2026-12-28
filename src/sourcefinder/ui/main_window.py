@@ -708,7 +708,7 @@ class MainWindow(QMainWindow):
         elif progress.state is ScanState.QUEUED and progress.discovered:
             parts[0] = "Continues later"
         elif progress.message and progress.issue is None and not progress.second_look:
-            parts.append(progress.message)
+            parts.append(progress.message.rstrip("."))
         if progress.reused:
             parts.append(f"{number(progress.reused)} unchanged")
         if progress.unsearched and progress.state is ScanState.RUNNING:
