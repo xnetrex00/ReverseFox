@@ -37,7 +37,7 @@ function Wait-Control($Window, [string]$Pattern, [int]$Seconds) {
 }
 
 # The same in every window of the app, menus and messages included.
-function Wait-AppControl($Process, [string]$Pattern, [int]$Seconds, [switch]$Optional) {
+function Wait-AppControl($Process, [string]$Pattern, [int]$Seconds, [string]$Class = '*', [switch]$Optional) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $all = [System.Windows.Automation.Condition]::TrueCondition
     $own = New-Object System.Windows.Automation.PropertyCondition(
@@ -49,7 +49,8 @@ function Wait-AppControl($Process, [string]$Pattern, [int]$Seconds, [switch]$Opt
         foreach ($window in $windows) {
             foreach ($item in $window.FindAll([System.Windows.Automation.TreeScope]::Subtree, $all)) {
                 $seen = $item.Current
-                if ($seen.Name -like $Pattern -and $seen.IsEnabled -and -not $seen.IsOffscreen) { return $item }
+                if ($seen.Name -like $Pattern -and $seen.ClassName -like $Class -and
+                    $seen.IsEnabled -and -not $seen.IsOffscreen) { return $item }
             }
         }
         Start-Sleep -Milliseconds 300

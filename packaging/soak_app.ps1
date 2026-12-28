@@ -49,7 +49,8 @@ while ($clock.Elapsed.TotalHours -lt $Hours) {
 Write-Host "Not responding in $frozen of $([int]($clock.Elapsed.TotalSeconds / 5)) looks"
 
 [void]$app.CloseMainWindow()
-if ($button = Wait-AppControl $app 'Close' 10 -Optional) { Click-Control $button }
+# The title bar has a "Close" as well, so ask for the button of the question.
+if ($button = Wait-AppControl $app 'Close' 10 -Class 'QPushButton' -Optional) { Invoke-Control $button }
 $code = Wait-Exit $app 60 'Closing the app'
 Copy-Item (Join-Path $data 'logs\sourcefinder.log*') $Output
 python packaging\scan_state.py $database (Join-Path $Output 'state.json')
