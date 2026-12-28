@@ -11,34 +11,7 @@ param([string]$Output = 'dist\check')
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
 
-function Wait-Exit($Process, [int]$Seconds, [string]$What) {
-    if (-not $Process.WaitForExit($Seconds * 1000)) {
-        $Process.Kill()
-        throw "$What did not finish within $Seconds s"
-    }
-    return $Process.ExitCode
-}
-
-function Save-Screenshot([string]$Path) {
-    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-    $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-    $bitmap = New-Object System.Drawing.Bitmap $area.Width, $area.Height
-    [System.Drawing.Graphics]::FromImage($bitmap).CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
-    $bitmap.Save($Path)
-}
-
-# Finds a control of the window by its visible name, as a screen reader does.
-function Wait-Control($Window, [string]$Pattern, [int]$Seconds) {
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    $all = [System.Windows.Automation.Condition]::TrueCondition
-    while ($clock.Elapsed.TotalSeconds -lt $Seconds) {
-        foreach ($item in $Window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $all)) {
-            if ($item.Current.Name -like $Pattern) { return $item }
-        }
-        Start-Sleep -Milliseconds 500
-    }
-    throw "'$Pattern' did not appear in the window within $Seconds s"
-}
+. (Join-Path $PSScriptRoot 'ui.ps1')
 
 $setup = Get-Item dist\SourceFinder-Setup-*.exe | Sort-Object LastWriteTime | Select-Object -Last 1
 $Output = (New-Item -ItemType Directory -Force $Output).FullName
@@ -85,7 +58,6 @@ if ($window.MainWindowTitle -notlike 'SourceFinder*') {
 }
 
 Write-Host '== Run a demo scan in the window'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $view = [System.Windows.Automation.AutomationElement]::FromHandle($window.MainWindowHandle)
 $button = Wait-Control $view 'Run Demo Scan' 10
 $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()

@@ -3,7 +3,16 @@ name: Windows build
 on:
   push:
     branches: [main, "claude/**"]
-    paths-ignore: ["**.md"]
+    paths-ignore:
+      - "**.md"
+      - .github/workflows/checks.yml
+      - packaging/check_browsers.py
+      - packaging/check_update.ps1
+      - packaging/prepare_soak.py
+      - packaging/scan_state.py
+      - packaging/soak_app.ps1
+      - packaging/test_with_browser.py
+      - tests/load/**
   workflow_dispatch:
 
 permissions:
