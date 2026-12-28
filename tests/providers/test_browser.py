@@ -403,18 +403,18 @@ async def test_error_pages_are_not_a_block_until_they_pile_up(pages, monkeypatch
 
 @pytest.mark.parametrize("trouble", ["error", "hangs", "empty"])
 async def test_a_page_in_trouble_is_loaded_again(pages, monkeypatch, trouble):
-    monkeypatch.setattr(browser_module, "_HANG_TIMEOUT", 0.6)
-    monkeypatch.setitem(browser_module._READY_TIMEOUT, "eBay", 0.3)
-
     async def answer(path, _):
         if path == "/good" or len(site.requests) > 2:
             return "<h1>Gut</h1>"
         if trouble == "hangs":
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(2.5)
         return (503, "Service Unavailable") if trouble == "error" else "<p>Moment</p>"
 
     async with Site(answer) as site:
         await pages.load("eBay", site.base + "/good", "h1")
+        # Not before the first page: Edge holds it back for some seconds after its start.
+        monkeypatch.setattr(browser_module, "_HANG_TIMEOUT", 1.0)
+        monkeypatch.setitem(browser_module._READY_TIMEOUT, "eBay", 0.3)
         at = pages._site("eBay")
         pace = at.pace.seconds
         assert "Gut" in (await pages.load("eBay", site.base + "/x", "h1")).html
@@ -487,11 +487,11 @@ async def test_the_same_block_does_not_slow_the_pace_down_twice(pages):
 @pytest.mark.parametrize("trouble", ["crash", "hang"])
 async def test_a_tab_that_is_lost_is_replaced(pages, monkeypatch, trouble):
     """A crashed tab never loads a page again, and one that is busy for ever answers nothing."""
-    monkeypatch.setattr(browser_module, "_VISIT_TIMEOUT", 1.5)
-    monkeypatch.setattr(browser_module, "_PULSE_TIMEOUT", 0.5)
     busy = "<h1>x</h1><script>setTimeout(() => { while (true) {} }, 0)</script>"
     async with Site(lambda path, _: busy if path == "/busy" else "<h1>Gut</h1>") as site:
         await pages.load("eBay", site.base + "/1", "h1")
+        monkeypatch.setattr(browser_module, "_VISIT_TIMEOUT", 3.0)
+        monkeypatch.setattr(browser_module, "_PULSE_TIMEOUT", 0.5)
         lost = pages._site("eBay").idle[0]
         if trouble == "crash":
             with pytest.raises(browser_module_error()):
